@@ -1,0 +1,226 @@
+"""EngineRig: exposes a compiled production rig (format v2) with the same interface the
+scene / viewport use for v1 rigs (channels, controls, snapshot)."""
+import math
+from collections import deque
+
+import numpy as np
+from numba import njit, prange
+
+from .runtime import RigProgram
+from ..core.animation import AnimCurve
+
+
+@njit(cache=True, parallel=True)
+def vertex_normals(P, T):
+    n = np.zeros_like(P)
+    for f in range(T.shape[0]):
+        a, b, c = T[f, 0], T[f, 1], T[f, 2]
+        ux = P[b, 0] - P[a, 0]; uy = P[b, 1] - P[a, 1]; uz = P[b, 2] - P[a, 2]
+        vx = P[c, 0] - P[a, 0]; vy = P[c, 1] - P[a, 1]; vz = P[c, 2] - P[a, 2]
+        nx = uy * vz - uz * vy; ny = uz * vx - ux * vz; nz = ux * vy - uy * vx
+        n[a, 0] += nx; n[a, 1] += ny; n[a, 2] += nz
+        n[b, 0] += nx; n[b, 1] += ny; n[b, 2] += nz
+        n[c, 0] += nx; n[c, 1] += ny; n[c, 2] += nz
+    for i in prange(P.shape[0]):
+        l = math.sqrt(n[i, 0] ** 2 + n[i, 1] ** 2 + n[i, 2] ** 2)
+        if l > 0:
+            n[i, 0] /= l; n[i, 1] /= l; n[i, 2] /= l
+    return n
+
+
+class EngineChannel:
+    __slots__ = ("rig", "node", "name", "slot", "plug", "comp", "kind", "minv", "maxv", "default", "enum", "nice")
+
+    def __init__(self, rig, node, name, slot, meta):
+        self.rig = rig; self.node = node; self.name = name; self.slot = slot
+        self.plug = meta["plug"]; self.comp = meta.get("comp", -1)
+        self.kind = meta.get("type", "double")
+        self.minv = meta.get("min"); self.maxv = meta.get("max")
+        self.default = meta.get("default", 0.0) or 0.0
+        self.enum = meta.get("enum"); self.nice = meta.get("nice", name)
+
+    @property
+    def id(self):
+        return "%s.%s" % (self.node.name, self.name)
+
+    def get(self):
+        return float(self.rig.prog.V[self.slot])
+
+    def set(self, v):
+        if self.minv is not None:
+            v = max(self.minv, v)
+        if self.maxv is not None:
+            v = min(self.maxv, v)
+        self.rig.prog.V[self.slot] = v
+
+
+class EngineNode:
+    def __init__(self, rig, d):
+        self.rig = rig
+        self.name = d["name"]
+        self.type = d["type"]
+        self.values = {}
+        for k, v in d.get("values", {}).items():
+            if isinstance(v, list):
+                a = np.asarray(v, float)
+                self.values[k] = a.reshape(4, 4) if a.size == 16 else a
+            elif not isinstance(v, dict):
+                self.values[k] = v
+        self.attrs = d.get("attrs", {})
+        self.is_control = bool(d.get("isControl"))
+        self.shapes = d.get("shapes", [])
+        self.parent = None
+        self.children = []
+        self.wslot = None
+
+    @property
+    def out(self):
+        if self.wslot is None:
+            return {}
+        return {"worldMatrix": self.rig.prog.V[self.wslot:self.wslot + 16].reshape(4, 4).copy()}
+
+
+class EngineRig:
+    engine = True
+
+    def __init__(self, path):
+        self.path = path
+        self.prog = RigProgram(path)
+        c = self.prog.compiler
+        self.name = self.prog.name
+        self.warnings = list(self.prog.warnings)
+        self.nodes = {}
+        for d in c.data["nodes"]:
+            if d["type"] in ("transform", "joint"):
+                n = EngineNode(self, d)
+                if (n.name, "worldMatrix") in c.oslots:
+                    n.wslot = c.oslots[(n.name, "worldMatrix")][0]
+                self.nodes[n.name] = n
+        for d in c.data["nodes"]:
+            n = self.nodes.get(d["name"])
+            if n is not None and d.get("parent") in self.nodes:
+                n.parent = self.nodes[d["parent"]]
+                n.parent.children.append(n)
+        self.controls = [n for n in self.nodes.values() if n.is_control]
+        self.channels = {}
+        for n in self.controls:
+            for an, meta in n.attrs.items():
+                cid = "%s.%s" % (n.name, an)
+                if cid in self.prog.channels:
+                    self.channels[cid] = EngineChannel(self, n, an, self.prog.channels[cid][0], meta)
+        self.rest_values = {cid: ch.get() for cid, ch in self.channels.items()}
+        self.initial_anim = {}
+        self.meshes = []
+        for m in self.prog.meshes:
+            self.meshes.append({"name": m["name"], "tris": m["tris"], "n": m["n"], "dynamic": True,
+                                "color": [0.62, 0.64, 0.68], "src": m})
+        self.order = list(range(self.prog.nops))
+        self.ctrl_slots = [(n.name, n.wslot) for n in self.controls if n.wslot is not None]
+        self.pick_map = self._pick_map()
+        try:
+            self._mesh_picks()
+        except Exception as e:
+            self.warnings.append("pick map: %s" % e)
+
+    def _mesh_picks(self):
+        c = self.prog.compiler
+        for m in self.meshes:
+            node = m["name"]
+            skin = None
+            cur, plug = node, "inMesh"
+            for _ in range(80):
+                src = c.incoming.get((cur, plug, -1))
+                if src is None:
+                    break
+                sn, sp = src[0], src[1]
+                t = c.nodes[sn]["type"]
+                if t == "skinCluster":
+                    skin = sn
+                    break
+                if sp.startswith("outputGeometry["):
+                    plug = "input[%s].inputGeometry" % sp[15:sp.index("]")]
+                elif t in ("mesh",):
+                    plug = "inMesh"
+                else:
+                    plug = "inputGeometry"
+                cur = sn
+            if skin is None:
+                continue
+            d = c.nodes[skin]["data"]
+            w = d.get("w0")
+            if not w:
+                continue
+            rows = c.blob[w["rows"]]; cols = c.blob[w["cols"]]; vals = c.blob[w["vals"]]
+            nv = m["n"]
+            best = np.full(nv, -1.0); dom = np.zeros(nv, np.int64)
+            for r, cc, v in zip(rows, cols, vals):
+                if r < nv and v > best[r]:
+                    best[r] = v; dom[r] = cc
+            names = []
+            idx = np.full(nv, -1, np.int64)
+            for k, inf in enumerate(d["influences"]):
+                ctl = self.pick_map(inf)
+                if ctl is None:
+                    continue
+                if ctl not in names:
+                    names.append(ctl)
+                idx[dom == k] = names.index(ctl)
+            m["pick"] = {"names": names, "idx": idx}
+
+    # ------------------------------------------------------------------
+    def evaluate(self, settle=True):
+        self.prog.run(settle)
+
+    def apply_values(self, values):
+        V = self.prog.V
+        for cid, v in values.items():
+            ch = self.channels.get(cid)
+            if ch is not None:
+                V[ch.slot] = v
+
+    def snapshot(self):
+        V = self.prog.V
+        snap = {"ctrl": {name: V[s:s + 16].reshape(4, 4).copy() for name, s in self.ctrl_slots}, "mesh": [], "joints": {}}
+        snap["nrm"] = []
+        for m in self.meshes:
+            p64 = np.ascontiguousarray(self.prog.mesh_points(m["src"]), np.float64)
+            if "tris64" not in m:
+                m["tris64"] = np.ascontiguousarray(m["tris"].reshape(-1, 3), np.int64)
+            snap["mesh"].append(p64.astype(np.float32))
+            snap["nrm"].append(vertex_normals(p64, m["tris64"]).astype(np.float32))
+        return snap
+
+    def _pick_map(self):
+        """Per display mesh: vertex -> control (via dominant skin influence -> upstream control)."""
+        c = self.prog.compiler
+        ctrl_names = {n.name for n in self.controls}
+        up = {}
+        for (dn, dp, dc), (sn, sp, sc) in c.incoming.items():
+            up.setdefault(dn, set()).add(sn)
+        cache = {}
+
+        def find_control(j):
+            if j in cache:
+                return cache[j]
+            seen = {j}
+            q = deque([j])
+            found = None
+            steps = 0
+            while q and steps < 4000:
+                x = q.popleft(); steps += 1
+                srcs = list(up.get(x, ()))
+                p = c.nodes.get(x, {}).get("parent")
+                if p:
+                    srcs.append(p)
+                for s in srcs:
+                    if s in seen:
+                        continue
+                    if s in ctrl_names:
+                        found = s
+                        break
+                    seen.add(s); q.append(s)
+                if found:
+                    break
+            cache[j] = found
+            return found
+        return find_control

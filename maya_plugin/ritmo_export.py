@@ -1,0 +1,1163 @@
+"""Ritmo rig exporter v2 (production rigs).
+
+* Constant folding: only nodes that depend on an animatable control are exported;
+  every value they read from static nodes (matrices, numbers, geometry) is baked.
+* Exports geometry graph too: shapes (mesh / nurbsCurve / nurbsSurface / lattice),
+  deformers (skinCluster LBS+DQ, blendShape, cluster, softMod, ffd, transformGeometry,
+  tweak), curve/surface nodes (pointOnCurveInfo, motionPath, curveInfo, follicle,
+  curveFromMeshEdge), aimMatrix, blendWeighted, ikSpline...
+"""
+import json
+import math
+import os
+import struct
+import time
+from collections import defaultdict, deque
+
+import maya.cmds as cmds
+import maya.api.OpenMaya as om
+import maya.api.OpenMayaAnim as oma
+
+from ritmo_maya import (_mobj, _short, plug_key, export_plug, _simple_value, _matrix_list,
+                        _curve_shape_points, _color_of, anim_curve_dict, CONSTRAINTS, _target_object)
+
+FORMAT_VERSION = 2
+SKIP_TYPES = {"time", "shadingEngine", "objectSet", "groupId", "dagPose", "hyperLayout", "nodeGraphEditorInfo",
+              "character", "displayLayer", "renderLayer", "lambert", "blinn", "phong", "file", "place2dTexture",
+              "materialInfo", "ikRPsolver", "ikSCsolver", "ikSplineSolver", "ikSystem", "camera",
+              "defaultRenderUtilityList", "network", "script", "partition", "standardSurface",
+              "displayLayerManager", "renderLayerManager", "lightLinker", "aiOptions", "aiAOVDriver", "aiAOVFilter",
+              "sequenceManager", "polyExtrudeFace", "deltaMush", "proximityWrap", "annotationShape"}
+GEO_PASS = {"groupParts", "createColorSet"}
+DAG_XFORMS = {"transform", "joint", "ikHandle", "ikEffector", "clusterHandle", "baseLattice", "follicle", "locator"}
+TRANSFORM_ATTRS = ["translate", "rotate", "scale", "rotateOrder", "rotateAxis", "shear", "rotatePivot",
+                   "rotatePivotTranslate", "scalePivot", "scalePivotTranslate", "inheritsTransform",
+                   "offsetParentMatrix", "visibility"]
+JOINT_ATTRS = ["jointOrient", "segmentScaleCompensate", "inverseScale"]
+HEAVY_ATTRS = {"weightList", "inputTarget", "input", "outputGeometry", "originalGeometry", "cachedInputs",
+               "bindPreMatrix", "matrix", "lockWeights", "paintWeights", "ptw", "influenceColor", "dropoff",
+               "smoothness", "nurbsSamples", "driverPoints", "basePoints", "baseDirty", "vlist", "plist",
+               "deformedLatticePoints", "inputTargetGroup", "attributeAliasList", "weightedMatrix",
+               "geomMatrix", "valueCurve", "colorRamp", "falloffCurve", "edgeIndex", "inputMesh",
+               "inputCurve", "inputSurface", "geometryPath", "inCurve", "outputCurve"}
+
+
+class Blob:
+    def __init__(self):
+        self.data = bytearray()
+        self.index = {}
+        self.n = 0
+
+    def add(self, values, dtype="f8", shape=None):
+        fmt = {"f8": "d", "f4": "f", "i4": "i"}[dtype]
+        vals = list(values)
+        key = "b%d" % self.n
+        self.n += 1
+        off = len(self.data)
+        self.data += struct.pack("<%d%s" % (len(vals), fmt), *vals)
+        while len(self.data) % 8:
+            self.data += b"\0"
+        self.index[key] = {"offset": off, "dtype": dtype, "shape": shape or [len(vals)]}
+        return key
+
+
+# ----------------------------------------------------------------------------- geometry data
+
+def geo_from_mobj(obj, blob, want_topology=True):
+    t = obj.apiType()
+    if t in (om.MFn.kMeshData, om.MFn.kMesh):
+        fn = om.MFnMesh(obj)
+        pts = fn.getPoints(om.MSpace.kObject)
+        g = {"kind": "mesh", "n": len(pts), "points": blob.add([c for p in pts for c in (p.x, p.y, p.z)], "f8", [len(pts), 3])}
+        if want_topology:
+            _, tv = fn.getTriangles()
+            g["tris"] = blob.add(list(tv), "i4", [len(tv) // 3, 3])
+            counts, verts = fn.getVertices()
+            g["polyCounts"] = blob.add(list(counts), "i4")
+            g["polyVerts"] = blob.add(list(verts), "i4")
+        return g
+    if t in (om.MFn.kNurbsCurveData, om.MFn.kNurbsCurve):
+        fn = om.MFnNurbsCurve(obj)
+        cvs = fn.cvPositions(om.MSpace.kObject)
+        return {"kind": "curve", "n": len(cvs), "degree": fn.degree, "form": fn.form, "knots": list(fn.knots()),
+                "points": blob.add([c for p in cvs for c in (p.x, p.y, p.z)], "f8", [len(cvs), 3])}
+    if t in (om.MFn.kNurbsSurfaceData, om.MFn.kNurbsSurface):
+        fn = om.MFnNurbsSurface(obj)
+        cvs = fn.cvPositions(om.MSpace.kObject)
+        return {"kind": "surface", "n": len(cvs), "degreeU": fn.degreeInU, "degreeV": fn.degreeInV,
+                "nu": fn.numCVsInU, "nv": fn.numCVsInV, "formU": fn.formInU, "formV": fn.formInV,
+                "knotsU": list(fn.knotsInU()), "knotsV": list(fn.knotsInV()),
+                "points": blob.add([c for p in cvs for c in (p.x, p.y, p.z)], "f8", [len(cvs), 3])}
+    if t == om.MFn.kLattice:
+        return lattice_geo(om.MFnDagNode(obj).fullPathName(), blob)
+    return None
+
+
+def lattice_geo(name, blob):
+    """Lattice points via API 1 (no lattice function set in API 2). name = shape path or 'node.plug'."""
+    import maya.OpenMaya as om1
+    import maya.OpenMayaAnim as oma1
+    sl = om1.MSelectionList()
+    sl.add(name)
+    if "." in name.split("|")[-1]:
+        p1 = om1.MPlug()
+        sl.getPlug(0, p1)
+        lo = oma1.MFnLatticeData(p1.asMObject()).lattice()
+        fnl = oma1.MFnLattice(lo)
+    else:
+        dp = om1.MDagPath()
+        sl.getDagPath(0, dp)
+        fnl = oma1.MFnLattice(dp)
+    su = om1.MScriptUtil(); su.createFromInt(0, 0, 0)
+    ps = om1.MScriptUtil(); ps.createFromInt(0); pt = om1.MScriptUtil(); pt.createFromInt(0); pu = om1.MScriptUtil(); pu.createFromInt(0)
+    sp, tp, up = ps.asUintPtr(), pt.asUintPtr(), pu.asUintPtr()
+    fnl.getDivisions(sp, tp, up)
+    S, T, U = om1.MScriptUtil.getUint(sp), om1.MScriptUtil.getUint(tp), om1.MScriptUtil.getUint(up)
+    pts = []
+    for k in range(U):
+        for j in range(T):
+            for i in range(S):
+                p = fnl.point(i, j, k)
+                pts += [p.x, p.y, p.z]
+    return {"kind": "lattice", "n": S * T * U, "div": [S, T, U], "points": blob.add(pts, "f8", [S * T * U, 3])}
+
+
+def plug_geo(plug, blob, want_topology=True):
+    try:
+        obj = plug.asMObject()
+    except Exception:
+        return None
+    if obj.isNull():
+        return None
+    if obj.apiType() == om.MFn.kLatticeData:
+        try:
+            src = plug.sourceWithConversion() if plug.isDestination else plug
+            n = src.node()
+            while not n.hasFn(om.MFn.kLattice):
+                fnd = om.MFnDependencyNode(n)
+                # walk through deformers back to a lattice shape (static inputs)
+                nxt = None
+                for c in fnd.getConnections():
+                    if c.isDestination and om.MFnAttribute(c.attribute()).name in ("inputGeometry", "latticeInput"):
+                        nxt = c.sourceWithConversion().node()
+                        break
+                if nxt is None:
+                    return None
+                n = nxt
+            return lattice_geo(om.MFnDagNode(n).fullPathName(), blob)
+        except Exception as e:
+            print("lattice plug read failed", plug.name(), e)
+            return None
+    g = geo_from_mobj(obj, blob, want_topology)
+    try:
+        src = plug.sourceWithConversion() if plug.isDestination else plug
+        an = om.MFnAttribute(src.attribute()).name
+        if g is not None and an in ("worldMesh", "worldSpace") and src.node().hasFn(om.MFn.kDagNode):
+            # points stay local; the world matrix travels with the data (like Maya)
+            g = dict(g)
+            g["world"] = _matrix_list(om.MFnDagNode(src.node()).getPath().inclusiveMatrix())
+    except Exception as e:
+        print("world matrix failed", e)
+    return g
+
+
+def mplug(name):
+    sl = om.MSelectionList()
+    sl.add(name)
+    return sl.getPlug(0)
+
+
+def node_name(obj_or_plug):
+    n = obj_or_plug.node() if isinstance(obj_or_plug, om.MPlug) else obj_or_plug
+    if n.hasFn(om.MFn.kDagNode):
+        return _short(om.MFnDagNode(n).fullPathName())
+    return om.MFnDependencyNode(n).name()
+
+
+def ntype(n):
+    return cmds.nodeType(n)
+
+
+def is_geometry_plug(plug):
+    a = plug.attribute()
+    if a.apiType() == om.MFn.kTypedAttribute:
+        try:
+            dt = om.MFnTypedAttribute(a).attrType()
+            return dt in (om.MFnData.kMesh, om.MFnData.kNurbsCurve, om.MFnData.kNurbsSurface, om.MFnData.kLattice, om.MFnData.kAny)
+        except Exception:
+            return False
+    if a.apiType() == om.MFn.kGenericAttribute:
+        return True
+    return False
+
+
+def bake_plug_value(plug, blob):
+    """Value of a (static) plug: number/vector/matrix, or geometry dict."""
+    if is_geometry_plug(plug):
+        g = plug_geo(plug, blob)
+        return {"geo": g} if g else None
+    if plug.isCompound and not plug.isArray:
+        out = {}
+        export_plug(plug, out)
+        k = plug_key(plug)[0]
+        return out.get(k)
+    v = _simple_value(plug)
+    return v
+
+
+def _visible(n):
+    p = cmds.ls(n, long=True)[0]
+    parts = p.split("|")
+    for i in range(2, len(parts) + 1):
+        q = "|".join(parts[:i])
+        try:
+            if not cmds.getAttr(q + ".visibility"):
+                return False
+            if cmds.attributeQuery("lodVisibility", node=q, exists=True) and not cmds.getAttr(q + ".lodVisibility"):
+                return False
+        except Exception:
+            pass
+    return True
+
+
+# ----------------------------------------------------------------------------- graph walk
+
+def connections_of(name):
+    """(srcPlug, dstPlug) incoming pairs with conversion nodes kept."""
+    fn = om.MFnDependencyNode(_mobj(name))
+    res = []
+    try:
+        plugs = fn.getConnections()
+    except Exception:
+        return res
+    for p in plugs:
+        if p.isDestination:
+            s = p.sourceWithConversion()
+            if not s.isNull:
+                res.append((s, p))
+    return res
+
+
+def export_rig(roots, path, log=print):
+    t0 = time.time()
+    roots = [cmds.ls(r, long=True)[0] for r in roots if cmds.objExists(r)]
+    name = roots[0].split("|")[-1].split(":")[-1]
+    warnings = []
+    blob = Blob()
+
+    dag = []
+    for r in roots:
+        dag.append(_short(r))
+        dag += [_short(d) for d in (cmds.listRelatives(r, allDescendents=True, fullPath=True) or [])]
+    dag = list(dict.fromkeys(dag))
+    dag_set = set(dag)
+
+    # ---- controls
+    controls = {}
+    for d in dag:
+        if ntype(d) != "nurbsCurve" or cmds.getAttr(d + ".intermediateObject"):
+            continue
+        x = _short(cmds.listRelatives(d, parent=True, fullPath=True)[0])
+        if x in controls:
+            continue
+        free = []
+        for a in cmds.listAttr(x, keyable=True, unlocked=True, scalar=True) or []:
+            try:
+                p = om.MFnDependencyNode(_mobj(x)).findPlug(a, False)
+            except Exception:
+                continue
+            src = p.sourceWithConversion() if p.isDestination else om.MPlug()
+            if src.isNull or ntype(node_name(src)).startswith("animCurveT"):
+                free.append(a)
+        if free and _visible(x):
+            controls[x] = free
+    log("Ritmo: %d controls" % len(controls))
+
+    # ---- adjacency (downstream) over the whole scene graph reachable from the rig
+    down = defaultdict(set)
+    up = defaultdict(set)
+    seen = set()
+    q = deque(dag)
+    while q:
+        n = q.popleft()
+        if n in seen:
+            continue
+        seen.add(n)
+        try:
+            t = ntype(n)
+        except Exception:
+            continue
+        if t in SKIP_TYPES:
+            continue
+        for s, d in connections_of(n):
+            sn = node_name(s)
+            if ntype(sn) in SKIP_TYPES:
+                continue
+            down[sn].add(n)
+            up[n].add(sn)
+            if sn not in seen:
+                q.append(sn)
+        fn = om.MFnDependencyNode(_mobj(n))
+        try:
+            for p in fn.getConnections():
+                if p.isSource:
+                    for d in p.destinationsWithConversions():
+                        dn = node_name(d)
+                        if dn not in seen:
+                            q.append(dn)
+        except Exception:
+            pass
+        if t == "ikHandle":
+            # implicit dependency: the IK system drives the chain joints without DG connections
+            try:
+                chain = [_short(cmds.ls(j, long=True)[0]) for j in (cmds.ikHandle(n, q=True, jointList=True) or [])]
+                eff = cmds.ikHandle(n, q=True, endEffector=True)
+                src = cmds.listConnections(eff + ".translateX", source=True, destination=False) or [] if eff else []
+                if src:
+                    chain.append(_short(cmds.ls(src[0], long=True)[0]))
+                for j in chain:
+                    down[n].add(j)
+                    up[j].add(n)
+                    if j not in seen:
+                        q.append(j)
+            except Exception:
+                pass
+        if n in dag_set or cmds.objectType(n, isAType="dagNode"):
+            for c in cmds.listRelatives(n, children=True, fullPath=True) or []:
+                cs = _short(c)
+                down[n].add(cs)
+                up[cs].add(n)
+                if cs not in seen:
+                    q.append(cs)
+    # time-driven animCurves count as sources
+    dynamic = set()
+    q = deque(list(controls))
+    while q:
+        n = q.popleft()
+        if n in dynamic:
+            continue
+        dynamic.add(n)
+        for d in down.get(n, ()):
+            if d not in dynamic:
+                q.append(d)
+
+    # ---- needed outputs
+    meshes_out = [m for m in cmds.ls(type="mesh", noIntermediate=True, long=True)
+                  if any(m.startswith(r + "|") for r in roots) and _visible(m)]
+    meshes_out = [_short(m) for m in meshes_out]
+    ctrl_shapes = [s for c in controls for s in (cmds.listRelatives(c, shapes=True, fullPath=True, type="nurbsCurve") or [])
+                   if not cmds.getAttr(s + ".intermediateObject")]
+    ctrl_shapes = [_short(s) for s in ctrl_shapes]
+    needed = set(controls) | set(meshes_out) | set(ctrl_shapes)
+    for m in meshes_out:
+        needed.add(_short(cmds.listRelatives(m, parent=True, fullPath=True)[0]))
+    E = set()
+    q = deque([n for n in needed if n in dynamic])
+    while q:
+        n = q.popleft()
+        if n in E:
+            continue
+        E.add(n)
+        for s in up.get(n, ()):
+            if s in dynamic and s not in E:
+                q.append(s)
+    log("Ritmo: %d nodes reachable, %d dynamic, %d exported (constant folding)" % (len(seen), len(dynamic), len(E)))
+
+    # ---- export nodes
+    nodes = {}
+    order = []
+    conns = []
+
+    def add(n, typ):
+        d = {"name": n, "type": typ, "values": {}, "data": {}}
+        nodes[n] = d
+        order.append(n)
+        return d
+
+    for n in E:
+        t = ntype(n)
+        if t in GEO_PASS:
+            t = "geoPass"
+        if t == "ikEffector":
+            t = "transform"
+        d = add(n, t)
+
+    del _EXTRA[:]
+    for n in list(order):
+        d = nodes[n]
+        t = d["type"]
+        try:
+            _export_node(n, d, nodes, E, conns, blob, warnings)
+        except Exception as e:
+            import traceback
+            warnings.append("export %s (%s) failed: %s" % (n, t, e))
+            traceback.print_exc()
+
+    order += list(_EXTRA)
+
+    # ---- channels / shapes for controls
+    for c, free in controls.items():
+        d = nodes.get(c)
+        if d is None:
+            continue
+        attrs = {}
+        for an in free:
+            p = om.MFnDependencyNode(_mobj(c)).findPlug(an, False)
+            key, comp = plug_key(p)
+            meta = {"plug": key, "comp": comp, "nice": cmds.attributeQuery(an, node=c, niceName=True)}
+            at = cmds.getAttr(c + "." + an, type=True)
+            meta["type"] = {"doubleAngle": "angle", "doubleLinear": "distance", "bool": "bool", "enum": "enum"}.get(at, "double")
+            if meta["type"] == "enum":
+                meta["enum"] = (cmds.attributeQuery(an, node=c, listEnum=True) or [""])[0].split(":")
+            for k, fl in (("min", "minExists"), ("max", "maxExists")):
+                if cmds.attributeQuery(an, node=c, **{fl: True}):
+                    v = cmds.attributeQuery(an, node=c, **{("minimum" if k == "min" else "maximum"): True})[0]
+                    meta[k] = math.radians(v) if meta["type"] == "angle" else v
+            meta["default"] = _simple_value(p)
+            # transform limits (Attribute Editor > Limit Information)
+            lim = {"translateX": "translationX", "translateY": "translationY", "translateZ": "translationZ",
+                   "rotateX": "rotationX", "rotateY": "rotationY", "rotateZ": "rotationZ",
+                   "scaleX": "scaleX", "scaleY": "scaleY", "scaleZ": "scaleZ"}.get(an)
+            if lim:
+                try:
+                    en = cmds.transformLimits(c, q=True, **{"enable" + lim[0].upper() + lim[1:]: True})
+                    vals = cmds.transformLimits(c, q=True, **{lim: True})
+                    conv = math.radians if an.startswith("rotate") else (lambda x: x)
+                    if en[0]:
+                        meta["min"] = max(meta.get("min", -1e30), conv(vals[0]))
+                    if en[1]:
+                        meta["max"] = min(meta.get("max", 1e30), conv(vals[1]))
+                except Exception:
+                    pass
+            attrs[an] = meta
+        d["attrs"] = attrs
+        d["isControl"] = True
+        shapes = []
+        for s in cmds.listRelatives(c, shapes=True, fullPath=True, type="nurbsCurve") or []:
+            if cmds.getAttr(s + ".intermediateObject"):
+                continue
+            sn = _short(s)
+            shapes.append({"type": "curve", "node": sn if sn in nodes else None,
+                           "points": _curve_shape_points(s), "color": _color_of(s)})
+        d["shapes"] = shapes
+
+    # ---- display meshes
+    display = []
+    for m in meshes_out:
+        x = _short(cmds.listRelatives(m, parent=True, fullPath=True)[0])
+        g = geo_from_mobj(_mobj(m), blob, True)
+        display.append({"name": m, "node": m if m in nodes else None, "transform": x if x in nodes else None,
+                        "staticWorld": _matrix_list(om.MFnDagNode(_mobj(x)).getPath().inclusiveMatrix()),
+                        "geo": g})
+
+    base = path[:-10] if path.endswith(".rrig.json") else os.path.splitext(path)[0]
+    with open(base + ".rgeo", "wb") as f:
+        f.write(bytes(blob.data))
+    data = {"format": "ritmo-rig", "version": FORMAT_VERSION, "name": name,
+            "source": cmds.file(q=True, sceneName=True),
+            "nodes": [nodes[n] for n in order], "connections": conns, "display": display,
+            "geometry": os.path.basename(base) + ".rgeo", "geometryIndex": blob.index,
+            "stats": {"reachable": len(seen), "dynamic": len(dynamic), "exported": len(E), "controls": len(controls)},
+            "warnings": warnings}
+    with open(path, "w") as f:
+        json.dump(data, f)
+    log("Ritmo: exported %d nodes / %d connections / %d meshes in %.1fs -> %s" % (
+        len(order), len(conns), len(display), time.time() - t0, path))
+    for w in warnings[:60]:
+        log("  warning: " + w)
+    return data
+
+
+# ----------------------------------------------------------------------------- per node
+
+def _connect_or_bake(n, d, src, dst, E, conns, blob):
+    sn = node_name(src)
+    dk, dc = plug_key(dst)
+    if sn in E:
+        sk, sc = plug_key(src)
+        conns.append([sn, sk, sc, n, dk, dc])
+    else:
+        v = bake_plug_value(src, blob)
+        if v is None:
+            return
+        if dc >= 0:
+            cur = d["values"].get(dk)
+            if not isinstance(cur, list):
+                cur = [0.0, 0.0, 0.0]
+            while len(cur) <= dc:
+                cur.append(0.0)
+            cur[dc] = v if not isinstance(v, list) else v[0]
+            d["values"][dk] = cur
+        else:
+            d["values"][dk] = v
+
+
+def _dag_parent(n, E, d, blob):
+    p = cmds.listRelatives(n, parent=True, fullPath=True)
+    if p:
+        ps = _short(p[0])
+        if ps in E:
+            d["parent"] = ps
+        else:
+            d["values"]["parentWorld"] = _matrix_list(om.MFnDagNode(_mobj(ps)).getPath().inclusiveMatrix())
+
+
+def _weights(dnode, gi, nverts):
+    """Sparse deformer weights for geometry index gi -> (indices, values) or None (=all 1)."""
+    fn = om.MFnDependencyNode(_mobj(dnode))
+    if not fn.hasAttribute("weightList"):
+        return None
+    wl = fn.findPlug("weightList", False).elementByLogicalIndex(gi).child(0)
+    idx = wl.getExistingArrayAttributeIndices()
+    if not idx:
+        return None
+    vals = [wl.elementByLogicalIndex(i).asDouble() for i in idx]
+    full = [1.0] * nverts
+    for i, v in zip(idx, vals):
+        if i < nverts:
+            full[i] = v
+    return full
+
+
+def _members(dnode, gi, nverts):
+    """Component membership of a deformer for geometry gi (via its groupParts/groupId)."""
+    try:
+        objs = cmds.deformer(dnode, q=True, geometry=True) or []
+    except Exception:
+        objs = []
+    try:
+        sets = cmds.listConnections(dnode + ".message", type="objectSet") or []
+    except Exception:
+        sets = []
+    return None
+
+
+def _export_node(n, d, nodes, E, conns, blob, warnings):
+    t = d["type"]
+    obj = _mobj(n)
+    fn = om.MFnDependencyNode(obj)
+    inc = connections_of(n)
+
+    if t in ("transform", "joint", "ikHandle", "clusterHandle", "baseLattice"):
+        attrs = TRANSFORM_ATTRS + (JOINT_ATTRS if t == "joint" else [])
+        if t == "ikHandle":
+            attrs = attrs + ["poleVector", "twist", "ikBlend", "roll", "offset", "dTwistControlEnable", "dWorldUpType",
+                             "dForwardAxis", "dWorldUpAxis", "dTwistStart", "dTwistEnd", "rootOnCurve", "twistType",
+                             "dWorldUpVector", "dWorldUpVectorEnd", "dTwistValueType", "dTwistRampMult"]
+        for a in attrs:
+            if fn.hasAttribute(a):
+                export_plug(fn.findPlug(a, False), d["values"])
+        for a in cmds.listAttr(n, userDefined=True) or []:
+            try:
+                p_ = fn.findPlug(a, False)
+                if not p_.isChild:
+                    export_plug(p_, d["values"])
+            except Exception:
+                pass
+        d["type"] = "joint" if t == "joint" else "transform"
+        _dag_parent(n, E, d, blob)
+        for s, p in inc:
+            pk = plug_key(p)[0]
+            if pk.split("[")[0] in ("message", "startJoint", "endEffector", "ikSolver", "handlePath", "inCurve",
+                                    "dWorldUpMatrix", "dWorldUpMatrixEnd", "dTwistRamp", "instObjGroups", "drawOverride"):
+                continue
+            _connect_or_bake(n, d, s, p, E, conns, blob)
+        if t == "ikHandle":
+            _export_ik(n, d, nodes, E, conns, blob, warnings)
+        return
+
+    if t in ("mesh", "nurbsCurve", "nurbsSurface", "lattice", "locator", "follicle", "clusterHandleShape"):
+        _dag_parent(n, E, d, blob)
+        inp = {"mesh": "inMesh", "nurbsCurve": "create", "nurbsSurface": "create", "lattice": "latticeInput"}.get(t)
+        if inp:
+            p = fn.findPlug(inp, False)
+            src = p.sourceWithConversion() if p.isDestination else om.MPlug()
+            if not src.isNull and node_name(src) in E:
+                conns.append([node_name(src), plug_key(src)[0], -1, n, inp, -1])
+            else:
+                # static input: bake the shape's own local geometry
+                d["values"][inp] = {"geo": geo_from_mobj(obj, blob, t == "mesh")}
+            d["data"]["geo"] = geo_from_mobj(obj, blob, t == "mesh")
+        # per-point driven components (spine curves driven by locators, mesh pnts, ...)
+        for s_, p_ in inc:
+            pk = plug_key(p_)[0]
+            if pk.startswith(("controlPoints[", "pnts[")):
+                _connect_or_bake(n, d, s_, p_, E, conns, blob)
+        if t == "locator":
+            export_plug(fn.findPlug("localPosition", False), d["values"])
+        if t == "follicle":
+            for a in ("parameterU", "parameterV"):
+                export_plug(fn.findPlug(a, False), d["values"])
+            for s, p in inc:
+                pk = plug_key(p)[0]
+                if pk in ("inputSurface", "inputWorldMatrix", "parameterU", "parameterV", "inputMesh"):
+                    _connect_or_bake(n, d, s, p, E, conns, blob)
+        return
+
+    if t.startswith("animCurveU"):
+        d["data"]["curve"] = anim_curve_dict(n, False)
+        d["values"]["input"] = 0.0
+        for s, p in inc:
+            if plug_key(p)[0] == "input":
+                _connect_or_bake(n, d, s, p, E, conns, blob)
+        d["type"] = "animCurveU"
+        return
+
+    if t.startswith("animCurveT"):
+        d["data"]["curve"] = anim_curve_dict(n, True)
+        d["type"] = "animCurveT"
+        return
+
+    if t in CONSTRAINTS:
+        for i in range(fn.attributeCount()):
+            a = fn.attribute(i)
+            pl = om.MPlug(obj, a)
+            if pl.isChild or pl.isElement:
+                continue
+            an = om.MFnAttribute(a).name
+            if an in ("target", "message") or an in HEAVY_ATTRS:
+                continue
+            export_plug(pl, d["values"])
+        targets = []
+        tplug = fn.findPlug("target", False)
+        for idx in tplug.getExistingArrayAttributeIndices():
+            to = _target_object(n, idx)
+            if to is None:
+                continue
+            pre = "target[%d]." % idx
+            tgt = {"index": idx}
+            el = tplug.elementByLogicalIndex(idx)
+            for ci in range(el.numChildren()):
+                c = el.child(ci)
+                cn = om.MFnAttribute(c.attribute()).name
+                if cn in ("targetOffsetTranslate", "targetOffsetRotate", "targetWeight"):
+                    v = {}
+                    export_plug(c, v)
+                    d["values"].update(v)
+            if t == "pointConstraint":
+                tgt["pivot"] = list(cmds.getAttr(to + ".rotatePivot")[0]) if cmds.attributeQuery("rotatePivot", node=to, exists=True) else [0, 0, 0]
+            targets.append(tgt)
+            wp = om.MFnDependencyNode(_mobj(to)).findPlug("worldMatrix", False).elementByLogicalIndex(0)
+            if to in E:
+                conns.append([to, "worldMatrix", -1, n, pre + "tw", -1])
+            else:
+                d["values"][pre + "tw"] = _matrix_list(om.MFnMatrixData(wp.asMObject()).matrix())
+        d["data"]["targets"] = targets
+        for s, p in inc:
+            _connect_or_bake(n, d, s, p, E, conns, blob)
+        if t == "poleVectorConstraint":
+            warnings.append("poleVectorConstraint %s exported generically" % n)
+        return
+
+    exporter = SPECIAL.get(t)
+    if exporter:
+        exporter(n, d, fn, obj, inc, nodes, E, conns, blob, warnings)
+        return
+
+    # generic DG node: light attributes + connections
+    for i in range(fn.attributeCount()):
+        a = fn.attribute(i)
+        pl = om.MPlug(obj, a)
+        if pl.isChild or pl.isElement:
+            continue
+        an = om.MFnAttribute(a).name
+        if an == "message":
+            continue
+        if an in HEAVY_ATTRS and not (an == "input" and not pl.isCompound and
+                                      not om.MFnAttribute(a).accepts(om.MFnData.kMesh)):
+            continue
+        export_plug(pl, d["values"])
+    if t == "remapValue":
+        vc = []
+        p = fn.findPlug("value", False)
+        for i in p.getExistingArrayAttributeIndices():
+            e = p.elementByLogicalIndex(i)
+            vc.append([e.child(0).asDouble(), e.child(1).asDouble(), e.child(2).asInt()])
+        d["data"]["valueCurve"] = vc
+    for s, p in inc:
+        _connect_or_bake(n, d, s, p, E, conns, blob)
+
+
+def _geo_input(n, d, fn, gi, E, conns, blob, inplug="input[%d].inputGeometry"):
+    key = inplug % gi if "%" in inplug else inplug
+    p = mplug(n + "." + key)
+    src = p.sourceWithConversion() if p.isDestination else om.MPlug()
+    if not src.isNull and node_name(src) in E:
+        conns.append([node_name(src), plug_key(src)[0], -1, n, key, -1])
+        g = plug_geo(p, blob, False)
+    else:
+        g = plug_geo(p, blob, False)
+        d["values"][key] = {"geo": g}
+    return g
+
+
+def _deformer_common(n, d, fn, inc, E, conns, blob, skip_prefix=()):
+    """Geometry indices, envelope; returns list of (gi, geo)."""
+    outp = fn.findPlug("outputGeometry", False)
+    gis = [i for i in outp.getExistingArrayAttributeIndices()]
+    used = []
+    for gi in gis:
+        o = outp.elementByLogicalIndex(gi)
+        if not any(node_name(x) in E for x in o.destinationsWithConversions()):
+            continue
+        used.append((gi, _geo_input(n, d, fn, gi, E, conns, blob)))
+        gm = fn.findPlug("geomMatrix", False) if fn.hasAttribute("geomMatrix") else None
+        if gm is not None:
+            gp = gm.elementByLogicalIndex(gi) if gm.isArray else gm
+            src = gp.sourceWithConversion() if gp.isDestination else om.MPlug()
+            if not src.isNull and node_name(src) in E:
+                conns.append([node_name(src), plug_key(src)[0], -1, n, "geomMatrix[%d]" % gi, -1])
+            d["values"]["geomMatrix[%d]" % gi] = _matrix_list(om.MFnMatrixData(gp.asMObject()).matrix()) if not gp.asMObject().isNull() else _matrix_list(om.MMatrix())
+    d["values"]["envelope"] = fn.findPlug("envelope", False).asDouble()
+    for s, p in inc:
+        pk = plug_key(p)[0]
+        if pk == "envelope":
+            _connect_or_bake(n, d, s, p, E, conns, blob)
+    d["data"]["geoIndices"] = [gi for gi, _ in used]
+    return used
+
+
+def _exp_skin(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
+    used = _deformer_common(n, d, fn, inc, E, conns, blob)
+    sk = oma.MFnSkinCluster(obj)
+    infs = sk.influenceObjects()
+    mp = fn.findPlug("matrix", False)
+    bp = fn.findPlug("bindPreMatrix", False)
+    inf_data = []
+    for k, ip in enumerate(infs):
+        li = sk.indexForInfluenceObject(ip)
+        e = mp.elementByLogicalIndex(li)
+        src = e.sourceWithConversion() if e.isDestination else om.MPlug()
+        key = "matrix[%d]" % k
+        if not src.isNull and node_name(src) in E:
+            conns.append([node_name(src), plug_key(src)[0], -1, n, key, -1])
+        d["values"][key] = _matrix_list(om.MFnMatrixData(e.asMObject()).matrix())
+        b = bp.elementByLogicalIndex(li)
+        bsrc = b.sourceWithConversion() if b.isDestination else om.MPlug()
+        bkey = "bindPreMatrix[%d]" % k
+        if not bsrc.isNull and node_name(bsrc) in E:
+            conns.append([node_name(bsrc), plug_key(bsrc)[0], -1, n, bkey, -1])
+        d["values"][bkey] = _matrix_list(om.MFnMatrixData(b.asMObject()).matrix())
+        inf_data.append(_short(ip.fullPathName()))
+    d["data"]["influences"] = inf_data
+    d["data"]["method"] = fn.findPlug("skinningMethod", False).asInt()
+    if fn.hasAttribute("dqsSupportNonRigid"):
+        d["data"]["dqsNonRigid"] = int(fn.findPlug("dqsSupportNonRigid", False).asBool())
+    wl = fn.findPlug("weightList", False)
+    for gi, g in used:
+        nv = g["n"] if g else 0
+        rows, cols, vals = [], [], []
+        idx_map = {sk.indexForInfluenceObject(ip): k for k, ip in enumerate(infs)}
+        for v in range(nv):
+            wv = wl.elementByLogicalIndex(v).child(0)
+            tot = 0.0
+            for li in wv.getExistingArrayAttributeIndices():
+                w = wv.elementByLogicalIndex(li).asDouble()
+                if w != 0.0 and li in idx_map:
+                    rows.append(v); cols.append(idx_map[li]); vals.append(w)
+        d["data"]["w%d" % gi] = {"rows": blob.add(rows, "i4"), "cols": blob.add(cols, "i4"), "vals": blob.add(vals, "f8"), "nnz": len(vals)}
+    d["data"]["normalize"] = fn.findPlug("normalizeWeights", False).asInt()
+
+
+def _sample_bs_target(n, gi, ti, nv):
+    """Object-space displacement of one blendShape target (weight 1, others 0, envelope 1).
+    Temporarily disconnects/sets the weights and restores them afterwards."""
+    widx = cmds.getAttr(n + ".weight", multiIndices=True) or []
+    saved = []
+    try:
+        for i in widx:
+            pl = "%s.weight[%d]" % (n, i)
+            src = cmds.listConnections(pl, s=True, d=False, p=True) or []
+            saved.append((pl, src[0] if src else None, cmds.getAttr(pl)))
+            if src:
+                cmds.disconnectAttr(src[0], pl)
+            cmds.setAttr(pl, 0.0)
+        env_src = cmds.listConnections(n + ".envelope", s=True, d=False, p=True) or []
+        env = cmds.getAttr(n + ".envelope")
+        if env_src:
+            cmds.disconnectAttr(env_src[0], n + ".envelope")
+        cmds.setAttr(n + ".envelope", 1.0)
+
+        def pts():
+            o = mplug("%s.outputGeometry[%d]" % (n, gi)).asMObject()
+            return om.MFnMesh(o).getPoints()
+        p0 = pts()
+        cmds.setAttr("%s.weight[%d]" % (n, ti), 1.0)
+        p1 = pts()
+        cmds.setAttr(n + ".envelope", env)
+        if env_src:
+            cmds.connectAttr(env_src[0], n + ".envelope")
+        if len(p0) != nv or len(p1) != nv:
+            return None
+        return [(p1[i].x - p0[i].x, p1[i].y - p0[i].y, p1[i].z - p0[i].z) for i in range(nv)]
+    except Exception as e:
+        print("bs sample failed", n, ti, e)
+        return None
+    finally:
+        for pl, src, v in saved:
+            try:
+                if src:
+                    cmds.connectAttr(src, pl, force=True)
+                else:
+                    cmds.setAttr(pl, v)
+            except Exception:
+                pass
+
+
+def _exp_blendshape(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
+    used = _deformer_common(n, d, fn, inc, E, conns, blob)
+    wplug = fn.findPlug("weight", False)
+    widx = wplug.getExistingArrayAttributeIndices()
+    for i in widx:
+        d["values"]["weight[%d]" % i] = wplug.elementByLogicalIndex(i).asDouble()
+    for s, p in inc:
+        pk = plug_key(p)[0]
+        if pk.startswith("weight["):
+            _connect_or_bake(n, d, s, p, E, conns, blob)
+    it = fn.findPlug("inputTarget", False)
+    for gi, g in used:
+        nv = g["n"] if g else 0
+        ite = it.elementByLogicalIndex(gi)
+        base_w = [1.0] * nv
+        bw = ite.child(1) if False else None
+        targets = []
+        grp = None
+        for ci in range(ite.numChildren()):
+            c = ite.child(ci)
+            cn = om.MFnAttribute(c.attribute()).name
+            if cn == "inputTargetGroup":
+                grp = c
+            if cn == "baseWeights":
+                for k in c.getExistingArrayAttributeIndices():
+                    if k < nv:
+                        base_w[k] = c.elementByLogicalIndex(k).asDouble()
+        if grp is None:
+            continue
+        for ti in grp.getExistingArrayAttributeIndices():
+            tg = grp.elementByLogicalIndex(ti)
+            items = tg.child(0)
+            tw = [1.0] * nv
+            for ci in range(tg.numChildren()):
+                c = tg.child(ci)
+                if om.MFnAttribute(c.attribute()).name == "targetWeights":
+                    for k in c.getExistingArrayAttributeIndices():
+                        if k < nv:
+                            tw[k] = c.elementByLogicalIndex(k).asDouble()
+            iidx = items.getExistingArrayAttributeIndices()
+            if not iidx:
+                continue
+            if len(iidx) > 1 or iidx[0] != 6000:
+                warnings.append("%s target %d has in-betweens (only 6000 used)" % (n, ti))
+            ii = 6000 if 6000 in iidx else iidx[len(iidx) - 1]
+            base = "%s.inputTarget[%d].inputTargetGroup[%d].inputTargetItem[%d]" % (n, gi, ti, ii)
+            item = mplug(base)
+            pts = comps = None
+            try:
+                o = mplug(base + ".inputPointsTarget").asMObject()
+                if not o.isNull():
+                    pts = om.MFnPointArrayData(o).array()
+                o = mplug(base + ".inputComponentsTarget").asMObject()
+                if not o.isNull():
+                    comps = om.MFnComponentListData(o)
+            except Exception as e:
+                warnings.append("%s target %d read failed: %s" % (n, ti, e))
+            if pts is None or len(pts) == 0:
+                raw = cmds.getAttr(base + ".inputPointsTarget") or []
+                pts = [om.MPoint(p_[0], p_[1], p_[2]) for p_ in raw]
+            has_live = mplug(base + ".inputGeomTarget").isDestination
+            if pts is None or comps is None or has_live:
+                # live target: geometry connected to inputGeomTarget (overrides stored deltas)
+                live = mplug(base + ".inputGeomTarget") if has_live else None
+                if live is None:
+                    warnings.append("%s target %d: no stored deltas and no live target" % (n, ti))
+                    continue
+                key = "liveTarget%d_%d" % (gi, ti)
+                src = live.sourceWithConversion()
+                if node_name(src) in E:
+                    conns.append([node_name(src), plug_key(src)[0], -1, n, key, -1])
+                else:
+                    d["values"][key] = {"geo": plug_geo(live, blob, False)}
+                targets.append({"weight": "weight[%d]" % ti, "live": key, "n": 0})
+                continue
+            ids = []
+            for k in range(comps.length()):
+                fc = om.MFnSingleIndexedComponent(comps.get(k))
+                if fc.isComplete:
+                    ids += list(range(fc.elementCount if fc.elementCount else len(pts)))
+                else:
+                    ids += list(fc.getElements())
+            if not ids and len(pts):
+                ids = list(range(len(pts)))
+            pdm = mplug(n + ".inputTarget[%d].inputTargetGroup[%d].postDeformersMode" % (gi, ti))                 if cmds.attributeQuery("postDeformersMode", node=n, exists=True) else None
+            if pdm is not None and pdm.asInt() == 1:
+                # tangent-space deltas: sample the real object-space displacement in Maya
+                sd = _sample_bs_target(n, gi, ti, nv)
+                if sd is not None:
+                    rows, deltas = [], []
+                    for vi in range(nv):
+                        dx, dy, dz = sd[vi]
+                        if abs(dx) + abs(dy) + abs(dz) > 1e-9:
+                            rows.append(vi); deltas += [dx, dy, dz]
+                    targets.append({"weight": "weight[%d]" % ti, "rows": blob.add(rows, "i4"),
+                                    "deltas": blob.add(deltas, "f8"), "n": len(rows)})
+                    continue
+                warnings.append("%s target %d: tangent-space deltas could not be sampled" % (n, ti))
+            rows, deltas = [], []
+            if os.environ.get("RITMO_DEBUG_BS"):
+                print("DBGBS", n, ti, "pts", None if pts is None else len(pts), "ids", len(ids), "nv", nv, "tw0", tw[:2] if tw else None)
+            for k, vi in enumerate(ids):
+                if k >= len(pts) or vi >= nv:
+                    continue
+                s = tw[vi] * base_w[vi]
+                if s == 0:
+                    continue
+                p = pts[k]
+                rows.append(vi); deltas += [p.x * s, p.y * s, p.z * s]
+            targets.append({"weight": "weight[%d]" % ti, "rows": blob.add(rows, "i4"), "deltas": blob.add(deltas, "f8"), "n": len(rows)})
+        d["data"]["t%d" % gi] = targets
+
+
+def _exp_weightgeo(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
+    """cluster / softMod / ffd / tweak / transformGeometry common part."""
+    t = d["type"]
+    if t == "transformGeometry":
+        g = _geo_input(n, d, fn, 0, E, conns, blob, "inputGeometry")
+        d["values"]["transform"] = _matrix_list(om.MFnMatrixData(fn.findPlug("transform", False).asMObject()).matrix())
+        d["values"]["invertTransform"] = float(fn.findPlug("invertTransform", False).asBool())
+        for s, p in inc:
+            if plug_key(p)[0] == "transform":
+                _connect_or_bake(n, d, s, p, E, conns, blob)
+        return
+    used = _deformer_common(n, d, fn, inc, E, conns, blob)
+    for gi, g in used:
+        nv = g["n"] if g else 0
+        w = _weights(n, gi, nv)
+        if w is not None:
+            d["data"]["w%d" % gi] = blob.add(w, "f8")
+        # membership: vertices actually affected (deformer set); groupParts restrict via the components
+        mem = _membership(n, gi, nv)
+        if mem is not None:
+            d["data"]["m%d" % gi] = blob.add(mem, "i4")
+    skip = {"input", "outputGeometry", "weightList", "originalGeometry", "envelope", "geomMatrix", "message", "deformedLatticePoints"}
+    for i in range(fn.attributeCount()):
+        a = fn.attribute(i)
+        pl = om.MPlug(obj, a)
+        if pl.isChild or pl.isElement:
+            continue
+        an = om.MFnAttribute(a).name
+        if an in skip or an in ("cachedInputs", "attributeAliasList", "vlist", "plist", "ptw", "dropoff", "smoothness", "nurbsSamples"):
+            continue
+        if an in ("falloffCurve",):
+            fc = []
+            for k in pl.getExistingArrayAttributeIndices():
+                e = pl.elementByLogicalIndex(k)
+                fc.append([e.child(0).asDouble(), e.child(1).asDouble(), e.child(2).asInt()])
+            d["data"]["falloffCurve"] = fc
+            continue
+        export_plug(pl, d["values"])
+    for s, p in inc:
+        pk = plug_key(p)[0]
+        if pk.startswith("input[") or pk.startswith("geomMatrix") or pk == "envelope" or pk.startswith("originalGeometry"):
+            continue
+        if pk == "deformedLatticePoints":
+            src_n = node_name(s)
+            if src_n in E:
+                conns.append([src_n, plug_key(s)[0], -1, n, "deformedLatticePoints", -1])
+            else:
+                d["values"]["deformedLatticePoints"] = {"geo": plug_geo(s, blob, False)}
+            continue
+        _connect_or_bake(n, d, s, p, E, conns, blob)
+    if t == "ffd":
+        lat = cmds.listConnections(n + ".deformedLatticePoints", shapes=True) or []
+        if lat:
+            d["data"]["div"] = [cmds.getAttr(lat[0] + ".sDivisions"), cmds.getAttr(lat[0] + ".tDivisions"), cmds.getAttr(lat[0] + ".uDivisions")]
+        if "deformedLatticePoints" not in d["values"] and not any(c[3] == n and c[4] == "deformedLatticePoints" for c in conns):
+            p = fn.findPlug("deformedLatticePoints", False)
+            d["values"]["deformedLatticePoints"] = {"geo": plug_geo(p, blob, False)}
+        # base lattice shape geometry: base lattice is a unit cube (-0.5..0.5) in its space
+    if t == "tweak":
+        vl = fn.findPlug("vlist", False)
+        for gi, g in used:
+            offs = [0.0] * (3 * (g["n"] if g else 0))
+            e = vl.elementByLogicalIndex(gi).child(0)
+            for k in e.getExistingArrayAttributeIndices():
+                v = e.elementByLogicalIndex(k)
+                if 3 * k + 2 < len(offs):
+                    offs[3 * k:3 * k + 3] = [v.child(0).asDouble(), v.child(1).asDouble(), v.child(2).asDouble()]
+            d["data"]["off%d" % gi] = blob.add(offs, "f8")
+
+
+def _membership(dnode, gi, nverts):
+    """Indices of vertices in the deformer set for geometry gi; None = all."""
+    try:
+        gf = oma.MFnGeometryFilter(_mobj(dnode))
+        comp = gf.getComponentAtIndex(gi)
+        if comp.isNull():
+            return None
+        if comp.hasFn(om.MFn.kSingleIndexedComponent):
+            fc = om.MFnSingleIndexedComponent(comp)
+            if fc.isComplete:
+                return None
+            ids = sorted(i for i in fc.getElements() if i < nverts)
+            return None if len(ids) == nverts else ids
+        if comp.hasFn(om.MFn.kDoubleIndexedComponent) or comp.hasFn(om.MFn.kTripleIndexedComponent):
+            return None
+    except Exception:
+        return None
+    return None
+
+
+def _exp_cfme(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
+    inp = fn.findPlug("inputMesh", False)
+    src = inp.sourceWithConversion()
+    if not src.isNull and node_name(src) in E:
+        conns.append([node_name(src), plug_key(src)[0], -1, n, "inputMesh", -1])
+    else:
+        d["values"]["inputMesh"] = {"geo": plug_geo(inp, blob, False)}
+    mesh = om.MFnMesh(inp.asMObject())
+    pts = mesh.getPoints(om.MSpace.kObject)
+    dst = [x for x in fn.findPlug("outputCurve", False).destinationsWithConversions()]
+    curve = om.MFnNurbsCurve(dst[0].node()) if dst else om.MFnNurbsCurve(fn.findPlug("outputCurve", False).asMObject())
+    cvs = curve.cvPositions(om.MSpace.kObject)
+    idx = []
+    for c in cvs:
+        best, bd = 0, 1e30
+        for i, p in enumerate(pts):
+            dd = (p.x - c.x) ** 2 + (p.y - c.y) ** 2 + (p.z - c.z) ** 2
+            if dd < bd:
+                best, bd = i, dd
+        if bd > 1e-6:
+            warnings.append("curveFromMeshEdge %s: CV not on a vertex (%.4f)" % (n, bd))
+        idx.append(best)
+    d["data"]["vertexIds"] = idx
+    d["data"]["curve"] = {"kind": "curve", "n": len(cvs), "degree": curve.degree, "form": curve.form, "knots": list(curve.knots())}
+
+
+def _exp_curvenode(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
+    """pointOnCurveInfo / motionPath / curveInfo / follicle-like readers of geometry."""
+    for i in range(fn.attributeCount()):
+        a = fn.attribute(i)
+        pl = om.MPlug(obj, a)
+        if pl.isChild or pl.isElement:
+            continue
+        an = om.MFnAttribute(a).name
+        if an in HEAVY_ATTRS or an == "message":
+            continue
+        export_plug(pl, d["values"])
+    for s, p in inc:
+        pk = plug_key(p)[0]
+        if pk in ("inputCurve", "geometryPath", "inputSurface"):
+            sn = node_name(s)
+            if sn in E:
+                conns.append([sn, plug_key(s)[0], -1, n, pk, -1])
+            else:
+                d["values"][pk] = {"geo": plug_geo(s, blob, False)}
+            continue
+        _connect_or_bake(n, d, s, p, E, conns, blob)
+
+
+def _export_ik(n, d, nodes, E, conns, blob, warnings):
+    solver = cmds.ikHandle(n, q=True, solver=True) or "ikRPsolver"
+    joints = [_short(cmds.ls(j, long=True)[0]) for j in (cmds.ikHandle(n, q=True, jointList=True) or [])]
+    eff = cmds.ikHandle(n, q=True, endEffector=True)
+    end = None
+    if eff:
+        src = cmds.listConnections(eff + ".translateX", source=True, destination=False) or []
+        if src:
+            end = _short(cmds.ls(src[0], long=True)[0])
+    if not joints or end is None:
+        warnings.append("ik %s: could not resolve chain" % n)
+        return
+    chain = joints + [end]
+    sname = n + "__ik"
+    s = {"name": sname, "type": "ikSpline" if solver == "ikSplineSolver" else "ikSolver", "values": {}, "data": {}}
+    s["data"]["chainNames"] = chain
+    s["data"]["solver"] = solver
+    s["data"]["restRotate"] = [[math.radians(a) for a in cmds.getAttr(j + ".rotate")[0]] for j in chain]
+    for j in chain:
+        if j not in E:
+            warnings.append("ik %s: joint %s static (skipped)" % (n, j))
+            return
+    for a in ("twist", "ikBlend", "roll", "offset", "dTwistControlEnable", "dWorldUpType", "dForwardAxis", "dWorldUpAxis",
+              "dTwistStart", "dTwistEnd", "rootOnCurve", "twistType", "dTwistValueType", "dTwistRampMult"):
+        if cmds.attributeQuery(a, node=n, exists=True):
+            v = cmds.getAttr(n + "." + a)
+            s["values"][a] = math.radians(v) if a in ("twist", "roll", "dTwistStart", "dTwistEnd") else float(v)
+            conns.append([n, a, -1, sname, a, -1])
+    for a in ("poleVector", "dWorldUpVector", "dWorldUpVectorEnd"):
+        if cmds.attributeQuery(a, node=n, exists=True):
+            s["values"][a] = list(cmds.getAttr(n + "." + a)[0])
+            conns.append([n, a, -1, sname, a, -1])
+    for a in ("dWorldUpMatrix", "dWorldUpMatrixEnd"):
+        if cmds.attributeQuery(a, node=n, exists=True):
+            p = mplug(n + "." + a)
+            src = p.sourceWithConversion() if p.isDestination else om.MPlug()
+            if not src.isNull and node_name(src) in E:
+                conns.append([node_name(src), plug_key(src)[0], -1, sname, a, -1])
+            s["values"][a] = _matrix_list(om.MFnMatrixData(p.asMObject()).matrix())
+    if solver == "ikSplineSolver":
+        # twist ramp (dTwistValueType = Ramp): entries (position, value in degrees), values may be driven
+        rsrc = cmds.listConnections(n + ".dTwistRamp", s=True, d=False) or []
+        if rsrc and cmds.objectType(rsrc[0]) == "ramp":
+            r = rsrc[0]
+            ramp = []
+            for k in cmds.getAttr(r + ".colorEntryList", multiIndices=True) or []:
+                base = "%s.colorEntryList[%d]" % (r, k)
+                key = "rampV%d" % k
+                s["values"][key] = float(cmds.getAttr(base + ".colorR"))
+                src = None
+                for pl in (base + ".colorR", base + ".color"):
+                    c_ = cmds.listConnections(pl, s=True, d=False, p=True) or []
+                    if c_:
+                        src = mplug(pl).sourceWithConversion()
+                        break
+                if src is not None and node_name(src) in E:
+                    sk, sc = plug_key(src)
+                    conns.append([node_name(src), sk, sc, sname, key, -1])
+                ramp.append([float(cmds.getAttr(base + ".position")), key])
+            s["data"]["twistRamp"] = sorted(ramp)
+            s["data"]["rampInterp"] = int(cmds.getAttr(r + ".interpolation"))
+        cp = mplug(n + ".inCurve")
+        src = cp.sourceWithConversion()
+        if not src.isNull and node_name(src) in E:
+            conns.append([node_name(src), plug_key(src)[0], -1, sname, "inCurve", -1])
+        else:
+            s["values"]["inCurve"] = {"geo": plug_geo(cp, blob, False)}
+        s["data"]["restWorld"] = [_matrix_list(om.MFnDagNode(_mobj(j)).getPath().inclusiveMatrix()) for j in chain]
+    conns.append([n, "worldMatrix", -1, sname, "handleWorld", -1])
+    hp = d.get("parent")
+    if hp:
+        conns.append([hp, "worldMatrix", -1, sname, "handleParentWorld", -1])
+    else:
+        s["values"]["handleParentWorld"] = d["values"].get("parentWorld", _matrix_list(om.MMatrix()))
+    sp = nodes.get(chain[0], {}).get("parent")
+    if sp:
+        conns.append([sp, "worldMatrix", -1, sname, "rootParentWorld", -1])
+    else:
+        p = cmds.listRelatives(chain[0], parent=True, fullPath=True)
+        s["values"]["rootParentWorld"] = _matrix_list(om.MFnDagNode(_mobj(p[0])).getPath().inclusiveMatrix()) if p else _matrix_list(om.MMatrix())
+    for i, j in enumerate(chain):
+        conns.append([j, "translate", -1, sname, "jt%d" % i, -1])
+        conns.append([j, "scale", -1, sname, "js%d" % i, -1])
+    for i, j in enumerate(chain[:-1]):
+        conns.append([sname, "outRotate%d" % i, -1, j, "rotate", -1])
+    nodes[sname] = s
+    # appended at the end of export order by caller via nodes dict
+    _EXTRA.append(sname)
+
+
+_EXTRA = []
+
+SPECIAL = {
+    "skinCluster": _exp_skin,
+    "blendShape": _exp_blendshape,
+    "cluster": _exp_weightgeo,
+    "softMod": _exp_weightgeo,
+    "ffd": _exp_weightgeo,
+    "tweak": _exp_weightgeo,
+    "transformGeometry": _exp_weightgeo,
+    "curveFromMeshEdge": _exp_cfme,
+    "pointOnCurveInfo": _exp_curvenode,
+    "motionPath": _exp_curvenode,
+    "curveInfo": _exp_curvenode,
+}

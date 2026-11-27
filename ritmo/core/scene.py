@@ -1,0 +1,507 @@
+"""Scene: rig instances, animation, frame cache, undo, save/load."""
+import copy
+import json
+import math
+import os
+import time
+
+import numpy as np
+
+from .graph import Rig
+from .animation import AnimCurve
+
+
+class RigInstance:
+    def __init__(self, rig, namespace):
+        self.rig = rig
+        self.namespace = namespace
+        # animation layers: [0] = base layer (absolute values), [1..] = additive layers (offsets)
+        self.layer_curves = [{cid: c.copy() for cid, c in rig.initial_anim.items()}]
+        self.layers_meta = None                # shared Scene.layers list (name/weight/mute/solo)
+        self.active = 0
+        self.static = dict(rig.rest_values)    # values of un-keyed channels (base layer)
+        self.visible = True
+        self.engine = getattr(rig, "engine", False)
+        self.pick_map = {} if self.engine else self._build_pick_map()
+
+    def _build_pick_map(self):
+        """joint name -> control node that (closest) drives it. Used for picking on geometry."""
+        rig = self.rig
+        res = {}
+        for n in rig.nodes.values():
+            if n.type != "joint":
+                continue
+            seen = {n.name}
+            frontier = [n]
+            found = None
+            for _ in range(40):
+                nxt = []
+                for x in frontier:
+                    srcs = [p[3] for p in x.pulls if p[3] is not None]
+                    if x.parent is not None and x.type != "joint":
+                        srcs.append(x.parent)
+                    if x.type == "ikSolver":
+                        srcs = [p[3] for p in x.pulls if p[0] == "handleWorld" and p[3] is not None] + srcs
+                    for s in srcs:
+                        if s.name in seen:
+                            continue
+                        seen.add(s.name)
+                        if s.is_control:
+                            found = s
+                            break
+                        nxt.append(s)
+                    if found:
+                        break
+                if found or not nxt:
+                    break
+                frontier = nxt
+            if found is None and n.parent is not None and n.parent.name in res:
+                found = res[n.parent.name]
+            if found is not None:
+                res[n.name] = found
+        return res
+
+    # ---- layers
+    @property
+    def curves(self):
+        """Curves of the active layer (what the graph editor and keying tools edit)."""
+        return self.layer_curves[self.active]
+
+    @curves.setter
+    def curves(self, d):
+        self.layer_curves[self.active] = d
+
+    def _layer_on(self, li):
+        metas = self.layers_meta or []
+        if li - 1 >= len(metas):
+            return 0.0
+        m = metas[li - 1]
+        if m.get("mute"):
+            return 0.0
+        if any(x.get("solo") for x in metas) and not m.get("solo"):
+            return 0.0
+        return float(m.get("weight", 1.0))
+
+    def base_value(self, cid, frame):
+        c = self.layer_curves[0].get(cid)
+        if c is not None and c.keys:
+            return c.evaluate(frame)
+        return self.static.get(cid, 0.0)
+
+    def layer_offset(self, cid, frame, skip=-1):
+        off = 0.0
+        for li in range(1, len(self.layer_curves)):
+            if li == skip:
+                continue
+            c = self.layer_curves[li].get(cid)
+            if c is not None and c.keys:
+                w = self._layer_on(li)
+                if w:
+                    off += w * c.evaluate(frame)
+        return off
+
+    def channel_value(self, cid, frame):
+        return self.base_value(cid, frame) + self.layer_offset(cid, frame)
+
+    def to_layer_value(self, cid, frame, value, li=None):
+        """Absolute channel value -> key value on layer li (offset for additive layers)."""
+        li = self.active if li is None else li
+        if li == 0:
+            return value - self.layer_offset(cid, frame)
+        w = self._layer_on(li) or 1.0
+        return (value - self.base_value(cid, frame) - self.layer_offset(cid, frame, skip=li)) / w
+
+    def all_values(self, frame):
+        vals = dict(self.static)
+        for cid, c in self.layer_curves[0].items():
+            if c.keys:
+                vals[cid] = c.evaluate(frame)
+        for li in range(1, len(self.layer_curves)):
+            w = self._layer_on(li)
+            if not w:
+                continue
+            for cid, c in self.layer_curves[li].items():
+                if c.keys:
+                    vals[cid] = vals.get(cid, 0.0) + w * c.evaluate(frame)
+        return vals
+
+    def apply(self, frame, pending=None, settle=True):
+        rig = self.rig
+        if self.engine:
+            vals = self.all_values(frame)
+            if pending:
+                vals.update(pending)
+            rig.apply_values(vals)
+            rig.evaluate(settle)
+            return
+        vals = self.all_values(frame)
+        for cid, ch in rig.channels.items():
+            if pending and cid in pending:
+                ch.set(pending[cid])
+            else:
+                ch.set(vals.get(cid, 0.0))
+        rig.evaluate()
+
+
+class Scene:
+    def __init__(self):
+        self.rigs = []
+        self.fps = 24.0
+        self.start = 1
+        self.end = 120
+        self.frame = 1
+        self.pending = {}          # (rig index, cid) -> value (unkeyed edits at current frame)
+        self.cache = {}            # frame -> [snapshot per rig]
+        self.undo_stack = []
+        self.redo_stack = []
+        self.path = None
+        self.listeners = []
+        self.layers = []           # additive animation layers: {name, weight, mute, solo}
+        self.active_layer = 0      # 0 = base
+
+    # ------------------------------------------------------------- rigs
+    def add_rig(self, path, namespace=None):
+        with open(path, "r", encoding="utf-8") as f:
+            head = f.read(400)
+        if '"version": 2' in head or '"version":2' in head:
+            from ..engine.adapter import EngineRig
+            rig = EngineRig(path)
+        else:
+            rig = Rig(path)
+        ns = namespace or rig.name
+        names = {r.namespace for r in self.rigs}
+        base, i = ns, 1
+        while ns in names:
+            i += 1
+            ns = "%s%d" % (base, i)
+        inst = RigInstance(rig, ns)
+        inst.path = os.path.abspath(path)
+        inst.layers_meta = self.layers
+        for _ in self.layers:
+            inst.layer_curves.append({})
+        inst.active = self.active_layer
+        self.rigs.append(inst)
+        anim_end = [k.t for c in inst.curves.values() for k in c.keys]
+        if anim_end and len(self.rigs) == 1:
+            self.end = max(self.end, int(max(anim_end)))
+        self.invalidate()
+        return inst
+
+    # ------------------------------------------------------------- evaluation
+    def pending_for(self, ri):
+        return {cid: v for (r, cid), v in self.pending.items() if r == ri}
+
+    def evaluate(self, frame=None, use_pending=True, settle=True):
+        frame = self.frame if frame is None else frame
+        if len(self.rigs) > 1:
+            # rigs are independent programs: evaluate them in parallel (the VM releases the GIL)
+            from concurrent.futures import ThreadPoolExecutor
+            if not hasattr(self, "_pool"):
+                self._pool = ThreadPoolExecutor(max_workers=8)
+
+            def one(ri):
+                inst = self.rigs[ri]
+                inst.apply(frame, self.pending_for(ri) if use_pending else None, settle)
+                return inst.rig.snapshot()
+            return list(self._pool.map(one, range(len(self.rigs))))
+        snaps = []
+        for ri, inst in enumerate(self.rigs):
+            inst.apply(frame, self.pending_for(ri) if use_pending else None, settle)
+            snaps.append(inst.rig.snapshot())
+        return snaps
+
+    def snapshot(self, frame, live=False):
+        """Snapshot for display: live when there are pending edits, cached otherwise.
+        live=True (dragging a manipulator): single pass through dependency cycles."""
+        f = int(round(frame))
+        if self.pending and abs(frame - self.frame) < 1e-6:
+            return self.evaluate(frame, settle=not live)
+        if f == frame and f in self.cache:
+            return self.cache[f]
+        snaps = self.evaluate(frame, use_pending=False)
+        if f == frame:
+            self.cache[f] = snaps
+        return snaps
+
+    def fill_cache(self, budget_s=0.006):
+        """Evaluate un-cached frames for up to budget seconds. Returns True when complete."""
+        t0 = time.perf_counter()
+        order = list(range(self.frame, self.end + 1)) + list(range(self.start, self.frame))
+        for f in order:
+            if f in self.cache:
+                continue
+            self.cache[f] = self.evaluate(f, use_pending=False)
+            if time.perf_counter() - t0 > budget_s:
+                # restore live state of current frame
+                return False
+        return True
+
+    def cache_ratio(self):
+        n = self.end - self.start + 1
+        return sum(1 for f in range(self.start, self.end + 1) if f in self.cache) / max(1, n)
+
+    def invalidate(self, frames=None):
+        if frames is None:
+            self.cache.clear()
+        else:
+            for f in frames:
+                self.cache.pop(f, None)
+        for l in self.listeners:
+            l()
+
+    def set_frame(self, f):
+        if f != self.frame:
+            self.pending.clear()
+        self.frame = f
+
+    # ------------------------------------------------------------- editing
+    def _state(self):
+        return {"rigs": [([{k: c.copy() for k, c in lc.items()} for lc in r.layer_curves], dict(r.static))
+                         for r in self.rigs],
+                "layers": copy.deepcopy(self.layers), "active": self.active_layer}
+
+    def checkpoint(self):
+        state = self._state()
+        self.undo_stack.append(state)
+        if len(self.undo_stack) > 200:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+
+    def _restore(self, state):
+        self.layers[:] = state["layers"]
+        for r, (lcs, static) in zip(self.rigs, state["rigs"]):
+            r.layer_curves = lcs
+            r.static = static
+        self.set_active_layer(min(state["active"], len(self.layers)))
+        self.pending.clear()
+        self.invalidate()
+
+    def undo(self):
+        if not self.undo_stack:
+            return False
+        self.redo_stack.append(self._state())
+        self._restore(self.undo_stack.pop())
+        return True
+
+    def redo(self):
+        if not self.redo_stack:
+            return False
+        self.undo_stack.append(self._state())
+        self._restore(self.redo_stack.pop())
+        return True
+
+    # ------------------------------------------------------------- layers
+    def set_active_layer(self, li):
+        self.active_layer = li
+        for r in self.rigs:
+            r.active = li
+        self.pending.clear()
+
+    def add_layer(self, name=None):
+        self.checkpoint()
+        name = name or "Layer%d" % (len(self.layers) + 1)
+        self.layers.append({"name": name, "weight": 1.0, "mute": False, "solo": False})
+        for r in self.rigs:
+            r.layer_curves.append({})
+        self.set_active_layer(len(self.layers))
+        self.invalidate()
+        return len(self.layers)
+
+    def delete_layer(self, li):
+        if li <= 0 or li > len(self.layers):
+            return
+        self.checkpoint()
+        del self.layers[li - 1]
+        for r in self.rigs:
+            del r.layer_curves[li]
+        self.set_active_layer(li - 1 if self.active_layer >= li else self.active_layer)
+        self.invalidate()
+
+    def move_layer(self, li, d):
+        j = li + d
+        if li <= 0 or j <= 0 or j > len(self.layers):
+            return
+        self.layers[li - 1], self.layers[j - 1] = self.layers[j - 1], self.layers[li - 1]
+        for r in self.rigs:
+            r.layer_curves[li], r.layer_curves[j] = r.layer_curves[j], r.layer_curves[li]
+        if self.active_layer == li:
+            self.set_active_layer(j)
+        self.invalidate()
+
+    def merge_layer(self, li, mode="union"):
+        """Flatten layer li into the base layer. union: keys at every key time of either curve;
+        bake: a key on every frame (exact)."""
+        if li <= 0 or li > len(self.layers):
+            return
+        self.checkpoint()
+        for r in self.rigs:
+            w = r._layer_on(li)
+            for cid, c in r.layer_curves[li].items():
+                if not c.keys or not w:
+                    continue
+                base = r.layer_curves[0].get(cid)
+                times = set(k.t for k in c.keys)
+                if base is not None and base.keys:
+                    times |= set(k.t for k in base.keys)
+                if mode == "bake":
+                    times = set(range(int(min(times)), int(max(times)) + 1))
+                vals = {t: r.base_value(cid, t) + w * c.evaluate(t) for t in times}
+                nb = base.copy() if base is not None else AnimCurve()
+                for t, v in vals.items():
+                    nb.set_key(t, v)
+                r.layer_curves[0][cid] = nb
+        del self.layers[li - 1]
+        for r in self.rigs:
+            del r.layer_curves[li]
+        self.set_active_layer(0)
+        self.invalidate()
+
+    def current_value(self, ri, cid):
+        if (ri, cid) in self.pending:
+            return self.pending[(ri, cid)]
+        return self.rigs[ri].channel_value(cid, self.frame)
+
+    def set_value(self, ri, cid, value, autokey=False):
+        inst = self.rigs[ri]
+        ch = inst.rig.channels[cid]
+        if ch.minv is not None:
+            value = max(ch.minv, value)
+        if ch.maxv is not None:
+            value = min(ch.maxv, value)
+        c = inst.curves.get(cid)
+        if c is not None and c.keys:
+            if autokey:
+                c.set_key(self.frame, inst.to_layer_value(cid, self.frame, value))
+                self.pending.pop((ri, cid), None)
+                self.invalidate()
+            else:
+                self.pending[(ri, cid)] = value
+        elif inst.active == 0:
+            inst.static[cid] = value - inst.layer_offset(cid, self.frame)
+            self.invalidate()
+        elif autokey:
+            inst.curves[cid] = AnimCurve()
+            inst.curves[cid].set_key(self.frame, inst.to_layer_value(cid, self.frame, value))
+            self.pending.pop((ri, cid), None)
+            self.invalidate()
+        else:
+            # additive layer without keys on this channel: the edit stays pending until keyed
+            self.pending[(ri, cid)] = value
+
+    def set_key(self, ri, cids, frame=None, tangent=None):
+        frame = self.frame if frame is None else frame
+        inst = self.rigs[ri]
+        for cid in cids:
+            v = self.current_value(ri, cid) if frame == self.frame else inst.channel_value(cid, frame)
+            c = inst.curves.get(cid)
+            if c is None:
+                c = inst.curves[cid] = AnimCurve()
+            c.set_key(frame, inst.to_layer_value(cid, frame, v), tangent)
+            self.pending.pop((ri, cid), None)
+        self.invalidate()
+
+    def delete_keys(self, ri, cids, frame=None):
+        frame = self.frame if frame is None else frame
+        inst = self.rigs[ri]
+        for cid in cids:
+            c = inst.curves.get(cid)
+            if c:
+                v = c.evaluate(frame)
+                c.remove_key(frame)
+                if not c.keys:
+                    del inst.curves[cid]
+                    if inst.active == 0:
+                        inst.static[cid] = v
+        self.invalidate()
+
+    def key_times(self, ri, cids):
+        ts = set()
+        inst = self.rigs[ri]
+        for cid in cids:
+            c = inst.curves.get(cid)
+            if c:
+                ts.update(k.t for k in c.keys)
+        return sorted(ts)
+
+    def tween(self, ri, cids, amount):
+        """Breakdown between previous and next key (0 = prev, 1 = next)."""
+        inst = self.rigs[ri]
+        for cid in cids:
+            c = inst.curves.get(cid)
+            if not c or not c.keys:
+                continue
+            prev = [k for k in c.keys if k.t < self.frame - 1e-6]
+            nxt = [k for k in c.keys if k.t > self.frame + 1e-6]
+            if not prev or not nxt:
+                continue
+            a, b = prev[-1].v, nxt[0].v
+            c.set_key(self.frame, a + (b - a) * amount)
+        self.invalidate()
+
+    def reset_channels(self, ri, cids):
+        inst = self.rigs[ri]
+        for cid in cids:
+            self.set_value(ri, cid, inst.rig.rest_values.get(cid, 0.0))
+
+    # ------------------------------------------------------------- io
+    def save(self, path, set_path=True):
+        data = {"format": "ritmo-scene", "version": 1, "fps": self.fps, "start": self.start,
+                "end": self.end, "frame": self.frame, "rigs": []}
+        for r in self.rigs:
+            data["rigs"].append({"path": r.path, "namespace": r.namespace,
+                                 "curves": {k: c.to_dict() for k, c in r.layer_curves[0].items()},
+                                 "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in r.layer_curves[1:]],
+                                 "static": r.static})
+        data["layers"] = self.layers
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, path)          # atomic: a crash never leaves a half-written scene
+        if set_path:
+            self.path = path
+
+    def load(self, path):
+        with open(path) as f:
+            data = json.load(f)
+        self.rigs = []
+        self.layers[:] = data.get("layers", [])
+        self.active_layer = 0
+        base = os.path.dirname(os.path.abspath(path))
+        for rd in data["rigs"]:
+            p = rd["path"]
+            if not os.path.exists(p):
+                p = os.path.join(base, os.path.basename(p))
+            inst = self.add_rig(p, rd["namespace"])
+            inst.layer_curves = [{k: AnimCurve.from_dict(c) for k, c in rd["curves"].items()}] + \
+                [{k: AnimCurve.from_dict(c) for k, c in lc.items()} for lc in rd.get("layerCurves", [])]
+            while len(inst.layer_curves) < len(self.layers) + 1:
+                inst.layer_curves.append({})
+            inst.active = 0
+            inst.static.update(rd.get("static", {}))
+        self.fps = data.get("fps", 24); self.start = data.get("start", 1); self.end = data.get("end", 120)
+        self.frame = data.get("frame", self.start)
+        self.path = path
+        self.undo_stack.clear(); self.redo_stack.clear()
+        self.invalidate()
+
+    def export_animation(self, path):
+        """Write .ranim.json that ritmo_maya.import_animation() applies in Maya."""
+        data = {"format": "ritmo-anim", "version": 1, "fps": self.fps, "start": self.start, "end": self.end, "rigs": []}
+        for r in self.rigs:
+            chans = {cid: {"type": ch.kind} for cid, ch in r.rig.channels.items()}
+            curves = {k: c.to_dict() for k, c in r.layer_curves[0].items() if c.keys}
+            layered = set()
+            for li in range(1, len(r.layer_curves)):
+                if r._layer_on(li):
+                    layered |= {cid for cid, c in r.layer_curves[li].items() if c.keys}
+            for cid in layered:
+                # additive layers are baked per frame so Maya gets the exact result
+                curves[cid] = {"keys": [[f, r.channel_value(cid, f), "linear", "linear", 0.0, 0.0]
+                                        for f in range(self.start, self.end + 1)]}
+            # statics that differ from rest become single keys so Maya gets the pose
+            for cid, v in r.static.items():
+                if cid not in curves and abs(v - r.rig.rest_values.get(cid, 0.0)) > 1e-9:
+                    curves[cid] = {"keys": [[self.start, v, "auto", "auto", 0.0, 0.0]]}
+            data["rigs"].append({"namespace": r.namespace, "rigName": r.rig.name, "curves": curves, "channels": chans})
+        with open(path, "w") as f:
+            json.dump(data, f, indent=1)

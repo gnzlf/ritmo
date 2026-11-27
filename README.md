@@ -1,0 +1,181 @@
+# Ritmo — animación open source para rigs de Maya
+
+Ritmo es una herramienta de animación libre y sin fines de lucro, inspirada en el flujo de trabajo de Rumba:
+**riggeas en Maya, animas en Ritmo y devuelves la animación a Maya.** El objetivo es un playback
+rápido y estable, y posar de forma inmediata.
+
+## Estado actual (v0.1)
+
+| Área | Qué hace hoy |
+|---|---|
+| **Puente con Maya** (`maya_plugin/ritmo_maya.py`) | Exporta transforms, joints (jointOrient, rotateAxis, segment scale compensate, offsetParentMatrix), constraints (parent/point/orient/aim/scale/poleVector), IK RP/SC, driven keys, unitConversion y más de 25 nodos utilitarios (multiplyDivide, PMA, condition, reverse, blendColors, setRange, remapValue, multMatrix, decomposeMatrix, blendMatrix…), formas de controles NURBS y mallas skineadas. |
+| **Paridad con Maya** | En el rig de prueba, el error máximo es **0,00004** en las matrices de mundo de todos los joints y controles en 12 poses aleatorias. Los vértices skineados coinciden hasta el 7.º decimal. Las curvas de animación vuelven a Maya con un error de 1e-16 en ambos sentidos. |
+| **Motor** | El grafo se compila en un programa plano ordenado topológicamente. Los nodos no soportados se hornean como valores estáticos y el exportador avisa de ellos. |
+| **Playback** | Los frames se cachean en segundo plano (barra verde en el timeline) y el skinning se hace en la GPU: por frame solo se suben las matrices de los joints. Unos 130–170 fps con ghosts activos en una RTX 3070. |
+| **Animación** | Gizmos de mover y rotar en mundo o local, auto key estilo Maya (crea keys solo en canales que ya tienen animación), set key, borrar key, copiar y pegar pose, reset, tween/breakdown y undo/redo. |
+| **Selección** | Clic en curvas, selección por marco y **clic directo sobre la geometría**, que selecciona el control que mueve esa zona (como en Rumba). |
+| **Visualización** | Ghosts/onion skin, motion trails con las keys marcadas, joints y grid. |
+| **Editores** | Graph editor (mover keys, box select, tangentes auto/spline/linear/flat/step, F para encuadrar), timeline con keys y caché, channel box con virtual slider (botón central), outliner. |
+| **Archivos** | Escena `.ritmo`, rig `.rrig.json` + `.rgeo` (binario), animación `.ranim.json` para Maya. |
+
+## Instalación (Windows)
+
+Descarga `RitmoSetup-<versión>.exe` de la página de *Releases* del repositorio y ejecútalo.
+
+- Instala por usuario, sin permisos de administrador, en `%LOCALAPPDATA%\Programs\Ritmo`.
+- Crea accesos en el menú Inicio y el escritorio, asocia los archivos `.ritmo` y aparece en "Agregar o quitar programas".
+- Al instalar se precompila el motor (1–2 min una sola vez), así que la app abre en segundos.
+- Modo silencioso: `RitmoSetup.exe /S` (opcional `/D=carpeta`).
+
+**Actualizaciones automáticas:**
+- Al arrancar, Ritmo consulta la última *release* de GitHub (`ritmo.UPDATE_REPO`, o `RITMO_UPDATE_REPO`). También puedes comprobarlo en *Help → Check for updates*.
+- Si hay una versión nueva, la descarga, cierra Ritmo, instala encima y lo vuelve a abrir.
+- `RITMO_NO_UPDATE_CHECK=1` desactiva la comprobación.
+
+**Publicar una versión:**
+1. Sube `__version__` en `ritmo/__init__.py`.
+2. Haz `git tag vX.Y.Z` y `git push --tags`.
+3. El workflow `.github/workflows/release.yml` compila el instalador en Windows y crea la *release*.
+
+Desde el PC también sirve: `.venv\Scripts\python packaging\release.py`.
+
+**Compilar localmente:** `.venv\Scripts\python packaging\build.py` genera `dist\Ritmo\Ritmo.exe` y `dist\RitmoSetup-<versión>.exe` (PyInstaller).
+
+## Uso
+
+```powershell
+py -3.13 -m venv .venv; .venv\Scripts\pip install -r requirements.txt
+.\ritmo.bat samples\hero.rrig.json
+```
+
+**En Maya** (añade `maya_plugin` al PYTHONPATH o copia el archivo a tu carpeta de scripts):
+
+```python
+import ritmo_maya
+ritmo_maya.show_ui()      # selecciona el grupo raíz del rig -> "Export selected rig to Ritmo"
+ritmo_maya.import_animation("C:/shots/sh010.ranim.json", namespace="hero01")
+```
+
+### Atajos (estilo Maya)
+`Q/W/E` seleccionar/mover/rotar · `X` mundo/local · `S` key · `Shift+W/E` key de traslación/rotación ·
+`Alt+Shift+S` borrar key · `,` `.` key anterior/siguiente · `Alt+,` `Alt+.` frame anterior/siguiente · `Espacio` play ·
+`G` ghosts · `F` encuadrar · `Ctrl+Z/Y` undo/redo · `Ctrl+C/V` copiar/pegar pose · `Ctrl+R` reset ·
+`Alt+LMB/MMB/RMB` cámara · botón central en el channel box = virtual slider.
+
+## Tests
+
+```powershell
+& "C:\Program Files\Autodesk\Maya2024\bin\mayapy.exe" tests\maya_build_test_rig.py samples   # construye y exporta el rig de prueba en Maya
+.venv\Scripts\python tests\test_parity.py samples\hero.rrig.json samples\hero_poses.json   # Ritmo vs Maya
+.venv\Scripts\python tests\ui_smoke.py samples\hero.rrig.json samples                     # UI, benchmark, gizmo, undo
+```
+
+## Arquitectura
+
+```
+maya_plugin/ritmo_maya.py   exportador de rigs + importador de animación (OpenMaya API 2.0)
+ritmo/core/mathutil.py      matrices estilo Maya (vectores fila, rotate orders, cuaterniones)
+ritmo/core/nodes.py         implementación de los nodos (transform/joint, constraints, IK, utilidades)
+ritmo/core/graph.py         carga, resolución de plugs, orden topológico y evaluación
+ritmo/core/animation.py     curvas Hermite compatibles con las tangentes de Maya
+ritmo/core/scene.py         instancias de rigs, keys, caché por frame, undo, guardar/cargar
+ritmo/ui/                   viewport OpenGL (skinning GPU, picking por ID), paneles y ventana principal
+```
+
+Decisiones clave:
+* Todo se maneja en **unidades internas de Maya** (radianes, cm), así `unitConversion` y los nodos se comportan igual que en el DG.
+* Las lecturas de `parentMatrix`/`parentInverseMatrix` se redirigen al `worldMatrix` del padre. Esto elimina los falsos ciclos típicos de los constraints.
+* El IK se resuelve de forma analítica desde la pose de reposo (sin drift) y alinea el plano con la normal, así que también funciona con la cadena totalmente estirada.
+
+## Motor v2 para rigs de producción (`ritmo/engine`)
+
+Para rigs grandes, como el personaje de producción de prueba (Advanced Skeleton) (11k nodos, 307 controles, 35k vértices visibles), hay un motor nuevo:
+
+1. **Exportador v2** (`maya_plugin/ritmo_export.py`, `ritmo_export.export_rig([...], "x.rrig.json")`). Exporta el subgrafo dinámico (todo lo que depende de un control), incluida la geometría, y hornea los valores estáticos (constant folding). Además del grafo de transforms, cubre skinCluster (LBS y DQ), blendShape, cluster, softMod, ffd local y global, tweak, transformGeometry, curveFromMeshEdge, pointOnCurveInfo, motionPath, curveInfo, follicle, aimMatrix, blendMatrix, pickMatrix, blendWeighted, IK RP, SC y spline.
+2. **Compilador** (`compiler.py`). Convierte el grafo en bytecode plano y resuelve las conexiones como alias de memoria. Las dependencias se calculan registrando lo que lee cada operación, y la planificación es por partes (local/world de cada transform y cada geometría de cada deformador), lo que elimina los falsos ciclos típicos de Advanced Skeleton.
+3. **VM numba** (`vm.py`, `fast.py`, `nurbs.py`). Kernels compilados con aritmética afín sin allocations y deformadores en paralelo. Libera el GIL, así que varios rigs se evalúan en hilos.
+
+| Rig de producción (RTX 3070, i5-12400) | Ritmo | Maya 2024 |
+|---|---|---|
+| Evaluación exacta de un frame (ciclos resueltos) | **18–22 ms** | ~40 ms (parallel EM, standalone) |
+| 3 rigs a la vez | **33–39 ms** | ~120 ms estimado (3 × 40 ms) |
+| Playback cacheado, 1 rig | **170–200 fps** (80–110 con ghosts) | — |
+| Playback cacheado, 3 rigs | **87–108 fps** | — |
+| Carga del rig | 7 s | ~10 s |
+
+Los tiempos varían según la carga de la máquina.
+
+**Paridad con Maya en el rig de producción** (`tests/test_engine.py`, `tests/test_per_control.py`):
+
+| Prueba | Resultado |
+|---|---|
+| Pose de reposo | controles a 0,00003; 16 de 16 mallas exactas |
+| Cada control movido por separado | **290 de 290** coinciden (control < 0,01 y malla < 0,2) |
+| Atributos personalizados (FK/IK, follow, curls, Fatness, sticky lips, ojos…) | **159 de 159** coinciden |
+| 10 poses aleatorias con **todos** los controles a la vez | controles ≤ 0,11; mallas ≤ 0,14 (la media de Body está en 0,001–0,002) |
+
+Los residuos que quedan (≤ 0,1) están en los controles de los párpados.
+
+Comportamientos de Maya replicados para llegar ahí (todos comprobados contra Maya):
+- **Spline IK con advanced twist:** el up de cada joint es el *slerp* de los vectores up de inicio y fin en i/(n-2), proyectado sobre el hueso. Se suma el *twist ramp* (rampa en grados). Un joint más allá del final de la curva se coloca en el extremo, y un hueso de longitud cero conserva su relación de reposo.
+- **Skin dual quaternion:**
+  - Cada influencia se descompone X-first en escala, cizalla y rotación. En modo legacy solo se aplica la escala diagonal.
+  - El signo del cuaternión se elige de forma secuencial contra la suma acumulada.
+- **Constraints:**
+  - parentConstraint calcula local = target × parentInverse con Gram-Schmidt X-first. orient y aim usan solo la rotación del padre.
+  - Con dos targets se mezcla con *slerp*.
+  - La solución Euler elegida es la más cercana al valor anterior.
+- **Nodos:**
+  - `setRange` recorta al rango antiguo.
+  - `aimMatrix` respeta el envelope y `blendMatrix` usa la rotación Gram-Schmidt.
+  - Las curvas de driven keys con tangentes de longitud cero son lineales.
+- **IK de una cadena (ikSC):** sigue la relación joint/handle capturada en reposo.
+- **Geometría:**
+  - Hay curvas movidas por `controlPoints` (locators).
+  - Los arrays `input[]` estáticos (blendTwoAttr, blendWeighted) se exportan.
+  - Los blendShapes en modo *tangent space* se muestrean en Maya al exportar.
+- **Ciclos reales** (clusters "sticky" que leen la malla que deforman):
+  - Se planifican como componentes fuertemente conexas y se iteran hasta el punto fijo dentro de un solo frame.
+  - Mientras arrastras un manipulador se hace una sola pasada, por velocidad.
+
+Flujo de depuración:
+- `maya_dump.py` y `maya_probe.py` leen plugs en Maya.
+- `first_diff.py` localiza el primer nodo divergente.
+- `trace.py` rastrea aguas arriba hasta el nodo causante.
+- `geo_compare.py` compara la geometría etapa por etapa (incluye lattices).
+- `chain_cmp.py` separa errores de posición y de rotación.
+- `tests/reexport.sh` vuelve a exportar y regenera las referencias.
+
+## Viewport
+
+- **Iluminación:** luz principal, de relleno y de contorno, más ambiente hemisférico, con curva fílmica (ACES) y gamma.
+- **Sombras:** shadow map de 2048 px con PCF 5×5 y *normal offset* (sin acne), más un suelo que recibe sombras y se desvanece.
+- **Ambient occlusion:** SSAO a media resolución con 16 muestras y blur.
+- **Antialiasing:** MSAA 8×.
+- **Botones:** *Lit*, *Shadows*, *AO* y *Floor*. `Alt+A` oculta los controles.
+- El coste es de ~1–3 ms por frame en una RTX 3070.
+
+## Herramientas de animación (estilo Rumba)
+
+| Herramienta | Dónde | Qué hace |
+|---|---|---|
+| **Capas de animación** | panel *Layers*, menú *Animation* (`Ctrl+L`) | Capas aditivas sobre Base, con peso, mute y solo. Las keys van a la capa activa (el graph editor muestra sus curvas). *Merge* aplana en las keys de unión y *Bake* pone una key por frame. Undo, guardado y exportación a Maya (horneado por frame). |
+| **Espejo de pose** | `Ctrl+M` espejo, `Ctrl+Shift+M` flip | Detecta el lado opuesto (`_L`/`_R`, `L_`, `Left`…). Los signos por eje se calculan con los ejes de reposo de cada control, así que el resultado es simétrico de verdad (error 0 en el rig de producción). Los controles centrales se reflejan sobre sí mismos. |
+| **Pose library** | pestaña *Pose Library* | Guarda la pose de los controles seleccionados con una miniatura del viewport. Aplica con doble clic, mezcla con el slider (preview en vivo) y puede aplicar en espejo o solo a la selección. Tiene búsqueda; la carpeta se cambia con `RITMO_POSE_LIBRARY`. |
+| **Euler filter** | menú *Animation* | Hace que cada key de rotación sea la equivalente más cercana a la anterior (sin saltos de 360° ni gimbal). |
+| **Autosave y backup** | automático, `Ctrl+Alt+S` | Autosave cada 300 s (`RITMO_AUTOSAVE`, 0 lo desactiva) en `autosave/`, rotando 3 copias. *Save and backup* copia la versión anterior a `backup/`. El guardado es atómico. |
+| **Picker 2D** | pestaña *Picker* | Se genera solo a partir de la pose de reposo, con páginas *Body* y *Face* y colores por lado (L azul, R rojo, centro amarillo). Selección por clic, `Shift`/`Ctrl` o marco, y *Mirror sel.* para seleccionar el lado opuesto. En *Edit* se mueven los botones y el layout se guarda junto al rig (`.picker.json`). |
+| **Space switch** | *Animation → Space switch* (`Ctrl+Shift+W`) | Cambia un atributo follow/space/global manteniendo la posición en el mundo (error ~1e-14). Se aplica al frame actual o a todas las keys del rango. |
+| **Atajos Rumba** | | `J`/`K` frame anterior/siguiente y `U`/`I` key anterior/siguiente (además de los de Maya). |
+
+Tests: `tests/test_layers.py`, `tests/test_tools.py` y `tests/ui_tools_test.py`, este último por la UI.
+
+## Hoja de ruta para igualar o superar a Rumba
+
+1. **Núcleo de evaluación en C++ o Rust** (pybind11). El evaluador en Python cuesta unos 65 µs por nodo. Con miles de nodos, posar en vivo se vuelve lento, aunque el playback cacheado siga siendo fluido. Hay que llevar el mismo programa plano a código nativo y añadir evaluación multihilo e invalidación parcial del caché.
+2. Deformadores: blendShapes (correctivos), deltaMush, cluster y lattice, en GPU o compute.
+3. Ribbons, `uvPin`/`proximityPin`, deltaMush.
+4. Dope sheet, *retiming*, *offset* de curvas y rotate order switch.
+5. Referencias múltiples con namespaces, audio, image planes y cámaras.
+6. Sculpt/sticky layers, capas de dinámica e imágenes en el picker.
+7. Exportación a USD/Alembic y scripting en Python dentro de la app.

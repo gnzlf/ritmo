@@ -1,0 +1,712 @@
+"""Ritmo main window."""
+import os
+import sys
+import time
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from ..core.scene import Scene
+from .viewport import Viewport
+from .panels import Timeline, ChannelBox, Outliner, GraphEditor
+from .anim_panels import LayerPanel, PoseLibrary
+from .picker import PickerPanel
+from ..core import tools
+from .. import __version__
+from .. import updater
+
+STYLE = """
+QWidget { background:#2b2d31; color:#d8d8d8; font-size:12px; }
+QMenuBar, QMenu { background:#232428; }
+QMenu::item:selected, QMenuBar::item:selected { background:#3d6fb5; }
+QToolBar { background:#232428; border:none; spacing:4px; padding:3px; }
+QToolButton { padding:4px 8px; border-radius:3px; }
+QToolButton:checked { background:#3d6fb5; }
+QToolButton:hover { background:#3a3c42; }
+QPushButton { background:#3a3c42; border:1px solid #484a50; padding:3px 8px; border-radius:3px; }
+QPushButton:hover { background:#45474e; }
+QTableWidget, QTreeWidget, QListWidget { background:#232428; alternate-background-color:#26282c; border:none; }
+QHeaderView::section { background:#2f3136; border:none; padding:3px; }
+QDockWidget::title { background:#232428; padding:4px; }
+QSpinBox, QDoubleSpinBox, QLineEdit { background:#1e1f22; border:1px solid #444; padding:2px; }
+QSlider::groove:horizontal { height:4px; background:#444; }
+QSlider::handle:horizontal { background:#3d6fb5; width:12px; margin:-5px 0; border-radius:6px; }
+QStatusBar { background:#232428; }
+"""
+
+TR = {"tx": ("translate", 0), "ty": ("translate", 1), "tz": ("translate", 2),
+      "rx": ("rotate", 0), "ry": ("rotate", 1), "rz": ("rotate", 2)}
+
+
+class _Bridge(QtCore.QObject):
+    found = QtCore.Signal(object, str)
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Ritmo %s — open source animation" % __version__)
+        self.resize(1600, 950)
+        self.scene = Scene()
+        self.selection = []
+        self.autokey = True
+        self.playing = False
+        self._chan_cache = {}
+
+        self.viewport = Viewport(self)
+        central = QtWidgets.QWidget()
+        self._central_lay = QtWidgets.QVBoxLayout(central)
+        self._central_lay.setContentsMargins(0, 0, 0, 0)
+        self._central_lay.setSpacing(0)
+        self._central_lay.addWidget(self.viewport, 1)
+        self.setCentralWidget(central)
+        self.viewport.poseEdited.connect(self.pose_changed)
+
+        self.outliner = Outliner(self)
+        self.channelbox = ChannelBox(self)
+        self.graph = GraphEditor(self)
+        self.timeline = Timeline(self)
+        self.timeline.frameChanged.connect(self.goto)
+
+        ctrl_dock = self._dock("Controls", self.outliner, QtCore.Qt.LeftDockWidgetArea)
+        self._dock("Channels", self.channelbox, QtCore.Qt.RightDockWidgetArea)
+        self.layers_panel = LayerPanel(self)
+        self.poselib = PoseLibrary(self)
+        self._dock("Layers", self.layers_panel, QtCore.Qt.RightDockWidgetArea)
+        lib_dock = self._dock("Pose Library", self.poselib, QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(ctrl_dock, lib_dock)
+        self.picker = PickerPanel(self)
+        pick_dock = self._dock("Picker", self.picker, QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(ctrl_dock, pick_dock)
+        ctrl_dock.raise_()
+        gd = self._dock("Graph Editor", self.graph, QtCore.Qt.BottomDockWidgetArea)
+        gd.setMinimumHeight(220)
+
+        self._build_timebar()
+        self._build_toolbar()
+        self._build_menus()
+        self.status = self.statusBar()
+
+        self.play_timer = QtCore.QTimer(self)
+        self.play_timer.setTimerType(QtCore.Qt.PreciseTimer)
+        self.play_timer.timeout.connect(self._tick)
+        self.cache_timer = QtCore.QTimer(self)
+        self.cache_timer.timeout.connect(self._cache_step)
+        self.scene.listeners.append(self._on_invalidate)
+        # autosave (Rumba-like: General -> Autosave). RITMO_AUTOSAVE=seconds, 0 disables.
+        self._autosave_slot = 0
+        self._autosave_mark = None
+        self.autosave_timer = QtCore.QTimer(self)
+        self.autosave_timer.timeout.connect(self.autosave)
+        # updates (installed builds): check GitHub Releases shortly after start
+        self._upd_bridge = _Bridge()
+        self._upd_bridge.found.connect(self._update_found)
+        if updater.can_self_update() and os.environ.get("RITMO_NO_UPDATE_CHECK") != "1":
+            QtCore.QTimer.singleShot(4000, lambda: self.check_updates(manual=False))
+        sec = int(os.environ.get("RITMO_AUTOSAVE", "300"))
+        if sec > 0:
+            self.autosave_timer.start(sec * 1000)
+
+    # ----------------------------------------------------------------- layout
+    def _dock(self, title, w, area):
+        d = QtWidgets.QDockWidget(title, self)
+        d.setObjectName(title)
+        d.setWidget(w)
+        self.addDockWidget(area, d)
+        return d
+
+    def _build_timebar(self):
+        bar = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(bar)
+        lay.setContentsMargins(4, 2, 4, 2)
+        self.start_spin = QtWidgets.QSpinBox(); self.start_spin.setRange(-100000, 100000); self.start_spin.setValue(self.scene.start)
+        self.end_spin = QtWidgets.QSpinBox(); self.end_spin.setRange(-100000, 100000); self.end_spin.setValue(self.scene.end)
+        self.fps_spin = QtWidgets.QDoubleSpinBox(); self.fps_spin.setRange(1, 240); self.fps_spin.setValue(self.scene.fps); self.fps_spin.setSuffix(" fps")
+        self.start_spin.valueChanged.connect(self._range_changed)
+        self.end_spin.valueChanged.connect(self._range_changed)
+        self.fps_spin.valueChanged.connect(lambda v: setattr(self.scene, "fps", v))
+        lay.addWidget(self.start_spin)
+        lay.addWidget(self.timeline, 1)
+        lay.addWidget(self.end_spin)
+        for txt, fn, tip in (("|◀", lambda: self.goto(self.scene.start), "Start (Home)"),
+                             ("◀◆", lambda: self.step_key(-1), "Previous key (,)"),
+                             ("◀", lambda: self.step(-1), "Previous frame (Alt+,)"),
+                             ("▶", self.toggle_play, "Play / stop (Space)"),
+                             ("▶|", lambda: self.step(1), "Next frame (Alt+.)"),
+                             ("◆▶", lambda: self.step_key(1), "Next key (.)"),
+                             ("▶|", lambda: self.goto(self.scene.end), "End (End)")):
+            b = QtWidgets.QPushButton(txt); b.setToolTip(tip); b.setFixedWidth(34); b.clicked.connect(fn)
+            b.setFocusPolicy(QtCore.Qt.NoFocus)
+            lay.addWidget(b)
+        lay.addWidget(self.fps_spin)
+        bar.setFixedHeight(54)
+        self._central_lay.addWidget(bar)
+
+    def _build_toolbar(self):
+        tb = self.addToolBar("Tools")
+        tb.setObjectName("Tools")
+        grp = QtGui.QActionGroup(self)
+        self.tool_actions = {}
+        for name, key in (("select", "Q"), ("translate", "W"), ("rotate", "E")):
+            a = QtGui.QAction(name.capitalize() + " (%s)" % key, self, checkable=True)
+            a.triggered.connect(lambda _=None, n=name: self.set_tool(n))
+            grp.addAction(a); tb.addAction(a)
+            self.tool_actions[name] = a
+        self.tool_actions["rotate"].setChecked(True)
+        tb.addSeparator()
+        self.space_act = QtGui.QAction("World", self, checkable=True)
+        self.space_act.setToolTip("Toggle world / local manipulator space (X)")
+        self.space_act.triggered.connect(self.toggle_space)
+        tb.addAction(self.space_act)
+        self.autokey_act = QtGui.QAction("● Auto key", self, checkable=True, checked=True)
+        self.autokey_act.toggled.connect(lambda v: setattr(self, "autokey", v))
+        tb.addAction(self.autokey_act)
+        tb.addSeparator()
+        for label, attr, key in (("Ghosts", "ghosts", "G"), ("Trails", "show_trails", None), ("Joints", "show_joints", None), ("Mesh", "show_mesh", None), ("Lit", "lit", None), ("Shadows", "shadows", None), ("AO", "ssao", None), ("Floor", "floor", None)):
+            a = QtGui.QAction(label, self, checkable=True, checked=getattr(self.viewport, attr))
+            a.toggled.connect(lambda v, at=attr: (setattr(self.viewport, at, v), self.viewport.update()))
+            tb.addAction(a)
+            if attr == "ghosts":
+                self.ghost_act = a
+        tb.addSeparator()
+        tb.addWidget(QtWidgets.QLabel(" Tween "))
+        self.tween = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.tween.setRange(-25, 125); self.tween.setValue(50); self.tween.setFixedWidth(180)
+        self.tween.setToolTip("Breakdown between previous and next key for selected controls")
+        self.tween.sliderPressed.connect(self.scene.checkpoint)
+        self.tween.sliderMoved.connect(self._tween)
+        tb.addWidget(self.tween)
+        for v in (0, 25, 50, 75, 100):
+            b = QtWidgets.QPushButton("%d" % v); b.setFixedWidth(34)
+            b.clicked.connect(lambda _=None, x=v: (self.scene.checkpoint(), self._tween(x)))
+            tb.addWidget(b)
+
+    def _build_menus(self):
+        mb = self.menuBar()
+        def act(menu, text, fn, sc=None):
+            a = QtGui.QAction(text, self)
+            if sc:
+                a.setShortcut(QtGui.QKeySequence(sc))
+                a.setShortcutContext(QtCore.Qt.ApplicationShortcut)
+            a.triggered.connect(fn)
+            menu.addAction(a)
+            return a
+        f = mb.addMenu("&File")
+        act(f, "Load rig…", self.open_rig, "Ctrl+I")
+        act(f, "Open scene…", self.open_scene, "Ctrl+O")
+        act(f, "Save scene", self.save_scene, "Ctrl+S")
+        act(f, "Save scene as…", lambda: self.save_scene(True), "Ctrl+Shift+S")
+        act(f, "Save and backup", lambda: self.save_scene(backup=True), "Ctrl+Alt+S")
+        f.addSeparator()
+        act(f, "Export animation for Maya…", self.export_anim, "Ctrl+E")
+        f.addSeparator()
+        act(f, "Quit", self.close, "Ctrl+Q")
+        e = mb.addMenu("&Edit")
+        act(e, "Undo", self.undo, "Ctrl+Z")
+        act(e, "Redo", self.redo, "Ctrl+Y")
+        act(e, "Select all controls", self.select_all, "Ctrl+A")
+        act(e, "Reset selected to rest pose", self.reset_selected, "Ctrl+R")
+        k = mb.addMenu("&Key")
+        act(k, "Set key on selected controls", lambda: self.key_selected(), "S")
+        act(k, "Key translate", lambda: self.key_selected("t"), "Shift+W")
+        act(k, "Key rotate", lambda: self.key_selected("r"), "Shift+E")
+        act(k, "Delete keys at current frame", self.delete_key_selected, "Alt+Shift+S")
+        act(k, "Copy pose", self.copy_pose, "Ctrl+C")
+        act(k, "Paste pose", self.paste_pose, "Ctrl+V")
+        an = mb.addMenu("&Animation")
+        act(an, "Mirror selection to other side", lambda: self.mirror_selected("mirror"), "Ctrl+M")
+        act(an, "Flip pose (swap sides)", lambda: self.mirror_selected("flip"), "Ctrl+Shift+M")
+        act(an, "Euler filter (selected controls)", self.euler_filter_selected)
+        act(an, "Space switch (keep world position)…", self.space_switch_dialog, "Ctrl+Shift+W")
+        an.addSeparator()
+        act(an, "New animation layer", self.layers_panel.add, "Ctrl+L")
+        act(an, "Merge active layer into Base", lambda: self.layers_panel.merge("union"))
+        act(an, "Bake active layer into Base", lambda: self.layers_panel.merge("bake"))
+        an.addSeparator()
+        act(an, "Save pose to library…", self.poselib.save)
+        v = mb.addMenu("&View")
+        act(v, "Frame selection", self.viewport.frame_selection, "F")
+        act(v, "Toggle ghosts", lambda: self.ghost_act.toggle(), "G")
+        act(v, "Show / hide controls", self.toggle_controls, "Alt+A")
+        n = mb.addMenu("&Time")
+        act(n, "Play / stop", self.toggle_play, "Space")
+        act(n, "Next frame", lambda: self.step(1), "Alt+.")
+        act(n, "Previous frame", lambda: self.step(-1), "Alt+,")
+        act(n, "Next key", lambda: self.step_key(1), ".")
+        act(n, "Previous key", lambda: self.step_key(-1), ",")
+        act(n, "Go to start", lambda: self.goto(self.scene.start), "Home")
+        act(n, "Go to end", lambda: self.goto(self.scene.end), "End")
+        # Rumba-style frame / key stepping
+        act(n, "Previous frame (J)", lambda: self.step(-1), "J")
+        act(n, "Next frame (K)", lambda: self.step(1), "K")
+        act(n, "Previous key (U)", lambda: self.step_key(-1), "U")
+        act(n, "Next key (I)", lambda: self.step_key(1), "I")
+        t = mb.addMenu("T&ools")
+        act(t, "Select tool", lambda: self.set_tool("select"), "Q")
+        act(t, "Move tool", lambda: self.set_tool("translate"), "W")
+        act(t, "Rotate tool", lambda: self.set_tool("rotate"), "E")
+        act(t, "Toggle world/local", self.toggle_space, "X")
+        h = mb.addMenu("&Help")
+        act(h, "Rig report", self.rig_report)
+        act(h, "Check for updates…", lambda: self.check_updates(manual=True))
+        act(h, "About Ritmo", self.about)
+
+    # ----------------------------------------------------------------- channels
+    def channels_of(self, ri, name):
+        key = (ri, name)
+        if key not in self._chan_cache:
+            rig = self.scene.rigs[ri].rig
+            self._chan_cache[key] = [cid for cid in ("%s.%s" % (name, a) for a in rig.nodes[name].attrs) if cid in rig.channels]
+        return self._chan_cache[key]
+
+    def channel_map(self, ri, name):
+        rig = self.scene.rigs[ri].rig
+        res = {}
+        for cid in self.channels_of(ri, name):
+            ch = rig.channels[cid]
+            for k, (plug, comp) in TR.items():
+                if ch.plug == plug and ch.comp == comp:
+                    res[k] = cid
+        return res
+
+    # ----------------------------------------------------------------- selection
+    def select(self, hits, mods=QtCore.Qt.NoModifier):
+        hits = [h for h in hits if h]
+        if mods & QtCore.Qt.ShiftModifier:
+            sel = list(self.selection)
+            for h in hits:
+                if h in sel:
+                    sel.remove(h)
+                else:
+                    sel.append(h)
+        elif mods & QtCore.Qt.ControlModifier:
+            sel = [s for s in self.selection if s not in hits]
+        else:
+            sel = hits
+        self.set_selection(sel)
+
+    def set_selection(self, sel, from_outliner=False):
+        self.selection = list(dict.fromkeys(sel))
+        if not from_outliner:
+            self.outliner.sync()
+        if hasattr(self, "picker"):
+            self.picker.sync()
+        self.refresh_panels()
+
+    def select_all(self):
+        self.set_selection([(ri, n.name) for ri, inst in enumerate(self.scene.rigs) for n in inst.rig.controls])
+
+    # ----------------------------------------------------------------- refresh
+    def refresh_panels(self):
+        self.channelbox.refresh()
+        self.graph.refresh()
+        self.timeline.update()
+        self.viewport.update()
+
+    def pose_changed(self, final=True):
+        if final and self.autokey and self.scene.pending:
+            by = {}
+            for (ri, cid) in list(self.scene.pending):
+                by.setdefault(ri, []).append(cid)
+            for ri, cids in by.items():
+                self.scene.set_key(ri, cids)
+        self.channelbox.refresh()
+        self.viewport.update()
+        self.timeline.update()
+        if final:
+            self.graph.refresh()
+        else:
+            self.graph.canvas.update()
+
+    def _on_invalidate(self):
+        if not self.playing and not self.cache_timer.isActive():
+            self.cache_timer.start(0)
+
+    def _cache_step(self):
+        if self.viewport.drag or self.channelbox.drag or self.graph.canvas.drag:
+            return
+        done = self.scene.fill_cache(0.008)
+        self.timeline.update()
+        if done:
+            self.cache_timer.stop()
+            self.viewport.update()
+
+    # ----------------------------------------------------------------- time
+    def _range_changed(self):
+        self.scene.start = self.start_spin.value()
+        self.scene.end = max(self.scene.start + 1, self.end_spin.value())
+        self.scene.frame = max(self.scene.start, min(self.scene.end, self.scene.frame))
+        self._on_invalidate()
+        self.refresh_panels()
+
+    def goto(self, f):
+        self.scene.set_frame(int(f))
+        self.channelbox.refresh()
+        self.timeline.update()
+        self.graph.canvas.update()
+        self.viewport.update()
+
+    def step(self, d):
+        s = self.scene
+        f = s.frame + d
+        if f > s.end: f = s.start
+        if f < s.start: f = s.end
+        self.goto(f)
+
+    def step_key(self, d):
+        ts = set()
+        items = self.selection or [(ri, n.name) for ri, inst in enumerate(self.scene.rigs) for n in inst.rig.controls]
+        for ri, name in items:
+            ts.update(self.scene.key_times(ri, self.channels_of(ri, name)))
+        ts = sorted(ts)
+        f = self.scene.frame
+        cand = [t for t in ts if (t > f + 1e-6 if d > 0 else t < f - 1e-6)]
+        if cand:
+            self.goto(cand[0] if d > 0 else cand[-1])
+
+    def toggle_play(self):
+        self.playing = not self.playing
+        if self.playing:
+            self.cache_timer.stop()
+            self._play_t0 = time.perf_counter()
+            self._play_f0 = self.scene.frame
+            self.play_timer.start(1)
+        else:
+            self.play_timer.stop()
+            self._on_invalidate()
+
+    def _tick(self):
+        s = self.scene
+        span = s.end - s.start + 1
+        el = time.perf_counter() - self._play_t0
+        f = s.start + int((self._play_f0 - s.start) + el * s.fps) % span
+        if f != s.frame:
+            s.set_frame(f)
+            self.viewport.update()
+            self.timeline.update()
+            self.graph.canvas.update()
+
+    # ----------------------------------------------------------------- editing
+    def set_tool(self, name):
+        self.viewport.tool = name
+        self.tool_actions[name].setChecked(True)
+        self.viewport.update()
+
+    def toggle_controls(self):
+        self.viewport.show_curves = not self.viewport.show_curves
+        self.viewport.update()
+
+    def toggle_space(self):
+        self.viewport.space = "local" if self.viewport.space == "world" else "world"
+        self.space_act.setText(self.viewport.space.capitalize())
+        self.viewport.update()
+
+    def _selected_by_rig(self, kind=None):
+        by = {}
+        for ri, name in self.selection:
+            cids = self.channels_of(ri, name)
+            if kind:
+                rig = self.scene.rigs[ri].rig
+                plug = {"t": "translate", "r": "rotate"}[kind]
+                cids = [c for c in cids if rig.channels[c].plug == plug]
+            by.setdefault(ri, []).extend(cids)
+        return by
+
+    def key_selected(self, kind=None):
+        cb = self.channelbox.selected_cids() if not kind else []
+        self.scene.checkpoint()
+        if cb:
+            by = {}
+            for ri, cid in cb:
+                by.setdefault(ri, []).append(cid)
+        else:
+            by = self._selected_by_rig(kind)
+        for ri, cids in by.items():
+            self.scene.set_key(ri, cids)
+        self.status.showMessage("Key set on %d channels" % sum(len(c) for c in by.values()), 2000)
+        self.pose_changed(True)
+
+    def delete_key_selected(self):
+        self.scene.checkpoint()
+        for ri, cids in self._selected_by_rig().items():
+            self.scene.delete_keys(ri, cids)
+        self.pose_changed(True)
+
+    def reset_selected(self):
+        self.scene.checkpoint()
+        for ri, cids in self._selected_by_rig().items():
+            self.scene.reset_channels(ri, cids)
+        self.pose_changed(True)
+
+    def _tween(self, v):
+        for ri, cids in self._selected_by_rig().items():
+            self.scene.tween(ri, cids, v / 100.0)
+        self.pose_changed(True)
+
+    def copy_pose(self):
+        self._clip = {}
+        for ri, cids in self._selected_by_rig().items():
+            for cid in cids:
+                self._clip[(ri, cid)] = self.scene.current_value(ri, cid)
+        self.status.showMessage("Copied %d channels" % len(self._clip), 2000)
+
+    def paste_pose(self):
+        clip = getattr(self, "_clip", {})
+        if not clip:
+            return
+        self.scene.checkpoint()
+        for (ri, cid), v in clip.items():
+            if ri < len(self.scene.rigs):
+                self.scene.set_value(ri, cid, v, autokey=self.autokey)
+        self.pose_changed(True)
+
+    def undo(self):
+        if self.scene.undo():
+            self.layers_panel.rebuild()
+            self.pose_changed(True)
+
+    def redo(self):
+        if self.scene.redo():
+            self.layers_panel.rebuild()
+            self.pose_changed(True)
+
+    # ----------------------------------------------------------------- animation tools
+    def _selected_controls(self):
+        by = {}
+        for ri, name in self.selection:
+            by.setdefault(ri, []).append(name)
+        return by
+
+    def mirror_selected(self, mode):
+        by = self._selected_controls()
+        if not by:
+            self.status.showMessage("Select controls to mirror", 2000)
+            return
+        self.scene.checkpoint()
+        n = 0
+        for ri, ctrls in by.items():
+            for cid, v in tools.mirror_pose(self.scene, ri, ctrls, mode).items():
+                self.scene.set_value(ri, cid, v, autokey=self.autokey)
+                n += 1
+        self.status.showMessage("%s: %d channels" % ("Flipped" if mode == "flip" else "Mirrored", n), 2500)
+        self.pose_changed(True)
+
+    def space_switch_dialog(self):
+        if not self.selection:
+            self.status.showMessage("Select a control", 2000)
+            return
+        ri, ctrl = self.selection[0]
+        rig = self.scene.rigs[ri].rig
+        attrs = [c for c in self.channels_of(ri, ctrl)
+                 if not c.split(".", 1)[1].startswith(("translate", "rotate", "scale", "visibility"))]
+        if not attrs:
+            self.status.showMessage("%s has no space / follow attributes" % ctrl, 3000)
+            return
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Space switch — " + ctrl)
+        form = QtWidgets.QFormLayout(dlg)
+        box = QtWidgets.QComboBox(); box.addItems([c.split(".", 1)[1] for c in attrs])
+        pref = [i for i, c in enumerate(attrs) if any(k in c.lower() for k in ("follow", "space", "global", "parent"))]
+        if pref:
+            box.setCurrentIndex(pref[0])
+        val = QtWidgets.QDoubleSpinBox(); val.setRange(-1e6, 1e6); val.setDecimals(3)
+        cur = QtWidgets.QLabel()
+
+        def upd(i):
+            cid = attrs[i]
+            v = self.scene.current_value(ri, cid)
+            ch = rig.channels[cid]
+            cur.setText("current %.3f   range [%s, %s]" % (v, ch.minv, ch.maxv))
+            hi = ch.maxv if ch.maxv is not None else 10.0
+            lo = ch.minv if ch.minv is not None else 0.0
+            val.setValue(hi if abs(v - hi) > abs(v - lo) else lo)
+        box.currentIndexChanged.connect(upd); upd(box.currentIndex())
+        rng = QtWidgets.QComboBox(); rng.addItems(["Current frame", "All keys in the timeline range"])
+        form.addRow("Attribute", box); form.addRow("", cur); form.addRow("New value", val); form.addRow("Apply to", rng)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject); form.addRow(bb)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        cid = attrs[box.currentIndex()]
+        self.scene.checkpoint()
+        frames = None
+        if rng.currentIndex() == 1:
+            ks = self.scene.key_times(ri, self.channels_of(ri, ctrl))
+            frames = [f for f in ks if self.scene.start <= f <= self.scene.end] or [self.scene.frame]
+        tools.space_switch(self.scene, ri, ctrl, cid, val.value(), frames, key=self.autokey or frames is not None)
+        self.status.showMessage("Space switch %s -> %.3f on %d frame(s)" % (cid, val.value(), len(frames or [1])), 3000)
+        self.pose_changed(True)
+
+    def euler_filter_selected(self):
+        by = self._selected_controls()
+        self.scene.checkpoint()
+        n = sum(tools.euler_filter(self.scene, ri, ctrls) for ri, ctrls in by.items())
+        self.status.showMessage("Euler filter: %d keys changed" % n, 2500)
+        self.pose_changed(True)
+
+    def autosave(self):
+        if not self.scene.rigs:
+            return
+        mark = (len(self.scene.undo_stack), id(self.scene.undo_stack[-1]) if self.scene.undo_stack else 0)
+        if mark == self._autosave_mark:
+            return
+        self._autosave_mark = mark
+        p = tools.autosave_path(self.scene.path, self._autosave_slot)
+        self._autosave_slot += 1
+        try:
+            self.scene.save(p, set_path=False)
+            self.status.showMessage("Autosaved " + p, 2000)
+        except Exception as e:
+            print("autosave failed:", e)
+
+    # ----------------------------------------------------------------- files
+    def load_rig(self, path):
+        inst = self.scene.add_rig(path)
+        self._after_load()
+        self.status.showMessage("Loaded %s: %d controls, %d nodes, eval %.2f ms" % (
+            inst.namespace, len(inst.rig.controls), len(inst.rig.order), self._bench(inst) * 1000), 8000)
+        if inst.rig.warnings:
+            print("Rig warnings:\n  " + "\n  ".join(inst.rig.warnings))
+
+    def _bench(self, inst):
+        t0 = time.perf_counter()
+        for _ in range(20):
+            inst.rig.evaluate()
+        return (time.perf_counter() - t0) / 20
+
+    def _after_load(self):
+        self._chan_cache = {}
+        self.selection = []
+        self.start_spin.setValue(self.scene.start)
+        self.end_spin.setValue(self.scene.end)
+        self.fps_spin.setValue(self.scene.fps)
+        self.outliner.rebuild()
+        self.layers_panel.rebuild()
+        self.picker.rebuild()
+        self.viewport.rebuild()
+        self.viewport.frame_selection()
+        self.refresh_panels()
+        self._on_invalidate()
+
+    def open_rig(self):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load rig", "", "Ritmo rig (*.rrig.json)")
+        if p:
+            self.load_rig(p)
+
+    def open_scene(self, path=None):
+        if not path:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open scene", "", "Ritmo scene (*.ritmo)")
+        if path:
+            self.scene.load(path)
+            self._after_load()
+            self.setWindowTitle("Ritmo — " + os.path.basename(path))
+
+    def save_scene(self, ask=False, backup=False):
+        p = self.scene.path
+        if ask or not p:
+            p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save scene", "", "Ritmo scene (*.ritmo)")
+        if p:
+            if backup:
+                b = tools.backup_file(p)
+                if b:
+                    print("backup:", b)
+            self.scene.save(p)
+            self.status.showMessage("Saved " + p, 3000)
+            self.setWindowTitle("Ritmo — " + os.path.basename(p))
+
+    def export_anim(self):
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export animation", "", "Ritmo animation (*.ranim.json)")
+        if p:
+            if not p.endswith(".ranim.json"):
+                p = os.path.splitext(p)[0] + ".ranim.json"
+            self.scene.export_animation(p)
+            self.status.showMessage("Exported " + p + " — in Maya: ritmo_maya.import_animation()", 6000)
+
+    # ----------------------------------------------------------------- updates
+    def check_updates(self, manual=False):
+        self._upd_manual = manual
+        if manual:
+            self.status.showMessage("Checking for updates (%s)…" % updater.repo(), 3000)
+        updater.check_async(lambda info, err: self._upd_bridge.found.emit(info, str(err) if err else ""))
+
+    def _update_found(self, info, err):
+        if not info:
+            if getattr(self, "_upd_manual", False):
+                msg = ("Could not check for updates:\n%s" % err) if err else "Ritmo %s is up to date." % __version__
+                QtWidgets.QMessageBox.information(self, "Updates", msg)
+            return
+        txt = "Ritmo %s is available (you have %s).\n\n%s\n\nDownload and install now? Ritmo will restart." % (
+            info["version"], __version__, (info.get("notes") or "")[:800])
+        if QtWidgets.QMessageBox.question(self, "Update available", txt) != QtWidgets.QMessageBox.Yes:
+            return
+        if not updater.can_self_update():
+            QtWidgets.QMessageBox.information(self, "Updates", "Running from source: update with git pull.\n" + info["url"])
+            return
+        if self.scene.rigs and self.scene.undo_stack:
+            r = QtWidgets.QMessageBox.question(self, "Save", "Save the scene before updating?",
+                                               QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.Cancel)
+            if r == QtWidgets.QMessageBox.Cancel:
+                return
+            if r == QtWidgets.QMessageBox.Yes:
+                self.save_scene()
+        dlg = QtWidgets.QProgressDialog("Downloading %s…" % info["name"], None, 0, 100, self)
+        dlg.setWindowModality(QtCore.Qt.WindowModal); dlg.show()
+
+        def prog(done, total):
+            if total:
+                dlg.setValue(int(done * 100 / total))
+            QtWidgets.QApplication.processEvents()
+        try:
+            path = updater.download(info, prog)
+        except Exception as e:
+            dlg.close()
+            QtWidgets.QMessageBox.warning(self, "Updates", "Download failed: %s" % e)
+            return
+        dlg.close()
+        updater.run_installer(path)
+        QtWidgets.QApplication.quit()
+
+    def about(self):
+        QtWidgets.QMessageBox.about(self, "About Ritmo", "Ritmo %s\nOpen source animation for Maya rigs.\nUpdates: github.com/%s" % (
+            __version__, updater.repo()))
+
+    def rig_report(self):
+        lines = []
+        for inst in self.scene.rigs:
+            r = inst.rig
+            lines.append("%s: %d nodes, %d controls, %d channels, %d meshes, eval %.2f ms" % (
+                inst.namespace, len(r.order), len(r.controls), len(r.channels), len(r.meshes), self._bench(inst) * 1000))
+            lines += ["   ⚠ " + w for w in r.warnings]
+        QtWidgets.QMessageBox.information(self, "Rig report", "\n".join(lines) or "No rigs loaded")
+
+    def keyPressEvent(self, e):
+        super().keyPressEvent(e)
+
+
+def main(argv=None):
+    argv = argv if argv is not None else sys.argv
+    fmt = QtGui.QSurfaceFormat()
+    fmt.setVersion(3, 3)
+    fmt.setProfile(QtGui.QSurfaceFormat.CompatibilityProfile)
+    fmt.setSamples(8)
+    fmt.setSwapInterval(1)
+    QtGui.QSurfaceFormat.setDefaultFormat(fmt)
+    app = QtWidgets.QApplication(argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    w = MainWindow()
+    w.show()
+    t0 = time.time()
+    for a in argv[1:]:
+        if a.endswith(".ritmo"):
+            w.open_scene(a)
+        elif a.endswith(".rrig.json"):
+            w.load_rig(a)
+    shot = os.environ.get("RITMO_SMOKE_SHOT")
+    if shot:   # automated check of installed builds: screenshot + timings, then quit
+        def _shot():
+            w.grab().save(shot)
+            with open(shot + ".txt", "w") as f:
+                f.write("version %s\nload %.1fs\nrigs %d\n" % (__version__, time.time() - t0, len(w.scene.rigs)))
+            app.quit()
+        QtCore.QTimer.singleShot(3000, _shot)
+    return app.exec()

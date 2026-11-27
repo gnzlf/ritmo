@@ -1,0 +1,1166 @@
+{
+ "format": "ritmo-anim",
+ "version": 1,
+ "fps": 24.0,
+ "start": 1,
+ "end": 120,
+ "rigs": [
+  {
+   "namespace": "hero_rig",
+   "rigName": "hero_rig",
+   "curves": {
+    "cog_ctrl.translateY": {
+     "keys": [
+      [
+       1.0,
+       0.0,
+       "fixed",
+       "fixed",
+       0.0,
+       0.0
+      ],
+      [
+       12.0,
+       -0.8,
+       "fixed",
+       "fixed",
+       0.0,
+       0.0
+      ],
+      [
+       24.0,
+       0.0,
+       "fixed",
+       "fixed",
+       0.0,
+       0.0
+      ]
+     ],
+     "pre": "constant",
+     "post": "constant"
+    },
+    "L_foot_ctrl.translateY": {
+     "keys": [
+      [
+       1.0,
+       0.0,
+       "auto",
+       "auto",
+       0.0,
+       0.0
+      ],
+      [
+       12.0,
+       3.0,
+       "auto",
+       "auto",
+       0.0,
+       0.0
+      ],
+      [
+       24.0,
+       0.0,
+       "auto",
+       "auto",
+       0.0,
+       0.0
+      ]
+     ],
+     "pre": "constant",
+     "post": "constant"
+    },
+    "L_foot_ctrl.translateZ": {
+     "keys": [
+      [
+       1.0,
+       0.0,
+       "auto",
+       "auto",
+       0.0,
+       0.0
+      ],
+      [
+       12.0,
+       2.0,
+       "auto",
+       "auto",
+       0.17391304347826086,
+       0.17391304347826086
+      ],
+      [
+       24.0,
+       4.0,
+       "auto",
+       "auto",
+       0.0,
+       0.0
+      ]
+     ],
+     "pre": "constant",
+     "post": "constant"
+    }
+   },
+   "channels": {
+    "hero_rig.visibility": {
+     "type": "bool"
+    },
+    "hero_rig.translateX": {
+     "type": "distance"
+    },
+    "hero_rig.translateY": {
+     "type": "distance"
+    },
+    "hero_rig.translateZ": {
+     "type": "distance"
+    },
+    "hero_rig.rotateX": {
+     "type": "angle"
+    },
+    "hero_rig.rotateY": {
+     "type": "angle"
+    },
+    "hero_rig.rotateZ": {
+     "type": "angle"
+    },
+    "hero_rig.scaleX": {
+     "type": "double"
+    },
+    "hero_rig.scaleY": {
+     "type": "double"
+    },
+    "hero_rig.scaleZ": {
+     "type": "double"
+    },
+    "neck_jnt.visibility": {
+     "type": "bool"
+    },
+    "neck_jnt.translateX": {
+     "type": "distance"
+    },
+    "neck_jnt.translateY": {
+     "type": "distance"
+    },
+    "neck_jnt.translateZ": {
+     "type": "distance"
+    },
+    "neck_jnt.scaleX": {
+     "type": "double"
+    },
+    "neck_jnt.scaleZ": {
+     "type": "double"
+    },
+    "L_wrist_jnt.visibility": {
+     "type": "bool"
+    },
+    "L_wrist_jnt.translateX": {
+     "type": "distance"
+    },
+    "L_wrist_jnt.translateY": {
+     "type": "distance"
+    },
+    "L_wrist_jnt.translateZ": {
+     "type": "distance"
+    },
+    "L_wrist_jnt.scaleX": {
+     "type": "double"
+    },
+    "L_wrist_jnt.scaleY": {
+     "type": "double"
+    },
+    "L_wrist_jnt.scaleZ": {
+     "type": "double"
+    },
+    "L_elbow_jnt.visibility": {
+     "type": "bool"
+    },
+    "L_elbow_jnt.translateX": {
+     "type": "distance"
+    },
+    "L_elbow_jnt.translateY": {
+     "type": "distance"
+    },
+    "L_elbow_jnt.translateZ": {
+     "type": "distance"
+    },
+    "L_elbow_jnt.scaleX": {
+     "type": "double"
+    },
+    "L_elbow_jnt.scaleY": {
+     "type": "double"
+    },
+    "L_elbow_jnt.scaleZ": {
+     "type": "double"
+    },
+    "L_shoulder_jnt.visibility": {
+     "type": "bool"
+    },
+    "L_shoulder_jnt.scaleX": {
+     "type": "double"
+    },
+    "L_shoulder_jnt.scaleY": {
+     "type": "double"
+    },
+    "L_shoulder_jnt.scaleZ": {
+     "type": "double"
+    },
+    "spine2_jnt.visibility": {
+     "type": "bool"
+    },
+    "spine2_jnt.translateX": {
+     "type": "distance"
+    },
+    "spine2_jnt.translateY": {
+     "type": "distance"
+    },
+    "spine2_jnt.translateZ": {
+     "type": "distance"
+    },
+    "spine2_jnt.scaleX": {
+     "type": "double"
+    },
+    "spine2_jnt.scaleY": {
+     "type": "double"
+    },
+    "spine2_jnt.scaleZ": {
+     "type": "double"
+    },
+    "spine1_jnt.visibility": {
+     "type": "bool"
+    },
+    "spine1_jnt.translateX": {
+     "type": "distance"
+    },
+    "spine1_jnt.translateY": {
+     "type": "distance"
+    },
+    "spine1_jnt.translateZ": {
+     "type": "distance"
+    },
+    "spine1_jnt.scaleX": {
+     "type": "double"
+    },
+    "spine1_jnt.scaleY": {
+     "type": "double"
+    },
+    "spine1_jnt.scaleZ": {
+     "type": "double"
+    },
+    "L_ankle_jnt.visibility": {
+     "type": "bool"
+    },
+    "L_ankle_jnt.translateX": {
+     "type": "distance"
+    },
+    "L_ankle_jnt.translateY": {
+     "type": "distance"
+    },
+    "L_ankle_jnt.translateZ": {
+     "type": "distance"
+    },
+    "L_ankle_jnt.rotateX": {
+     "type": "angle"
+    },
+    "L_ankle_jnt.rotateY": {
+     "type": "angle"
+    },
+    "L_ankle_jnt.rotateZ": {
+     "type": "angle"
+    },
+    "L_ankle_jnt.scaleX": {
+     "type": "double"
+    },
+    "L_ankle_jnt.scaleY": {
+     "type": "double"
+    },
+    "L_ankle_jnt.scaleZ": {
+     "type": "double"
+    },
+    "effector1.visibility": {
+     "type": "bool"
+    },
+    "effector1.rotateX": {
+     "type": "angle"
+    },
+    "effector1.rotateY": {
+     "type": "angle"
+    },
+    "effector1.rotateZ": {
+     "type": "angle"
+    },
+    "effector1.scaleX": {
+     "type": "double"
+    },
+    "effector1.scaleY": {
+     "type": "double"
+    },
+    "effector1.scaleZ": {
+     "type": "double"
+    },
+    "effector1.hideDisplay": {
+     "type": "bool"
+    },
+    "L_knee_jnt.visibility": {
+     "type": "bool"
+    },
+    "L_knee_jnt.translateX": {
+     "type": "distance"
+    },
+    "L_knee_jnt.translateY": {
+     "type": "distance"
+    },
+    "L_knee_jnt.translateZ": {
+     "type": "distance"
+    },
+    "L_knee_jnt.rotateX": {
+     "type": "angle"
+    },
+    "L_knee_jnt.rotateY": {
+     "type": "angle"
+    },
+    "L_knee_jnt.rotateZ": {
+     "type": "angle"
+    },
+    "L_knee_jnt.scaleX": {
+     "type": "double"
+    },
+    "L_knee_jnt.scaleY": {
+     "type": "double"
+    },
+    "L_knee_jnt.scaleZ": {
+     "type": "double"
+    },
+    "L_hip_jnt.visibility": {
+     "type": "bool"
+    },
+    "L_hip_jnt.translateX": {
+     "type": "distance"
+    },
+    "L_hip_jnt.translateY": {
+     "type": "distance"
+    },
+    "L_hip_jnt.translateZ": {
+     "type": "distance"
+    },
+    "L_hip_jnt.rotateX": {
+     "type": "angle"
+    },
+    "L_hip_jnt.rotateY": {
+     "type": "angle"
+    },
+    "L_hip_jnt.rotateZ": {
+     "type": "angle"
+    },
+    "L_hip_jnt.scaleX": {
+     "type": "double"
+    },
+    "L_hip_jnt.scaleY": {
+     "type": "double"
+    },
+    "L_hip_jnt.scaleZ": {
+     "type": "double"
+    },
+    "root_jnt.visibility": {
+     "type": "bool"
+    },
+    "root_jnt.scaleX": {
+     "type": "double"
+    },
+    "root_jnt.scaleY": {
+     "type": "double"
+    },
+    "root_jnt.scaleZ": {
+     "type": "double"
+    },
+    "skeleton.visibility": {
+     "type": "bool"
+    },
+    "skeleton.translateX": {
+     "type": "distance"
+    },
+    "skeleton.translateY": {
+     "type": "distance"
+    },
+    "skeleton.translateZ": {
+     "type": "distance"
+    },
+    "skeleton.rotateX": {
+     "type": "angle"
+    },
+    "skeleton.rotateY": {
+     "type": "angle"
+    },
+    "skeleton.rotateZ": {
+     "type": "angle"
+    },
+    "skeleton.scaleX": {
+     "type": "double"
+    },
+    "skeleton.scaleY": {
+     "type": "double"
+    },
+    "skeleton.scaleZ": {
+     "type": "double"
+    },
+    "L_wrist_ctrl.visibility": {
+     "type": "bool"
+    },
+    "L_wrist_ctrl.translateX": {
+     "type": "distance"
+    },
+    "L_wrist_ctrl.translateY": {
+     "type": "distance"
+    },
+    "L_wrist_ctrl.translateZ": {
+     "type": "distance"
+    },
+    "L_wrist_ctrl.rotateX": {
+     "type": "angle"
+    },
+    "L_wrist_ctrl.rotateY": {
+     "type": "angle"
+    },
+    "L_wrist_ctrl.rotateZ": {
+     "type": "angle"
+    },
+    "L_wrist_ctrl.scaleX": {
+     "type": "double"
+    },
+    "L_wrist_ctrl.scaleY": {
+     "type": "double"
+    },
+    "L_wrist_ctrl.scaleZ": {
+     "type": "double"
+    },
+    "L_wrist_ctrl_grp.visibility": {
+     "type": "bool"
+    },
+    "L_wrist_ctrl_grp.translateX": {
+     "type": "distance"
+    },
+    "L_wrist_ctrl_grp.translateY": {
+     "type": "distance"
+    },
+    "L_wrist_ctrl_grp.translateZ": {
+     "type": "distance"
+    },
+    "L_wrist_ctrl_grp.rotateX": {
+     "type": "angle"
+    },
+    "L_wrist_ctrl_grp.rotateY": {
+     "type": "angle"
+    },
+    "L_wrist_ctrl_grp.rotateZ": {
+     "type": "angle"
+    },
+    "L_wrist_ctrl_grp.scaleX": {
+     "type": "double"
+    },
+    "L_wrist_ctrl_grp.scaleY": {
+     "type": "double"
+    },
+    "L_wrist_ctrl_grp.scaleZ": {
+     "type": "double"
+    },
+    "L_elbow_ctrl.visibility": {
+     "type": "bool"
+    },
+    "L_elbow_ctrl.translateX": {
+     "type": "distance"
+    },
+    "L_elbow_ctrl.translateY": {
+     "type": "distance"
+    },
+    "L_elbow_ctrl.translateZ": {
+     "type": "distance"
+    },
+    "L_elbow_ctrl.rotateX": {
+     "type": "angle"
+    },
+    "L_elbow_ctrl.rotateY": {
+     "type": "angle"
+    },
+    "L_elbow_ctrl.rotateZ": {
+     "type": "angle"
+    },
+    "L_elbow_ctrl.scaleX": {
+     "type": "double"
+    },
+    "L_elbow_ctrl.scaleY": {
+     "type": "double"
+    },
+    "L_elbow_ctrl.scaleZ": {
+     "type": "double"
+    },
+    "L_elbow_ctrl_grp.visibility": {
+     "type": "bool"
+    },
+    "L_elbow_ctrl_grp.translateX": {
+     "type": "distance"
+    },
+    "L_elbow_ctrl_grp.translateY": {
+     "type": "distance"
+    },
+    "L_elbow_ctrl_grp.translateZ": {
+     "type": "distance"
+    },
+    "L_elbow_ctrl_grp.rotateX": {
+     "type": "angle"
+    },
+    "L_elbow_ctrl_grp.rotateY": {
+     "type": "angle"
+    },
+    "L_elbow_ctrl_grp.rotateZ": {
+     "type": "angle"
+    },
+    "L_elbow_ctrl_grp.scaleX": {
+     "type": "double"
+    },
+    "L_elbow_ctrl_grp.scaleY": {
+     "type": "double"
+    },
+    "L_elbow_ctrl_grp.scaleZ": {
+     "type": "double"
+    },
+    "L_shoulder_ctrl.visibility": {
+     "type": "bool"
+    },
+    "L_shoulder_ctrl.translateX": {
+     "type": "distance"
+    },
+    "L_shoulder_ctrl.translateY": {
+     "type": "distance"
+    },
+    "L_shoulder_ctrl.translateZ": {
+     "type": "distance"
+    },
+    "L_shoulder_ctrl.rotateX": {
+     "type": "angle"
+    },
+    "L_shoulder_ctrl.rotateY": {
+     "type": "angle"
+    },
+    "L_shoulder_ctrl.rotateZ": {
+     "type": "angle"
+    },
+    "L_shoulder_ctrl.scaleX": {
+     "type": "double"
+    },
+    "L_shoulder_ctrl.scaleY": {
+     "type": "double"
+    },
+    "L_shoulder_ctrl.scaleZ": {
+     "type": "double"
+    },
+    "L_shoulder_ctrl_grp.visibility": {
+     "type": "bool"
+    },
+    "L_shoulder_ctrl_grp.translateX": {
+     "type": "distance"
+    },
+    "L_shoulder_ctrl_grp.translateY": {
+     "type": "distance"
+    },
+    "L_shoulder_ctrl_grp.translateZ": {
+     "type": "distance"
+    },
+    "L_shoulder_ctrl_grp.rotateX": {
+     "type": "angle"
+    },
+    "L_shoulder_ctrl_grp.rotateY": {
+     "type": "angle"
+    },
+    "L_shoulder_ctrl_grp.rotateZ": {
+     "type": "angle"
+    },
+    "L_shoulder_ctrl_grp.scaleX": {
+     "type": "double"
+    },
+    "L_shoulder_ctrl_grp.scaleY": {
+     "type": "double"
+    },
+    "L_shoulder_ctrl_grp.scaleZ": {
+     "type": "double"
+    },
+    "head_ctrl.visibility": {
+     "type": "bool"
+    },
+    "head_ctrl.translateX": {
+     "type": "distance"
+    },
+    "head_ctrl.translateY": {
+     "type": "distance"
+    },
+    "head_ctrl.translateZ": {
+     "type": "distance"
+    },
+    "head_ctrl.rotateX": {
+     "type": "angle"
+    },
+    "head_ctrl.rotateY": {
+     "type": "angle"
+    },
+    "head_ctrl.rotateZ": {
+     "type": "angle"
+    },
+    "head_ctrl.scaleX": {
+     "type": "double"
+    },
+    "head_ctrl.scaleY": {
+     "type": "double"
+    },
+    "head_ctrl.scaleZ": {
+     "type": "double"
+    },
+    "head_ctrl.squash": {
+     "type": "double"
+    },
+    "head_ctrl_grp.visibility": {
+     "type": "bool"
+    },
+    "head_ctrl_grp.translateX": {
+     "type": "distance"
+    },
+    "head_ctrl_grp.translateY": {
+     "type": "distance"
+    },
+    "head_ctrl_grp.translateZ": {
+     "type": "distance"
+    },
+    "head_ctrl_grp.rotateX": {
+     "type": "angle"
+    },
+    "head_ctrl_grp.rotateY": {
+     "type": "angle"
+    },
+    "head_ctrl_grp.rotateZ": {
+     "type": "angle"
+    },
+    "head_ctrl_grp.scaleX": {
+     "type": "double"
+    },
+    "head_ctrl_grp.scaleY": {
+     "type": "double"
+    },
+    "head_ctrl_grp.scaleZ": {
+     "type": "double"
+    },
+    "spine2_ctrl.visibility": {
+     "type": "bool"
+    },
+    "spine2_ctrl.translateX": {
+     "type": "distance"
+    },
+    "spine2_ctrl.translateY": {
+     "type": "distance"
+    },
+    "spine2_ctrl.translateZ": {
+     "type": "distance"
+    },
+    "spine2_ctrl.rotateX": {
+     "type": "angle"
+    },
+    "spine2_ctrl.rotateY": {
+     "type": "angle"
+    },
+    "spine2_ctrl.rotateZ": {
+     "type": "angle"
+    },
+    "spine2_ctrl.scaleX": {
+     "type": "double"
+    },
+    "spine2_ctrl.scaleY": {
+     "type": "double"
+    },
+    "spine2_ctrl.scaleZ": {
+     "type": "double"
+    },
+    "spine2_ctrl_grp.visibility": {
+     "type": "bool"
+    },
+    "spine2_ctrl_grp.translateX": {
+     "type": "distance"
+    },
+    "spine2_ctrl_grp.translateY": {
+     "type": "distance"
+    },
+    "spine2_ctrl_grp.translateZ": {
+     "type": "distance"
+    },
+    "spine2_ctrl_grp.rotateX": {
+     "type": "angle"
+    },
+    "spine2_ctrl_grp.rotateY": {
+     "type": "angle"
+    },
+    "spine2_ctrl_grp.rotateZ": {
+     "type": "angle"
+    },
+    "spine2_ctrl_grp.scaleX": {
+     "type": "double"
+    },
+    "spine2_ctrl_grp.scaleY": {
+     "type": "double"
+    },
+    "spine2_ctrl_grp.scaleZ": {
+     "type": "double"
+    },
+    "spine1_ctrl.visibility": {
+     "type": "bool"
+    },
+    "spine1_ctrl.translateX": {
+     "type": "distance"
+    },
+    "spine1_ctrl.translateY": {
+     "type": "distance"
+    },
+    "spine1_ctrl.translateZ": {
+     "type": "distance"
+    },
+    "spine1_ctrl.rotateX": {
+     "type": "angle"
+    },
+    "spine1_ctrl.rotateY": {
+     "type": "angle"
+    },
+    "spine1_ctrl.rotateZ": {
+     "type": "angle"
+    },
+    "spine1_ctrl.scaleX": {
+     "type": "double"
+    },
+    "spine1_ctrl.scaleY": {
+     "type": "double"
+    },
+    "spine1_ctrl.scaleZ": {
+     "type": "double"
+    },
+    "spine1_ctrl_grp.visibility": {
+     "type": "bool"
+    },
+    "spine1_ctrl_grp.translateX": {
+     "type": "distance"
+    },
+    "spine1_ctrl_grp.translateY": {
+     "type": "distance"
+    },
+    "spine1_ctrl_grp.translateZ": {
+     "type": "distance"
+    },
+    "spine1_ctrl_grp.rotateX": {
+     "type": "angle"
+    },
+    "spine1_ctrl_grp.rotateY": {
+     "type": "angle"
+    },
+    "spine1_ctrl_grp.rotateZ": {
+     "type": "angle"
+    },
+    "spine1_ctrl_grp.scaleX": {
+     "type": "double"
+    },
+    "spine1_ctrl_grp.scaleY": {
+     "type": "double"
+    },
+    "spine1_ctrl_grp.scaleZ": {
+     "type": "double"
+    },
+    "cog_ctrl.visibility": {
+     "type": "bool"
+    },
+    "cog_ctrl.translateX": {
+     "type": "distance"
+    },
+    "cog_ctrl.translateY": {
+     "type": "distance"
+    },
+    "cog_ctrl.translateZ": {
+     "type": "distance"
+    },
+    "cog_ctrl.rotateX": {
+     "type": "angle"
+    },
+    "cog_ctrl.rotateY": {
+     "type": "angle"
+    },
+    "cog_ctrl.rotateZ": {
+     "type": "angle"
+    },
+    "cog_ctrl.scaleX": {
+     "type": "double"
+    },
+    "cog_ctrl.scaleY": {
+     "type": "double"
+    },
+    "cog_ctrl.scaleZ": {
+     "type": "double"
+    },
+    "cog_ctrl_grp.visibility": {
+     "type": "bool"
+    },
+    "cog_ctrl_grp.translateX": {
+     "type": "distance"
+    },
+    "cog_ctrl_grp.translateY": {
+     "type": "distance"
+    },
+    "cog_ctrl_grp.translateZ": {
+     "type": "distance"
+    },
+    "cog_ctrl_grp.rotateX": {
+     "type": "angle"
+    },
+    "cog_ctrl_grp.rotateY": {
+     "type": "angle"
+    },
+    "cog_ctrl_grp.rotateZ": {
+     "type": "angle"
+    },
+    "cog_ctrl_grp.scaleX": {
+     "type": "double"
+    },
+    "cog_ctrl_grp.scaleY": {
+     "type": "double"
+    },
+    "cog_ctrl_grp.scaleZ": {
+     "type": "double"
+    },
+    "L_knee_pole_ctrl.visibility": {
+     "type": "bool"
+    },
+    "L_knee_pole_ctrl.translateX": {
+     "type": "distance"
+    },
+    "L_knee_pole_ctrl.translateY": {
+     "type": "distance"
+    },
+    "L_knee_pole_ctrl.translateZ": {
+     "type": "distance"
+    },
+    "L_knee_pole_ctrl.rotateX": {
+     "type": "angle"
+    },
+    "L_knee_pole_ctrl.rotateY": {
+     "type": "angle"
+    },
+    "L_knee_pole_ctrl.rotateZ": {
+     "type": "angle"
+    },
+    "L_knee_pole_ctrl.scaleX": {
+     "type": "double"
+    },
+    "L_knee_pole_ctrl.scaleY": {
+     "type": "double"
+    },
+    "L_knee_pole_ctrl.scaleZ": {
+     "type": "double"
+    },
+    "L_knee_pole_ctrl_grp.visibility": {
+     "type": "bool"
+    },
+    "L_knee_pole_ctrl_grp.translateX": {
+     "type": "distance"
+    },
+    "L_knee_pole_ctrl_grp.translateY": {
+     "type": "distance"
+    },
+    "L_knee_pole_ctrl_grp.translateZ": {
+     "type": "distance"
+    },
+    "L_knee_pole_ctrl_grp.rotateX": {
+     "type": "angle"
+    },
+    "L_knee_pole_ctrl_grp.rotateY": {
+     "type": "angle"
+    },
+    "L_knee_pole_ctrl_grp.rotateZ": {
+     "type": "angle"
+    },
+    "L_knee_pole_ctrl_grp.scaleX": {
+     "type": "double"
+    },
+    "L_knee_pole_ctrl_grp.scaleY": {
+     "type": "double"
+    },
+    "L_knee_pole_ctrl_grp.scaleZ": {
+     "type": "double"
+    },
+    "look_ctrl.visibility": {
+     "type": "bool"
+    },
+    "look_ctrl.translateX": {
+     "type": "distance"
+    },
+    "look_ctrl.translateY": {
+     "type": "distance"
+    },
+    "look_ctrl.translateZ": {
+     "type": "distance"
+    },
+    "look_ctrl.rotateX": {
+     "type": "angle"
+    },
+    "look_ctrl.rotateY": {
+     "type": "angle"
+    },
+    "look_ctrl.rotateZ": {
+     "type": "angle"
+    },
+    "look_ctrl.scaleX": {
+     "type": "double"
+    },
+    "look_ctrl.scaleY": {
+     "type": "double"
+    },
+    "look_ctrl.scaleZ": {
+     "type": "double"
+    },
+    "look_ctrl_grp.visibility": {
+     "type": "bool"
+    },
+    "look_ctrl_grp.translateX": {
+     "type": "distance"
+    },
+    "look_ctrl_grp.translateY": {
+     "type": "distance"
+    },
+    "look_ctrl_grp.translateZ": {
+     "type": "distance"
+    },
+    "look_ctrl_grp.rotateX": {
+     "type": "angle"
+    },
+    "look_ctrl_grp.rotateY": {
+     "type": "angle"
+    },
+    "look_ctrl_grp.rotateZ": {
+     "type": "angle"
+    },
+    "look_ctrl_grp.scaleX": {
+     "type": "double"
+    },
+    "look_ctrl_grp.scaleY": {
+     "type": "double"
+    },
+    "look_ctrl_grp.scaleZ": {
+     "type": "double"
+    },
+    "main_ctrl.visibility": {
+     "type": "bool"
+    },
+    "main_ctrl.translateX": {
+     "type": "distance"
+    },
+    "main_ctrl.translateY": {
+     "type": "distance"
+    },
+    "main_ctrl.translateZ": {
+     "type": "distance"
+    },
+    "main_ctrl.rotateX": {
+     "type": "angle"
+    },
+    "main_ctrl.rotateY": {
+     "type": "angle"
+    },
+    "main_ctrl.rotateZ": {
+     "type": "angle"
+    },
+    "main_ctrl.scaleX": {
+     "type": "double"
+    },
+    "main_ctrl.scaleY": {
+     "type": "double"
+    },
+    "main_ctrl.scaleZ": {
+     "type": "double"
+    },
+    "main_ctrl_grp.visibility": {
+     "type": "bool"
+    },
+    "main_ctrl_grp.translateX": {
+     "type": "distance"
+    },
+    "main_ctrl_grp.translateY": {
+     "type": "distance"
+    },
+    "main_ctrl_grp.translateZ": {
+     "type": "distance"
+    },
+    "main_ctrl_grp.rotateX": {
+     "type": "angle"
+    },
+    "main_ctrl_grp.rotateY": {
+     "type": "angle"
+    },
+    "main_ctrl_grp.rotateZ": {
+     "type": "angle"
+    },
+    "main_ctrl_grp.scaleX": {
+     "type": "double"
+    },
+    "main_ctrl_grp.scaleY": {
+     "type": "double"
+    },
+    "main_ctrl_grp.scaleZ": {
+     "type": "double"
+    },
+    "L_leg_ikh.visibility": {
+     "type": "bool"
+    },
+    "L_leg_ikh.translateX": {
+     "type": "distance"
+    },
+    "L_leg_ikh.translateY": {
+     "type": "distance"
+    },
+    "L_leg_ikh.translateZ": {
+     "type": "distance"
+    },
+    "L_leg_ikh.rotateX": {
+     "type": "angle"
+    },
+    "L_leg_ikh.rotateY": {
+     "type": "angle"
+    },
+    "L_leg_ikh.rotateZ": {
+     "type": "angle"
+    },
+    "L_leg_ikh.scaleX": {
+     "type": "double"
+    },
+    "L_leg_ikh.scaleY": {
+     "type": "double"
+    },
+    "L_leg_ikh.scaleZ": {
+     "type": "double"
+    },
+    "L_leg_ikh.offset": {
+     "type": "double"
+    },
+    "L_leg_ikh.roll": {
+     "type": "angle"
+    },
+    "L_leg_ikh.ikBlend": {
+     "type": "double"
+    },
+    "L_foot_ctrl.visibility": {
+     "type": "bool"
+    },
+    "L_foot_ctrl.translateX": {
+     "type": "distance"
+    },
+    "L_foot_ctrl.translateY": {
+     "type": "distance"
+    },
+    "L_foot_ctrl.translateZ": {
+     "type": "distance"
+    },
+    "L_foot_ctrl.rotateX": {
+     "type": "angle"
+    },
+    "L_foot_ctrl.rotateY": {
+     "type": "angle"
+    },
+    "L_foot_ctrl.rotateZ": {
+     "type": "angle"
+    },
+    "L_foot_ctrl.scaleX": {
+     "type": "double"
+    },
+    "L_foot_ctrl.scaleY": {
+     "type": "double"
+    },
+    "L_foot_ctrl.scaleZ": {
+     "type": "double"
+    },
+    "L_foot_ctrl.space": {
+     "type": "double"
+    },
+    "L_foot_ctrl.kneeTwist": {
+     "type": "double"
+    },
+    "L_foot_ctrl_grp.visibility": {
+     "type": "bool"
+    },
+    "L_foot_ctrl_grp.scaleX": {
+     "type": "double"
+    },
+    "L_foot_ctrl_grp.scaleY": {
+     "type": "double"
+    },
+    "L_foot_ctrl_grp.scaleZ": {
+     "type": "double"
+    },
+    "controls.visibility": {
+     "type": "bool"
+    },
+    "controls.translateX": {
+     "type": "distance"
+    },
+    "controls.translateY": {
+     "type": "distance"
+    },
+    "controls.translateZ": {
+     "type": "distance"
+    },
+    "controls.rotateX": {
+     "type": "angle"
+    },
+    "controls.rotateY": {
+     "type": "angle"
+    },
+    "controls.rotateZ": {
+     "type": "angle"
+    },
+    "controls.scaleX": {
+     "type": "double"
+    },
+    "controls.scaleY": {
+     "type": "double"
+    },
+    "controls.scaleZ": {
+     "type": "double"
+    },
+    "body_geo.visibility": {
+     "type": "bool"
+    },
+    "leg_geo.visibility": {
+     "type": "bool"
+    },
+    "arm_geo.visibility": {
+     "type": "bool"
+    },
+    "geo.visibility": {
+     "type": "bool"
+    },
+    "geo.translateX": {
+     "type": "distance"
+    },
+    "geo.translateY": {
+     "type": "distance"
+    },
+    "geo.translateZ": {
+     "type": "distance"
+    },
+    "geo.rotateX": {
+     "type": "angle"
+    },
+    "geo.rotateY": {
+     "type": "angle"
+    },
+    "geo.rotateZ": {
+     "type": "angle"
+    },
+    "geo.scaleX": {
+     "type": "double"
+    },
+    "geo.scaleY": {
+     "type": "double"
+    },
+    "geo.scaleZ": {
+     "type": "double"
+    }
+   }
+  }
+ ]
+}

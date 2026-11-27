@@ -1,0 +1,785 @@
+"""Ritmo <-> Maya bridge.
+
+Install: copy this file to your Maya scripts folder (or add maya_plugin to PYTHONPATH),
+then in Maya's Script Editor (Python):
+
+    import ritmo_maya
+    ritmo_maya.export_selected_rig("C:/rigs/hero.rrig.json")   # select the rig top group first
+    ritmo_maya.import_animation("C:/shots/sh010.ranim.json")    # bring animation back to Maya
+    ritmo_maya.show_ui()                                         # small window with buttons
+
+The exporter converts the Maya rig into a Ritmo graph: DAG transforms/joints, math and
+matrix utility nodes, constraints, IK handles, driven keys, nurbs-curve control shapes
+and skinned meshes (skinCluster). All values are written in Maya *internal* units
+(radians / cm) so the Ritmo evaluation matches Maya's DG.
+"""
+import json
+import math
+import os
+import struct
+
+import maya.cmds as cmds
+import maya.api.OpenMaya as om
+import maya.api.OpenMayaAnim as oma
+
+FORMAT_VERSION = 1
+
+DAG_TYPES = {"transform", "joint", "ikHandle", "ikEffector"}
+CONSTRAINTS = {"parentConstraint", "pointConstraint", "orientConstraint", "scaleConstraint",
+               "aimConstraint", "poleVectorConstraint"}
+SUPPORTED_DG = {
+    "multiplyDivide", "plusMinusAverage", "reverse", "condition", "blendColors", "blendTwoAttr",
+    "clamp", "setRange", "remapValue", "unitConversion", "addDoubleLinear", "multDoubleLinear",
+    "distanceBetween", "vectorProduct", "choice", "pairBlend", "multMatrix", "wtAddMatrix",
+    "inverseMatrix", "decomposeMatrix", "composeMatrix", "pickMatrix", "blendMatrix",
+    "quatToEuler", "eulerToQuat", "animCurveUA", "animCurveUL", "animCurveUU", "animCurveUT",
+}
+SKIP_TYPES = {"time", "shadingEngine", "objectSet", "groupId", "groupParts", "tweak", "dagPose",
+              "hyperLayout", "nodeGraphEditorInfo", "character", "displayLayer", "renderLayer",
+              "skinCluster", "mesh", "nurbsCurve", "lambert", "blinn", "phong", "file",
+              "place2dTexture", "materialInfo", "ikRPsolver", "ikSCsolver", "ikSystem",
+              "locator", "camera", "defaultRenderUtilityList", "network", "script"}
+TRANSFORM_ATTRS = ["translate", "rotate", "scale", "rotateOrder", "rotateAxis", "shear",
+                   "rotatePivot", "rotatePivotTranslate", "scalePivot", "scalePivotTranslate",
+                   "inheritsTransform", "offsetParentMatrix", "visibility"]
+JOINT_ATTRS = ["jointOrient", "segmentScaleCompensate", "inverseScale"]
+SKIP_ATTRS = {"message", "caching", "frozen", "nodeState", "isHistoricallyInteresting",
+              "binMembership", "isCollapsed", "blackBox", "borderConnections", "publishedNodeInfo",
+              "rmbCommand", "templateName", "templatePath", "viewName", "iconName", "viewMode",
+              "templateVersion", "uiTreatment", "customTreatment", "creator", "creationDate",
+              "containerType", "hyperLayout", "isHierarchicalConnection", "ghostDriver"}
+MAX_INFLUENCES = 4
+
+
+# ----------------------------------------------------------------------------- helpers
+
+def _mobj(name):
+    sl = om.MSelectionList()
+    sl.add(name)
+    return sl.getDependNode(0)
+
+
+def _short(name):
+    """Unique short name (Maya's ls -shortNames gives unique partial paths)."""
+    s = cmds.ls(name)
+    return s[0] if s else name
+
+
+def _matrix_list(m):
+    return [m[i] for i in range(16)]
+
+
+def _simple_numeric(attr_obj):
+    t = attr_obj.apiType()
+    return t in (om.MFn.kNumericAttribute, om.MFn.kUnitAttribute, om.MFn.kDoubleAngleAttribute,
+                 om.MFn.kDoubleLinearAttribute, om.MFn.kFloatAngleAttribute, om.MFn.kFloatLinearAttribute,
+                 om.MFn.kEnumAttribute, om.MFn.kTimeAttribute)
+
+
+def _is_vector_compound(plug):
+    if not plug.isCompound:
+        return False
+    n = plug.numChildren()
+    if n < 2 or n > 4:
+        return False
+    for i in range(n):
+        c = plug.child(i)
+        if c.isArray or c.isCompound or not _simple_numeric(c.attribute()):
+            return False
+    return True
+
+
+def _plug_name(plug):
+    return plug.partialName(includeNodeName=False, includeNonMandatoryIndices=True,
+                            includeInstancedIndices=True, useAlias=False,
+                            useFullAttributePath=True, useLongNames=True)
+
+
+def plug_key(plug):
+    """(key, comp) using Ritmo's convention: vector compounds are one key."""
+    if plug.isChild:
+        parent = plug.parent()
+        if _is_vector_compound(parent):
+            for i in range(parent.numChildren()):
+                if parent.child(i).attribute() == plug.attribute():
+                    return _plug_name(parent), i
+    return _plug_name(plug), -1
+
+
+def _simple_value(plug):
+    attr = plug.attribute()
+    t = attr.apiType()
+    if t == om.MFn.kNumericAttribute:
+        nt = om.MFnNumericAttribute(attr).numericType()
+        if nt == om.MFnNumericData.kBoolean:
+            return 1.0 if plug.asBool() else 0.0
+        if nt in (om.MFnNumericData.kInt, om.MFnNumericData.kShort, om.MFnNumericData.kLong,
+                  om.MFnNumericData.kByte, om.MFnNumericData.kChar):
+            return float(plug.asInt())
+        return plug.asDouble()
+    if t in (om.MFn.kUnitAttribute, om.MFn.kDoubleAngleAttribute, om.MFn.kDoubleLinearAttribute,
+             om.MFn.kFloatAngleAttribute, om.MFn.kFloatLinearAttribute):
+        return plug.asDouble()
+    if t == om.MFn.kTimeAttribute:
+        return plug.asMTime().asUnits(om.MTime.uiUnit())
+    if t == om.MFn.kEnumAttribute:
+        return float(plug.asInt())
+    if t in (om.MFn.kMatrixAttribute, om.MFn.kFloatMatrixAttribute):
+        try:
+            return _matrix_list(om.MFnMatrixData(plug.asMObject()).matrix())
+        except Exception:
+            return None
+    if t == om.MFn.kTypedAttribute:
+        try:
+            ta = om.MFnTypedAttribute(attr)
+            if ta.attrType() == om.MFnData.kMatrix:
+                return _matrix_list(om.MFnMatrixData(plug.asMObject()).matrix())
+        except Exception:
+            return None
+    return None
+
+
+def export_plug(plug, out, depth=0):
+    if depth > 6:
+        return
+    try:
+        if plug.isArray:
+            for idx in plug.getExistingArrayAttributeIndices()[:256]:
+                export_plug(plug.elementByLogicalIndex(idx), out, depth + 1)
+            return
+        if plug.isCompound:
+            if _is_vector_compound(plug):
+                out[_plug_name(plug)] = [_simple_value(plug.child(i)) or 0.0 for i in range(plug.numChildren())]
+            else:
+                for i in range(plug.numChildren()):
+                    export_plug(plug.child(i), out, depth + 1)
+            return
+        v = _simple_value(plug)
+        if v is not None:
+            out[_plug_name(plug)] = v
+    except Exception:
+        pass
+
+
+def node_values(name, attrs=None):
+    obj = _mobj(name)
+    fn = om.MFnDependencyNode(obj)
+    out = {}
+    if attrs is None:
+        for i in range(fn.attributeCount()):
+            a = fn.attribute(i)
+            p = om.MPlug(obj, a)
+            if p.isChild or p.isElement:
+                continue
+            an = om.MFnAttribute(a).name
+            if an in SKIP_ATTRS:
+                continue
+            export_plug(p, out)
+    else:
+        for an in attrs:
+            if fn.hasAttribute(an):
+                export_plug(fn.findPlug(an, False), out)
+    return out
+
+
+def incoming(name):
+    """List of (srcPlug, dstPlug) MPlug pairs feeding this node."""
+    fn = om.MFnDependencyNode(_mobj(name))
+    res = []
+    try:
+        plugs = fn.getConnections()
+    except Exception:
+        return res
+    for p in plugs:
+        if p.isDestination:
+            src = p.sourceWithConversion()
+            if not src.isNull:
+                res.append((src, p))
+    return res
+
+
+def _node_name(mplug):
+    n = mplug.node()
+    if n.hasFn(om.MFn.kDagNode):
+        return _short(om.MFnDagNode(n).fullPathName())
+    return om.MFnDependencyNode(n).name()
+
+
+def _ntype(name):
+    return cmds.nodeType(name)
+
+
+# ----------------------------------------------------------------------------- curves
+
+def _curve_shape_points(shape):
+    fn = om.MFnNurbsCurve(_mobj(shape))
+    pts = []
+    if fn.degree == 1:
+        cvs = fn.cvPositions(om.MSpace.kObject)
+        pts = [[p.x, p.y, p.z] for p in cvs]
+        if fn.form != om.MFnNurbsCurve.kOpen and pts:
+            pts.append(pts[0])
+    else:
+        a, b = fn.knotDomain
+        n = max(8, fn.numSpans * 8)
+        for i in range(n + 1):
+            p = fn.getPointAtParam(a + (b - a) * i / float(n), om.MSpace.kObject)
+            pts.append([p.x, p.y, p.z])
+    return pts
+
+
+def _color_of(node):
+    for n in [node] + (cmds.listRelatives(node, parent=True, fullPath=True) or []):
+        try:
+            if cmds.getAttr(n + ".overrideEnabled"):
+                if cmds.attributeQuery("overrideRGBColors", node=n, exists=True) and cmds.getAttr(n + ".overrideRGBColors"):
+                    return list(cmds.getAttr(n + ".overrideColorRGB")[0])
+                idx = cmds.getAttr(n + ".overrideColor")
+                if idx > 0:
+                    return list(cmds.colorIndex(idx, q=True))
+        except Exception:
+            pass
+    return None
+
+
+# ----------------------------------------------------------------------------- anim curves
+
+TANGENT_MAP = {
+    oma.MFnAnimCurve.kTangentGlobal: "auto", oma.MFnAnimCurve.kTangentFixed: "fixed",
+    oma.MFnAnimCurve.kTangentLinear: "linear", oma.MFnAnimCurve.kTangentFlat: "flat",
+    oma.MFnAnimCurve.kTangentSmooth: "spline", oma.MFnAnimCurve.kTangentStep: "step",
+    oma.MFnAnimCurve.kTangentClamped: "clamped", oma.MFnAnimCurve.kTangentPlateau: "auto",
+    oma.MFnAnimCurve.kTangentAuto: "auto",
+}
+
+
+def anim_curve_dict(curve_name, time_based):
+    fn = oma.MFnAnimCurve(_mobj(curve_name))
+    keys = []
+    for i in range(fn.numKeys):
+        if time_based:
+            x = fn.input(i).asUnits(om.MTime.uiUnit())
+        else:
+            x = float(fn.input(i))
+        v = fn.value(i)
+        ix, iy = fn.getTangentXY(i, True)
+        ox, oy = fn.getTangentXY(i, False)
+        # Tangent XY are in seconds for time curves; convert slope to per-frame
+        scale = 1.0
+        if time_based:
+            scale = om.MTime(1.0, om.MTime.kSeconds).asUnits(om.MTime.uiUnit())
+        islope = (iy / ix / scale) if abs(ix) > 1e-12 else 0.0
+        oslope = (oy / ox / scale) if abs(ox) > 1e-12 else 0.0
+        it = TANGENT_MAP.get(fn.inTangentType(i), "auto")
+        ot = TANGENT_MAP.get(fn.outTangentType(i), "auto")
+        # keep Maya's exact slopes: mark as fixed unless step
+        keys.append([x, v, "fixed" if it != "step" else "step", "fixed" if ot != "step" else "step", islope, oslope,
+                     abs(ix) + abs(iy) < 1e-12, abs(ox) + abs(oy) < 1e-12])
+    # zero-length tangents: Maya's bezier collapses onto the key, the segment becomes a straight line
+    for i, k in enumerate(keys):
+        zin, zout = k.pop(), k.pop()
+        zin, zout = zout, zin
+        if zin and i > 0:
+            p_ = keys[i - 1]
+            k[4] = (k[1] - p_[1]) / (k[0] - p_[0]) if k[0] != p_[0] else 0.0
+        if zout and i + 1 < len(keys):
+            n_ = keys[i + 1]
+            k[5] = (n_[1] - k[1]) / (n_[0] - k[0]) if n_[0] != k[0] else 0.0
+    inf = {0: "constant", 1: "linear", 3: "cycle", 4: "cycleRelative", 5: "oscillate"}
+    return {"keys": keys, "pre": inf.get(fn.preInfinityType, "constant"), "post": inf.get(fn.postInfinityType, "constant")}
+
+
+# ----------------------------------------------------------------------------- export
+
+class _Geo:
+    def __init__(self):
+        self.blob = bytearray()
+        self.index = {}
+
+    def add(self, key, values, fmt, shape):
+        off = len(self.blob)
+        self.blob += struct.pack("<%d%s" % (len(values), fmt), *values)
+        self.index[key] = {"offset": off, "dtype": {"f": "float32", "I": "uint32"}[fmt], "shape": shape}
+
+
+def _gather(roots):
+    dag = []
+    for r in roots:
+        dag.append(_short(r))
+        for d in cmds.listRelatives(r, allDescendents=True, fullPath=True) or []:
+            dag.append(_short(d))
+    dag_set = set()
+    ordered = []
+    for d in dag:
+        if d in dag_set:
+            continue
+        dag_set.add(d)
+        ordered.append(d)
+    return ordered
+
+
+def export_rig(roots, path, name=None, log=print):
+    roots = [r for r in roots if cmds.objExists(r)]
+    if not roots:
+        raise RuntimeError("Nothing to export: select the rig top node(s)")
+    name = name or roots[0].split("|")[-1].split(":")[-1]
+    warnings = []
+    all_dag = _gather(roots)
+
+    nodes = {}       # name -> dict
+    order = []
+    meshes = []
+    curve_shapes = {}
+    mesh_shapes = []
+
+    def add_node(n, typ):
+        if n in nodes:
+            return nodes[n]
+        d = {"name": n, "type": typ, "values": {}, "extra": {}}
+        nodes[n] = d
+        order.append(n)
+        return d
+
+    queue = []
+    for d in all_dag:
+        t = _ntype(d)
+        if t == "nurbsCurve":
+            if not cmds.getAttr(d + ".intermediateObject"):
+                par = _short(cmds.listRelatives(d, parent=True, fullPath=True)[0])
+                curve_shapes.setdefault(par, []).append(d)
+            continue
+        if t == "mesh":
+            if not cmds.getAttr(d + ".intermediateObject"):
+                mesh_shapes.append(d)
+            continue
+        if t in DAG_TYPES or t in CONSTRAINTS:
+            add_node(d, "transform" if t == "ikEffector" else t)
+            queue.append(d)
+        elif cmds.objectType(d, isAType="transform"):
+            add_node(d, "transform")
+            queue.append(d)
+
+    # skin clusters -> make sure influences are part of the graph
+    skin_of = {}
+    for ms in mesh_shapes:
+        hist = cmds.listHistory(ms, pruneDagObjects=True) or []
+        sk = cmds.ls(hist, type="skinCluster")
+        if sk:
+            skin_of[ms] = sk[0]
+            for inf in cmds.skinCluster(sk[0], q=True, influence=True) or []:
+                inf = _short(cmds.ls(inf, long=True)[0])
+                if inf not in nodes:
+                    add_node(inf, "joint" if _ntype(inf) == "joint" else "transform")
+                    queue.append(inf)
+        other = [h for h in hist if _ntype(h) in ("blendShape", "cluster", "deltaMush", "wire", "lattice", "ffd", "nonLinear", "wrap", "proximityWrap")]
+        if other:
+            warnings.append("%s: deformers not supported yet (ignored): %s" % (ms, other))
+
+    # upstream DG walk
+    time_anim = {}   # (node, plugkey, comp) -> curve name
+    visited = set()
+    while queue:
+        n = queue.pop()
+        if n in visited:
+            continue
+        visited.add(n)
+        for src, dst in incoming(n):
+            sn = _node_name(src)
+            st = _ntype(sn)
+            if st in SKIP_TYPES:
+                continue
+            if st.startswith("animCurveT"):
+                time_anim[(n,) + plug_key(dst)] = sn
+                continue
+            if sn not in nodes:
+                if st in DAG_TYPES or cmds.objectType(sn, isAType="transform"):
+                    # external DAG dependency: bring it with its ancestors
+                    chain = [sn]
+                    p = cmds.listRelatives(sn, parent=True, fullPath=True)
+                    while p:
+                        chain.append(_short(p[0]))
+                        p = cmds.listRelatives(p[0], parent=True, fullPath=True)
+                    for c in chain:
+                        if c not in nodes:
+                            ct = _ntype(c)
+                            add_node(c, ct if ct in DAG_TYPES or ct in CONSTRAINTS else "transform")
+                            queue.append(c)
+                else:
+                    add_node(sn, st)
+                    if st not in SUPPORTED_DG and st not in CONSTRAINTS:
+                        warnings.append("unsupported node %s (%s): output baked" % (sn, st))
+                    queue.append(sn)
+
+    # parents
+    for n, d in nodes.items():
+        if d["type"] in ("transform", "joint", "ikHandle"):
+            p = cmds.listRelatives(n, parent=True, fullPath=True)
+            if p:
+                ps = _short(p[0])
+                if ps in nodes and nodes[ps]["type"] in ("transform", "joint", "ikHandle"):
+                    d["parent"] = ps
+
+    connections = []
+    extra_nodes = []
+
+    # values + connections
+    for n in list(order):
+        d = nodes[n]
+        t = d["type"]
+        if t in ("transform", "joint", "ikHandle"):
+            attrs = TRANSFORM_ATTRS + (JOINT_ATTRS if t == "joint" else [])
+            if t == "ikHandle":
+                attrs = attrs + ["poleVector", "twist", "ikBlend"]
+            d["values"] = node_values(n, attrs)
+        elif t.startswith("animCurveU"):
+            d["extra"]["curve"] = anim_curve_dict(n, False)
+            d["values"] = node_values(n, ["input"])
+        else:
+            d["values"] = node_values(n)
+        if t not in SUPPORTED_DG and t not in CONSTRAINTS and t not in ("transform", "joint", "ikHandle"):
+            # bake every output
+            d["extra"]["staticOut"] = dict(d["values"])
+
+        for src, dst in incoming(n):
+            sn = _node_name(src)
+            if sn not in nodes:
+                continue
+            sk, sc = plug_key(src)
+            dk, dc = plug_key(dst)
+            if t in CONSTRAINTS and dk.startswith("target["):
+                if not dk.endswith("targetWeight"):
+                    continue
+            connections.append([sn, sk, sc, n, dk, dc])
+
+        if t in CONSTRAINTS:
+            _export_constraint(n, d, nodes, connections, warnings)
+
+    for n in list(order):
+        if nodes[n]["type"] == "ikHandle":
+            _export_ik(n, nodes, order, connections, warnings)
+
+    # controls, channels, shapes
+    for n in order:
+        d = nodes[n]
+        if d["type"] not in ("transform", "joint", "ikHandle"):
+            continue
+        shapes = []
+        col = None
+        for cs in curve_shapes.get(n, []):
+            try:
+                shapes.append({"type": "curve", "points": _curve_shape_points(cs), "color": _color_of(cs)})
+            except Exception as e:
+                warnings.append("curve %s: %s" % (cs, e))
+        d["shapes"] = shapes
+        attrs = {}
+        keyable = cmds.listAttr(n, keyable=True, unlocked=True, scalar=True) or []
+        for an in keyable:
+            try:
+                p = om.MFnDependencyNode(_mobj(n)).findPlug(an, False)
+            except Exception:
+                continue
+            key, comp = plug_key(p)
+            meta = {"plug": key, "comp": comp, "nice": cmds.attributeQuery(an, node=n, niceName=True)}
+            at = cmds.getAttr(n + "." + an, type=True)
+            meta["type"] = {"doubleAngle": "angle", "doubleLinear": "distance", "bool": "bool", "enum": "enum"}.get(at, "double")
+            if meta["type"] == "enum":
+                meta["enum"] = (cmds.attributeQuery(an, node=n, listEnum=True) or [""])[0].split(":")
+            if cmds.attributeQuery(an, node=n, minExists=True):
+                meta["min"] = cmds.attributeQuery(an, node=n, minimum=True)[0]
+            if cmds.attributeQuery(an, node=n, maxExists=True):
+                meta["max"] = cmds.attributeQuery(an, node=n, maximum=True)[0]
+            if meta["type"] == "angle":
+                for k in ("min", "max"):
+                    if k in meta:
+                        meta[k] = math.radians(meta[k])
+            src = p.source() if p.isDestination else om.MPlug()
+            if not src.isNull and not _ntype(_node_name(src)).startswith("animCurveT"):
+                meta["driven"] = True
+            attrs[an] = meta
+        d["attrs"] = attrs
+        free = [a for a, m in attrs.items() if not m.get("driven")]
+        d["isControl"] = bool(shapes) and bool(free)
+
+    # animation already present on controls
+    animation = {}
+    for (n, key, comp), cv in time_anim.items():
+        d = nodes.get(n)
+        if not d:
+            continue
+        for an, meta in d.get("attrs", {}).items():
+            if meta["plug"] == key and meta.get("comp", -1) == comp:
+                animation["%s.%s" % (n, an)] = anim_curve_dict(cv, True)
+
+    # meshes
+    geo = _Geo()
+    for i, ms in enumerate(mesh_shapes):
+        try:
+            meshes.append(_export_mesh(ms, i, skin_of.get(ms), geo, nodes, warnings))
+        except Exception as e:
+            warnings.append("mesh %s failed: %s" % (ms, e))
+
+    base = path[:-10] if path.endswith(".rrig.json") else os.path.splitext(path)[0]
+    geo_name = os.path.basename(base) + ".rgeo"
+    with open(base + ".rgeo", "wb") as f:
+        f.write(bytes(geo.blob))
+
+    data = {
+        "format": "ritmo-rig", "version": FORMAT_VERSION, "name": name,
+        "source": cmds.file(q=True, sceneName=True), "units": cmds.currentUnit(q=True, linear=True),
+        "fps": {"film": 24, "pal": 25, "ntsc": 30, "game": 15, "show": 48, "palf": 50, "ntscf": 60}.get(cmds.currentUnit(q=True, time=True), 24),
+        "nodes": [nodes[n] for n in order] + extra_nodes,
+        "connections": connections,
+        "meshes": [m for m in meshes if m],
+        "geometry": geo_name, "geometryIndex": geo.index,
+        "animation": animation,
+        "warnings": warnings,
+    }
+    with open(path, "w") as f:
+        json.dump(data, f)
+    log("Ritmo: exported %d nodes, %d connections, %d meshes -> %s" % (len(order), len(connections), len(data["meshes"]), path))
+    for w in warnings:
+        log("  warning: " + w)
+    return data
+
+
+def _target_object(cnode, idx):
+    p = om.MFnDependencyNode(_mobj(cnode)).findPlug("target", False).elementByLogicalIndex(idx)
+    for i in range(p.numChildren()):
+        c = p.child(i)
+        if c.isDestination:
+            nm = om.MFnAttribute(c.attribute()).name
+            if nm in ("targetParentMatrix", "targetTranslate", "targetRotate", "targetScale"):
+                return _node_name(c.source())
+    return None
+
+
+def _export_constraint(n, d, nodes, connections, warnings):
+    fn = om.MFnDependencyNode(_mobj(n))
+    tplug = fn.findPlug("target", False)
+    targets = []
+    for idx in tplug.getExistingArrayAttributeIndices():
+        obj = _target_object(n, idx)
+        if obj is None:
+            continue
+        if obj not in nodes:
+            warnings.append("constraint %s target %s outside rig" % (n, obj))
+            continue
+        t = {"index": idx, "node": obj}
+        v = d["values"]
+        pre = "target[%d]." % idx
+        if d["type"] == "parentConstraint":
+            t["offT"] = v.get(pre + "targetOffsetTranslate", [0, 0, 0])
+            t["offR"] = v.get(pre + "targetOffsetRotate", [0, 0, 0])
+        if d["type"] == "pointConstraint":
+            rp = cmds.getAttr(obj + ".rotatePivot")[0] if cmds.attributeQuery("rotatePivot", node=obj, exists=True) else (0, 0, 0)
+            t["pivot"] = list(rp)
+        targets.append(t)
+        connections.append([obj, "worldMatrix", -1, n, pre + "tw", -1])
+    d["extra"]["targets"] = targets
+    if d["type"] == "poleVectorConstraint":
+        out = fn.findPlug("constraintTranslate", False)
+        handle = None
+        for i in range(out.numChildren()):
+            for dst in out.child(i).destinations():
+                if _ntype(_node_name(dst)) == "ikHandle":
+                    handle = _node_name(dst)
+        for dst in out.destinations():
+            if _ntype(_node_name(dst)) == "ikHandle":
+                handle = _node_name(dst)
+        if handle:
+            start = _short(cmds.ls(cmds.ikHandle(handle, q=True, startJoint=True), long=True)[0])
+            connections.append([start, "translate", -1, n, "startTranslate", -1])
+            par = nodes.get(start, {}).get("parent")
+            if par:
+                connections.append([par, "worldMatrix", -1, n, "startParentWorld", -1])
+
+
+def _export_ik(h, nodes, order, connections, warnings):
+    joints = [_short(cmds.ls(j, long=True)[0]) for j in (cmds.ikHandle(h, q=True, jointList=True) or [])]
+    eff = cmds.ikHandle(h, q=True, endEffector=True)
+    end = None
+    if eff:
+        src = cmds.listConnections(eff + ".translateX", source=True, destination=False) or []
+        if src:
+            end = _short(cmds.ls(src[0], long=True)[0])
+    if not joints or end is None:
+        warnings.append("ik %s: could not resolve chain" % h)
+        return
+    solver = cmds.ikHandle(h, q=True, solver=True) or "ikRPsolver"
+    chain = joints + [end]
+    if len(chain) > 3:
+        warnings.append("ik %s: %d joints, solving first two bones only" % (h, len(chain)))
+        chain = [chain[0], chain[-2], chain[-1]]
+    if solver == "ikSplineSolver":
+        warnings.append("ik %s: spline IK not supported yet" % h)
+        return
+    for j in chain:
+        if j not in nodes:
+            warnings.append("ik %s: joint %s not exported" % (h, j))
+            return
+    sname = h + "__ik"
+    rest = [cmds.getAttr(j + ".rotate")[0] for j in chain]
+    d = {"name": sname, "type": "ikSolver", "values": {
+        "poleVector": list(cmds.getAttr(h + ".poleVector")[0]),
+        "twist": math.radians(cmds.getAttr(h + ".twist")),
+        "ikBlend": cmds.getAttr(h + ".ikBlend")},
+        "extra": {"chainNames": chain, "solver": solver,
+                  "restRotate": [[math.radians(a) for a in r] for r in rest]}}
+    nodes[sname] = d
+    order.append(sname)
+    connections.append([h, "worldMatrix", -1, sname, "handleWorld", -1])
+    connections.append([h, "poleVector", -1, sname, "poleVector", -1])
+    connections.append([h, "twist", -1, sname, "twist", -1])
+    connections.append([h, "ikBlend", -1, sname, "ikBlend", -1])
+    hp = nodes[h].get("parent")
+    if hp:
+        connections.append([hp, "worldMatrix", -1, sname, "handleParentWorld", -1])
+    sp = nodes[chain[0]].get("parent")
+    if sp:
+        connections.append([sp, "worldMatrix", -1, sname, "rootParentWorld", -1])
+    for i, j in enumerate(chain):
+        connections.append([j, "translate", -1, sname, "jt%d" % i, -1])
+    for i, j in enumerate(chain[:-1]):
+        connections.append([sname, "outRotate%d" % i, -1, j, "rotate", -1])
+
+
+def _export_mesh(shape, i, skin, geo, nodes, warnings):
+    xform = _short(cmds.listRelatives(shape, parent=True, fullPath=True)[0])
+    prefix = "m%d" % i
+    if skin:
+        plug = om.MFnDependencyNode(_mobj(skin)).findPlug("input", False).elementByLogicalIndex(0).child(0)
+        data = plug.asMObject()
+        fnm = om.MFnMesh(data)
+    else:
+        fnm = om.MFnMesh(_mobj(shape))
+    pts = fnm.getPoints(om.MSpace.kObject)
+    flat = []
+    for p in pts:
+        flat += [p.x, p.y, p.z]
+    counts, tri_v = fnm.getTriangles()
+    nv = len(pts)
+    normals = []
+    try:
+        nrm = fnm.getVertexNormals(False, om.MSpace.kObject)
+        for n in nrm:
+            normals += [n.x, n.y, n.z]
+    except Exception:
+        normals = []
+    geo.add(prefix + "_points", flat, "f", [nv, 3])
+    geo.add(prefix + "_tris", list(tri_v), "I", [len(tri_v) // 3, 3])
+    if len(normals) == nv * 3:
+        geo.add(prefix + "_normals", normals, "f", [nv, 3])
+    color = [0.62, 0.64, 0.68]
+    md = {"name": shape, "transform": xform if xform in nodes else None, "prefix": prefix}
+    if skin:
+        sfn = oma.MFnSkinCluster(_mobj(skin))
+        infs = sfn.influenceObjects()
+        inf_names = [_short(p.fullPathName()) for p in infs]
+        sel = om.MSelectionList(); sel.add(shape)
+        dp = sel.getDagPath(0)
+        comp = om.MFnSingleIndexedComponent().create(om.MFn.kMeshVertComponent)
+        om.MFnSingleIndexedComponent(comp).setCompleteData(nv)
+        weights, ninf = sfn.getWeights(dp, comp)
+        widx, wval = [], []
+        for v in range(nv):
+            row = [(weights[v * ninf + k], k) for k in range(ninf)]
+            row.sort(reverse=True)
+            row = row[:MAX_INFLUENCES]
+            tot = sum(w for w, _ in row) or 1.0
+            while len(row) < MAX_INFLUENCES:
+                row.append((0.0, 0))
+            for w, k in row:
+                widx.append(float(k)); wval.append(w / tot)
+        geo.add(prefix + "_widx", widx, "f", [nv, MAX_INFLUENCES])
+        geo.add(prefix + "_wval", wval, "f", [nv, MAX_INFLUENCES])
+        bpm_plug = om.MFnDependencyNode(_mobj(skin)).findPlug("bindPreMatrix", False)
+        bind = []
+        for k, p in enumerate(infs):
+            li = sfn.indexForInfluenceObject(p)
+            bind += _matrix_list(om.MFnMatrixData(bpm_plug.elementByLogicalIndex(li).asMObject()).matrix())
+        gm = om.MFnMatrixData(om.MFnDependencyNode(_mobj(skin)).findPlug("geomMatrix", False).asMObject()).matrix()
+        for nme in inf_names:
+            if nme not in nodes:
+                warnings.append("influence %s missing from graph" % nme)
+        md["skin"] = {"influences": inf_names, "bindPre": bind, "geomMatrix": _matrix_list(gm)}
+    md["color"] = color
+    return md
+
+
+def export_selected_rig(path=None):
+    sel = cmds.ls(selection=True, long=True)
+    if not sel:
+        cmds.warning("Select the rig top node")
+        return
+    if path is None:
+        res = cmds.fileDialog2(fileFilter="Ritmo Rig (*.rrig.json)", dialogStyle=2, fileMode=0)
+        if not res:
+            return
+        path = res[0]
+        if not path.endswith(".rrig.json"):
+            path = os.path.splitext(path)[0] + ".rrig.json"
+    return export_rig(sel, path)
+
+
+# ----------------------------------------------------------------------------- animation back to Maya
+
+def import_animation(path=None, namespace=None):
+    """Apply a Ritmo .ranim.json to the matching rig in the open Maya scene.
+
+    namespace: Maya namespace of the referenced rig (e.g. "hero01"); None = no namespace.
+    Keys and tangents are written through the API in internal units, so Maya evaluates
+    exactly the same curves Ritmo shows.
+    """
+    if path is None:
+        res = cmds.fileDialog2(fileFilter="Ritmo Animation (*.ranim.json)", dialogStyle=2, fileMode=1)
+        if not res:
+            return
+        path = res[0]
+    with open(path) as f:
+        data = json.load(f)
+    fps = float(data.get("fps", 24))
+    sec_per_frame = 1.0 / fps
+    tmap = {"auto": oma.MFnAnimCurve.kTangentAuto, "spline": oma.MFnAnimCurve.kTangentSmooth,
+            "clamped": oma.MFnAnimCurve.kTangentClamped, "linear": oma.MFnAnimCurve.kTangentLinear,
+            "flat": oma.MFnAnimCurve.kTangentFlat, "step": oma.MFnAnimCurve.kTangentStep,
+            "fixed": oma.MFnAnimCurve.kTangentFixed}
+    count = 0
+    missing = []
+    for rig in data.get("rigs", []):
+        for cid, cd in rig["curves"].items():
+            node, attr = cid.rsplit(".", 1)
+            short = node.split("|")[-1]
+            target = (namespace + ":" + short) if namespace else node
+            if not cmds.objExists(target):
+                target = short if not namespace else target
+            if not cmds.objExists(target + "." + attr):
+                missing.append(cid)
+                continue
+            cmds.cutKey(target, attribute=attr, clear=True)
+            plug = om.MFnDependencyNode(_mobj(target)).findPlug(attr, False)
+            fn = oma.MFnAnimCurve()
+            fn.create(plug)
+            for t, v, it, ot, isl, osl in cd["keys"]:
+                fn.addKey(om.MTime(t, om.MTime.uiUnit()), v,
+                          oma.MFnAnimCurve.kTangentFixed, oma.MFnAnimCurve.kTangentFixed)
+            for i, (t, v, it, ot, isl, osl) in enumerate(cd["keys"]):
+                fn.setTangentsLocked(i, False)
+                # exact slopes (value per frame) expressed as x in seconds, y in internal units
+                fn.setTangent(i, sec_per_frame, isl, True, oma.MAnimCurveChange(), False)
+                fn.setTangent(i, sec_per_frame, osl, False, oma.MAnimCurveChange(), False)
+                if it == "step" or ot == "step":
+                    fn.setOutTangentType(i, oma.MFnAnimCurve.kTangentStep)
+            count += 1
+    cmds.playbackOptions(minTime=data.get("start", 1), maxTime=data.get("end", 100))
+    print("Ritmo: applied %d curves%s" % (count, (", missing: %s" % missing[:10]) if missing else ""))
+    return count
+
+
+def show_ui():
+    if cmds.window("ritmoWin", exists=True):
+        cmds.deleteUI("ritmoWin")
+    cmds.window("ritmoWin", title="Ritmo bridge", widthHeight=(260, 110))
+    cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
+    cmds.button(label="Export selected rig to Ritmo", command=lambda *_: export_selected_rig())
+    cmds.button(label="Import Ritmo animation", command=lambda *_: import_animation())
+    cmds.showWindow("ritmoWin")

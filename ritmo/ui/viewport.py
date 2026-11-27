@@ -1,0 +1,960 @@
+"""OpenGL viewport: GPU skinning, control curves, picking on geometry, gizmos, ghosts, trails."""
+import ctypes
+import math
+import time
+
+import numpy as np
+import OpenGL
+OpenGL.ERROR_CHECKING = False
+OpenGL.ERROR_LOGGING = False
+from OpenGL import GL as gl
+from PySide6 import QtCore, QtGui
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
+
+from ..core import mathutil as mu
+from .render import Lighting
+
+MESH_VS = """
+#version 330
+layout(location=0) in vec3 pos;
+layout(location=1) in vec3 nrm;
+layout(location=2) in vec4 widx;
+layout(location=3) in vec4 wval;
+layout(location=4) in float pid;
+uniform samplerBuffer palette;
+uniform int base;
+uniform mat4 viewProj;
+out vec3 vN;
+out vec3 vP;
+flat out float vPid;
+mat4 getM(int i){ int o=(base+i)*4; return mat4(texelFetch(palette,o),texelFetch(palette,o+1),texelFetch(palette,o+2),texelFetch(palette,o+3)); }
+void main(){
+  mat4 sk = getM(int(widx.x))*wval.x + getM(int(widx.y))*wval.y + getM(int(widx.z))*wval.z + getM(int(widx.w))*wval.w;
+  vec4 wp = sk*vec4(pos,1.0);
+  vP = wp.xyz;
+  vN = mat3(sk)*nrm;
+  vPid = pid;
+  gl_Position = viewProj*wp;
+}
+"""
+
+MESH_FS = """
+#version 330
+in vec3 vN;
+in vec3 vP;
+flat in float vPid;
+uniform vec4 color;
+uniform vec3 eye;
+uniform int pickMode;
+uniform float hiPid;
+out vec4 frag;
+void main(){
+  if(pickMode==1){
+    float id=vPid;
+    frag=vec4(mod(id,256.0)/255.0, mod(floor(id/256.0),256.0)/255.0, floor(id/65536.0)/255.0, 1.0);
+    return;
+  }
+  vec3 n=normalize(vN);
+  vec3 v=normalize(eye-vP);
+  if(dot(n,v)<0.0) n=-n;
+  vec3 l1=normalize(vec3(0.4,0.8,0.5));
+  float d=max(dot(n,l1),0.0)*0.75+0.25*max(dot(n,v),0.0);
+  float rim=pow(1.0-max(dot(n,v),0.0),3.0)*0.35;
+  vec3 c=color.rgb*(0.25+d)+vec3(rim);
+  if(hiPid>0.5 && abs(vPid-hiPid)<0.5) c=mix(c,vec3(0.35,0.75,1.0),0.35);
+  frag=vec4(c,color.a);
+}
+"""
+
+LINE_VS = """
+#version 330
+layout(location=0) in vec3 pos;
+layout(location=1) in vec3 col;
+uniform mat4 viewProj;
+uniform mat4 model;
+uniform int useVertexColor;
+uniform vec4 color;
+out vec4 vC;
+void main(){ vC = useVertexColor==1 ? vec4(col,color.a) : color; gl_Position=viewProj*model*vec4(pos,1.0); }
+"""
+
+LINE_FS = """
+#version 330
+in vec4 vC;
+out vec4 frag;
+void main(){ frag=vC; }
+"""
+
+
+def _compile(vs, fs):
+    def sh(src, typ):
+        s = gl.glCreateShader(typ)
+        gl.glShaderSource(s, src)
+        gl.glCompileShader(s)
+        if not gl.glGetShaderiv(s, gl.GL_COMPILE_STATUS):
+            raise RuntimeError(gl.glGetShaderInfoLog(s).decode())
+        return s
+    p = gl.glCreateProgram()
+    gl.glAttachShader(p, sh(vs, gl.GL_VERTEX_SHADER))
+    gl.glAttachShader(p, sh(fs, gl.GL_FRAGMENT_SHADER))
+    gl.glLinkProgram(p)
+    if not gl.glGetProgramiv(p, gl.GL_LINK_STATUS):
+        raise RuntimeError(gl.glGetProgramInfoLog(p).decode())
+    return p
+
+
+def perspective(fovy, aspect, near, far):
+    f = 1.0 / math.tan(math.radians(fovy) / 2)
+    m = np.zeros((4, 4))
+    m[0, 0] = f / aspect
+    m[1, 1] = f
+    m[2, 2] = (far + near) / (near - far)
+    m[2, 3] = 2 * far * near / (near - far)
+    m[3, 2] = -1
+    return m.T  # row-vector form
+
+
+def look_at(eye, target, up):
+    f = target - eye; f /= np.linalg.norm(f)
+    s = np.cross(f, up); s /= np.linalg.norm(s)
+    u = np.cross(s, f)
+    m = np.identity(4)
+    m[0, :3] = s; m[1, :3] = u; m[2, :3] = -f
+    m[0, 3] = -np.dot(s, eye); m[1, 3] = -np.dot(u, eye); m[2, 3] = np.dot(f, eye)
+    return m.T
+
+
+def compute_normals(pts, tris):
+    n = np.zeros_like(pts)
+    a, b, c = pts[tris[:, 0]], pts[tris[:, 1]], pts[tris[:, 2]]
+    fn = np.cross(b - a, c - a)
+    for k in range(3):
+        np.add.at(n, tris[:, k], fn)
+    l = np.linalg.norm(n, axis=1)
+    l[l == 0] = 1
+    return (n / l[:, None]).astype(np.float32)
+
+
+class Camera:
+    def __init__(self):
+        self.target = np.array([0.0, 8.0, 0.0])
+        self.yaw = math.radians(35)
+        self.pitch = math.radians(-12)
+        self.dist = 40.0
+        self.fov = 35.0
+
+    def eye(self):
+        cp = math.cos(self.pitch)
+        d = np.array([math.sin(self.yaw) * cp, -math.sin(self.pitch), math.cos(self.yaw) * cp])
+        return self.target + d * self.dist
+
+    def view(self):
+        return look_at(self.eye(), self.target, np.array([0.0, 1.0, 0.0]))
+
+    def proj(self, aspect):
+        return perspective(self.fov, aspect, max(0.01, self.dist * 0.002), self.dist * 200)
+
+
+class Viewport(QOpenGLWidget):
+    selectionChanged = QtCore.Signal()
+    poseEdited = QtCore.Signal(bool)   # bool: drag finished
+
+    def __init__(self, app, parent=None):
+        super().__init__(parent)
+        self.app = app
+        self.cam = Camera()
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
+        self.setMouseTracking(True)
+        self.ready = False
+        self.mesh_gpu = []        # list of dicts (vao, count, rig idx, mesh idx)
+        self.curve_draws = []     # (ri, node, first, count, color)
+        self.pick_targets = []    # id-1 -> (ri, node)
+        self.tool = "rotate"      # select / translate / rotate
+        self.space = "world"
+        self.ghosts = False
+        self.ghost_range = 3
+        self.ghost_step = 2
+        self.show_trails = True
+        self.show_joints = False
+        self.show_mesh = True
+        self.hover_axis = None
+        self.hover_pid = 0
+        self.drag = None
+        self.marquee = None
+        self.last_mouse = None
+        self.fps_hist = []
+        self.snaps = None
+        # lighting
+        self.shadows = True
+        self.ssao = True
+        self.lit = True
+        self.floor = True
+        self.show_curves = True
+        self._bounds = (None, None)
+
+    # ------------------------------------------------------------------ GL setup
+    def initializeGL(self):
+        gl.glClearColor(0.16, 0.17, 0.19, 1.0)
+        gl.glEnable(gl.GL_DEPTH_TEST)
+        gl.glEnable(gl.GL_MULTISAMPLE)
+        try:
+            self.lighting = Lighting(MESH_VS)
+            self.mesh_prog = self.lighting.mesh_prog
+        except Exception as e:   # very old GPUs: fall back to the simple shader
+            print("lighting disabled:", e)
+            self.lighting = None
+            self.mesh_prog = _compile(MESH_VS, MESH_FS)
+        self.line_prog = _compile(LINE_VS, LINE_FS)
+        self.pal_buf = gl.glGenBuffers(1)
+        self.pal_tex = gl.glGenTextures(1)
+        self.dyn_vao = gl.glGenVertexArrays(1)
+        self.dyn_vbo = gl.glGenBuffers(1)
+        self.curve_vao = gl.glGenVertexArrays(1)
+        self.curve_vbo = gl.glGenBuffers(1)
+        self.grid = self._make_grid()
+        self.pick_fbo = None
+        self.ready = True
+        self.rebuild()
+
+    def _upload(self, vao, vbo, data, layout):
+        gl.glBindVertexArray(vao)
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, data.nbytes, data, gl.GL_DYNAMIC_DRAW)
+        stride = data.shape[1] * 4
+        off = 0
+        for loc, size in layout:
+            gl.glEnableVertexAttribArray(loc)
+            gl.glVertexAttribPointer(loc, size, gl.GL_FLOAT, False, stride, ctypes.c_void_p(off))
+            off += size * 4
+        gl.glBindVertexArray(0)
+
+    def _make_grid(self):
+        lines = []
+        n, s = 20, 2.0
+        for i in range(-n, n + 1):
+            c = 0.32 if i else 0.45
+            lines += [[i * s, 0, -n * s, c, c, c], [i * s, 0, n * s, c, c, c]]
+            lines += [[-n * s, 0, i * s, c, c, c], [n * s, 0, i * s, c, c, c]]
+        data = np.array(lines, np.float32)
+        vao = gl.glGenVertexArrays(1); vbo = gl.glGenBuffers(1)
+        self._upload(vao, vbo, data, [(0, 3), (1, 3)])
+        return vao, len(data)
+
+    def rebuild(self):
+        """(Re)upload static geometry for all rigs."""
+        if not self.ready:
+            return
+        self.makeCurrent()
+        for m in self.mesh_gpu:
+            gl.glDeleteVertexArrays(1, [m["vao"]])
+            gl.glDeleteBuffers(2, [m["vbo"], m["ebo"]])
+            if m.get("dvbo"):
+                gl.glDeleteBuffers(1, [m["dvbo"]])
+        self.mesh_gpu = []
+        self._cb_n = None
+        self.pick_targets = []
+        pid_of = {}
+        for ri, inst in enumerate(self.app.scene.rigs):
+            for n in inst.rig.controls:
+                self.pick_targets.append((ri, n))
+                pid_of[(ri, n.name)] = len(self.pick_targets)
+        curve_data = []
+        self.curve_draws = []
+        for ri, inst in enumerate(self.app.scene.rigs):
+            rig = inst.rig
+            if getattr(rig, "engine", False):
+                snap = rig.snapshot()
+                for mi, m in enumerate(rig.meshes):
+                    pts = snap["mesh"][mi]
+                    tris = np.ascontiguousarray(m["tris"], np.uint32)
+                    nv = len(pts)
+                    pids = np.zeros(nv, np.float32)
+                    pk = m.get("pick")
+                    if pk is not None:
+                        for k, cname in enumerate(pk["names"]):
+                            pids[pk["idx"] == k] = pid_of.get((ri, cname), 0)
+                    stat = np.hstack([np.zeros((nv, 4), np.float32), np.tile(np.array([1, 0, 0, 0], np.float32), (nv, 1)), pids[:, None]])
+                    vao = gl.glGenVertexArrays(1); vbo = gl.glGenBuffers(1); ebo = gl.glGenBuffers(1); dvbo = gl.glGenBuffers(1)
+                    gl.glBindVertexArray(vao)
+                    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
+                    gl.glBufferData(gl.GL_ARRAY_BUFFER, stat.nbytes, np.ascontiguousarray(stat), gl.GL_STATIC_DRAW)
+                    for loc, size, off in ((2, 4, 0), (3, 4, 16), (4, 1, 32)):
+                        gl.glEnableVertexAttribArray(loc)
+                        gl.glVertexAttribPointer(loc, size, gl.GL_FLOAT, False, 36, ctypes.c_void_p(off))
+                    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, dvbo)
+                    gl.glBufferData(gl.GL_ARRAY_BUFFER, nv * 24, None, gl.GL_STREAM_DRAW)
+                    gl.glEnableVertexAttribArray(0)
+                    gl.glVertexAttribPointer(0, 3, gl.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+                    gl.glEnableVertexAttribArray(1)
+                    gl.glVertexAttribPointer(1, 3, gl.GL_FLOAT, False, 0, ctypes.c_void_p(nv * 12))
+                    gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, ebo)
+                    gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, tris.nbytes, tris, gl.GL_STATIC_DRAW)
+                    gl.glBindVertexArray(0)
+                    self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "dvbo": dvbo, "count": tris.size, "ri": ri, "mi": mi,
+                                          "color": m.get("color", [0.62, 0.64, 0.68]), "dynamic": True, "tris": tris, "nv": nv, "last": None})
+                for n in rig.nodes.values():
+                    for shp in n.shapes:
+                        pts = shp.get("points") or []
+                        if len(pts) < 2:
+                            continue
+                        first = len(curve_data)
+                        col = shp.get("color") or [1.0, 1.0, 0.2]
+                        for p in pts:
+                            curve_data.append([p[0], p[1], p[2]] + list(col))
+                        self.curve_draws.append((ri, n, first, len(pts), col))
+                continue
+            for mi, m in enumerate(rig.meshes):
+                pts = m["points"]; tris = m["tris"]
+                nrm = m["normals"] if m.get("normals") is not None else compute_normals(pts, tris)
+                nv = len(pts)
+                if "wIdx" in m:
+                    widx = m["wIdx"]; wval = m["wVal"]
+                    dom = widx[np.arange(nv), np.argmax(wval, axis=1)].astype(int)
+                    pids = np.zeros(nv, np.float32)
+                    for k, infn in enumerate(m["inf_nodes"]):
+                        if infn is None:
+                            continue
+                        ctl = inst.pick_map.get(infn.name)
+                        if ctl is not None:
+                            pids[dom == k] = pid_of.get((ri, ctl.name), 0)
+                else:
+                    widx = np.zeros((nv, 4), np.float32)
+                    wval = np.zeros((nv, 4), np.float32); wval[:, 0] = 1
+                    pids = np.zeros(nv, np.float32)
+                data = np.hstack([pts, nrm, widx, wval, pids[:, None]]).astype(np.float32)
+                vao = gl.glGenVertexArrays(1); vbo = gl.glGenBuffers(1); ebo = gl.glGenBuffers(1)
+                self._upload(vao, vbo, data, [(0, 3), (1, 3), (2, 4), (3, 4), (4, 1)])
+                gl.glBindVertexArray(vao)
+                gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, ebo)
+                idx = np.ascontiguousarray(tris, np.uint32)
+                gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, idx.nbytes, idx, gl.GL_STATIC_DRAW)
+                gl.glBindVertexArray(0)
+                self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "count": idx.size, "ri": ri, "mi": mi,
+                                      "color": m.get("color", [0.62, 0.64, 0.68])})
+            for n in rig.nodes.values():
+                for shp in n.shapes:
+                    pts = shp.get("points") or []
+                    if len(pts) < 2:
+                        continue
+                    first = len(curve_data)
+                    col = shp.get("color") or [1.0, 1.0, 0.2]
+                    for p in pts:
+                        curve_data.append([p[0], p[1], p[2]] + list(col))
+                    self.curve_draws.append((ri, n, first, len(pts), col))
+        if curve_data:
+            self._upload(self.curve_vao, self.curve_vbo, np.array(curve_data, np.float32), [(0, 3), (1, 3)])
+        self.doneCurrent()
+        self.update()
+
+    # ------------------------------------------------------------------ helpers
+    def view_proj(self):
+        w, h = max(1, self.width()), max(1, self.height())
+        return self.cam.view() @ self.cam.proj(w / h)
+
+    def project(self, pts, vp=None):
+        vp = self.view_proj() if vp is None else vp
+        pts = np.atleast_2d(np.asarray(pts, float))
+        hp = np.hstack([pts, np.ones((len(pts), 1))]) @ vp
+        w = hp[:, 3:4]
+        w[np.abs(w) < 1e-9] = 1e-9
+        ndc = hp[:, :3] / w
+        sx = (ndc[:, 0] * 0.5 + 0.5) * self.width()
+        sy = (1 - (ndc[:, 1] * 0.5 + 0.5)) * self.height()
+        return np.stack([sx, sy], 1), hp[:, 3] > 0
+
+    def _uloc(self, prog, name):
+        cache = self.__dict__.setdefault("_ulocs", {})
+        k = (prog, name)
+        if k not in cache:
+            cache[k] = gl.glGetUniformLocation(prog, name)
+        return cache[k]
+
+    def _set_mat(self, prog, name, m):
+        loc = self._uloc(prog, name)
+        gl.glUniformMatrix4fv(loc, 1, False, np.ascontiguousarray(m, np.float32))
+
+    def _draw_dyn(self, data, mode, color=(1, 1, 1, 1), vertex_color=False, model=None):
+        if len(data) == 0:
+            return
+        data = np.asarray(data, np.float32)
+        if data.shape[1] == 3:
+            data = np.hstack([data, np.ones((len(data), 3), np.float32)])
+        self._upload(self.dyn_vao, self.dyn_vbo, data, [(0, 3), (1, 3)])
+        p = self.line_prog
+        self._set_mat(p, "model", np.identity(4) if model is None else model)
+        gl.glUniform1i(self._uloc(p, "useVertexColor"), 1 if vertex_color else 0)
+        gl.glUniform4f(self._uloc(p, "color"), *color)
+        gl.glBindVertexArray(self.dyn_vao)
+        gl.glDrawArrays(mode, 0, len(data))
+        gl.glBindVertexArray(0)
+
+    # ------------------------------------------------------------------ painting
+    def _upload_palettes(self, snaps):
+        mats = []
+        bases = {}
+        base = 0
+        for g in self.mesh_gpu:
+            pal = snaps[g["ri"]]["mesh"][g["mi"]]
+            if g.get("dynamic"):
+                pal = np.identity(4, dtype=np.float32)[None]
+                pts = snaps[g["ri"]]["mesh"][g["mi"]]
+                if g["last"] is not pts:
+                    nrm = snaps[g["ri"]]["nrm"][g["mi"]]
+                    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, g["dvbo"])
+                    gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, pts.nbytes, np.ascontiguousarray(pts))
+                    gl.glBufferSubData(gl.GL_ARRAY_BUFFER, pts.nbytes, nrm.nbytes, nrm)
+                    g["last"] = pts
+            bases[(g["ri"], g["mi"])] = base
+            mats.append(pal.reshape(-1, 16))
+            base += len(pal)
+        if not mats:
+            return bases
+        data = np.ascontiguousarray(np.vstack(mats), np.float32)
+        gl.glBindBuffer(gl.GL_TEXTURE_BUFFER, self.pal_buf)
+        gl.glBufferData(gl.GL_TEXTURE_BUFFER, data.nbytes, data, gl.GL_STREAM_DRAW)
+        gl.glActiveTexture(gl.GL_TEXTURE0)
+        gl.glBindTexture(gl.GL_TEXTURE_BUFFER, self.pal_tex)
+        gl.glTexBuffer(gl.GL_TEXTURE_BUFFER, gl.GL_RGBA32F, self.pal_buf)
+        return bases
+
+    def _draw_meshes(self, snaps, vp, color=None, alpha=1.0, pick=False, mode=None):
+        if not self.mesh_gpu:
+            return
+        p = self.mesh_prog
+        gl.glUseProgram(p)
+        bases = self._upload_palettes(snaps)
+        self._set_mat(p, "viewProj", vp)
+        gl.glUniform1i(self._uloc(p, "palette"), 0)
+        mode = (1 if pick else 0) if mode is None else mode
+        gl.glUniform1i(self._uloc(p, "pickMode"), mode)
+        if self.lighting is not None:
+            gl.glUniform1i(self._uloc(p, "lit"), 1 if (self.lit and mode == 0) else 0)
+            if mode == 0 and self.lit:
+                dpr = self.devicePixelRatioF()
+                self.lighting.bind_lit_uniforms(p, self._uloc, self.cam.view(),
+                                                (self.width() * dpr, self.height() * dpr),
+                                                self.shadows and color is None, self.ssao and color is None)
+            elif mode == 2:
+                self._set_mat(p, "view", self.cam.view())
+        gl.glUniform1f(self._uloc(p, "hiPid"), float(self.hover_pid if not pick and color is None else 0))
+        gl.glUniform3f(self._uloc(p, "eye"), *self.cam.eye())
+        for g in self.mesh_gpu:
+            if not self.app.scene.rigs[g["ri"]].visible:
+                continue
+            c = color or g["color"]
+            gl.glUniform4f(self._uloc(p, "color"), c[0], c[1], c[2], alpha)
+            gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"])])
+            gl.glBindVertexArray(g["vao"])
+            gl.glDrawElements(gl.GL_TRIANGLES, g["count"], gl.GL_UNSIGNED_INT, None)
+        gl.glBindVertexArray(0)
+
+    def paintGL(self):
+        t0 = time.perf_counter()
+        gl.glViewport(0, 0, int(self.width() * self.devicePixelRatioF()), int(self.height() * self.devicePixelRatioF()))
+        # QPainter (overlay) changes GL state: restore what the 3D passes need
+        gl.glEnable(gl.GL_DEPTH_TEST); gl.glDepthFunc(gl.GL_LESS); gl.glDepthMask(gl.GL_TRUE)
+        gl.glDisable(gl.GL_BLEND); gl.glDisable(gl.GL_CULL_FACE); gl.glDisable(gl.GL_SCISSOR_TEST)
+        gl.glDisable(gl.GL_STENCIL_TEST); gl.glEnable(gl.GL_MULTISAMPLE)
+        scene = self.app.scene
+        vp = self.view_proj()
+        snaps = scene.snapshot(scene.frame, live=self.drag is not None) if scene.rigs else []
+        self.snaps = snaps
+        L = self.lighting if (self.lit and self.show_mesh and snaps and self.mesh_gpu) else None
+        center = radius = None
+        if L is not None:
+            center, radius, floor_y = self._scene_bounds(snaps)
+            dfbo = self.defaultFramebufferObject()
+            if self.shadows:
+                L.fit_light(center, radius)
+                L.shadow_pass(lambda m, mode: self._draw_meshes(snaps, m, mode=mode), dfbo)
+            if self.ssao:
+                dpr = self.devicePixelRatioF()
+                L.resize(int(self.width() * dpr), int(self.height() * dpr))
+                w, h = max(1, self.width()), max(1, self.height())
+                L.ssao_pass(lambda m, mode: self._draw_meshes(snaps, m, mode=mode), vp, self.cam.proj(w / h),
+                            radius * 0.06, dfbo)
+            gl.glViewport(0, 0, int(self.width() * self.devicePixelRatioF()), int(self.height() * self.devicePixelRatioF()))
+            gl.glClearColor(0.16, 0.17, 0.19, 1.0)
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
+        if L is not None and self.floor:
+            dpr = self.devicePixelRatioF()
+            L.draw_floor(vp, self._uloc, center, radius, floor_y, (self.width() * dpr, self.height() * dpr),
+                         self.shadows, self.ssao, (0.16, 0.17, 0.19))
+        # grid
+        gl.glUseProgram(self.line_prog)
+        self._set_mat(self.line_prog, "viewProj", vp)
+        self._set_mat(self.line_prog, "model", np.identity(4))
+        gl.glUniform1i(self._uloc(self.line_prog, "useVertexColor"), 1)
+        gl.glUniform4f(self._uloc(self.line_prog, "color"), 1, 1, 1, 1)
+        gl.glBindVertexArray(self.grid[0])
+        gl.glDrawArrays(gl.GL_LINES, 0, self.grid[1])
+        if snaps:
+            if self.show_mesh:
+                self._draw_meshes(snaps, vp)
+            if self.ghosts:
+                self._draw_ghosts(vp)
+            gl.glUseProgram(self.line_prog)
+            self._set_mat(self.line_prog, "viewProj", vp)
+            if self.show_joints:
+                self._draw_joints(snaps)
+            if self.show_curves:
+                self._draw_curves(snaps)
+            if self.show_trails:
+                self._draw_trails()
+            self._draw_gizmo(snaps, vp)
+        gl.glUseProgram(0)
+        self._draw_overlay(t0)
+
+    def _scene_bounds(self, snaps):
+        key = id(snaps)
+        if self._bounds[0] == key:
+            return self._bounds[1]
+        lo = np.full(3, np.inf); hi = np.full(3, -np.inf)
+        for ri, sn in enumerate(snaps):
+            if not self.app.scene.rigs[ri].visible:
+                continue
+            for pts in sn.get("mesh", []):
+                if pts is None or len(pts) == 0 or pts.ndim != 2:
+                    continue
+                lo = np.minimum(lo, pts.min(0)); hi = np.maximum(hi, pts.max(0))
+        if not np.all(np.isfinite(lo)):
+            lo, hi = np.array([-10.0, 0, -10]), np.array([10.0, 20, 10])
+        center = (lo + hi) * 0.5
+        radius = max(float(np.linalg.norm(hi - lo)) * 0.5, 1.0)
+        res = (center, radius, float(lo[1]))
+        self._bounds = (key, res)
+        return res
+
+    def _draw_ghosts(self, vp):
+        scene = self.app.scene
+        gl.glEnable(gl.GL_BLEND)
+        gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+        gl.glDepthMask(False)
+        for k in range(1, self.ghost_range + 1):
+            for sign, col in ((-1, (0.95, 0.45, 0.35)), (1, (0.35, 0.85, 0.5))):
+                f = scene.frame + sign * k * self.ghost_step
+                if f < scene.start or f > scene.end:
+                    continue
+                a = 0.28 * (1 - (k - 1) / (self.ghost_range + 0.5))
+                self._draw_meshes(scene.snapshot(f), vp, color=col, alpha=a)
+        gl.glDepthMask(True)
+        gl.glDisable(gl.GL_BLEND)
+
+    def _build_curve_batch(self):
+        pts, owner, seg = [], [], []
+        base = 0
+        self._curve_keys = []
+        for k, (ri, n, first, count, col) in enumerate(self.curve_draws):
+            shp_pts = None
+            for shp in n.shapes:
+                if len(shp.get("points") or []) == count:
+                    shp_pts = shp["points"]
+                    break
+            if shp_pts is None:
+                continue
+            pts.append(np.asarray(shp_pts, np.float64))
+            owner += [k] * count
+            seg += [(base + i, base + i + 1) for i in range(count - 1)]
+            base += count
+            self._curve_keys.append((ri, n.name))
+        self._cb_pts = np.vstack(pts) if pts else np.zeros((0, 3))
+        self._cb_owner = np.asarray(owner, np.int64)
+        self._cb_seg = np.asarray(seg, np.int64).reshape(-1)
+        self._cb_col = np.asarray([self.curve_draws[k][4] for k in owner], np.float32).reshape(-1, 3) if owner else np.zeros((0, 3), np.float32)
+
+    def _draw_curves(self, snaps):
+        if getattr(self, "_cb_n", None) != len(self.curve_draws):
+            self._build_curve_batch()
+            self._cb_n = len(self.curve_draws)
+        if not len(self._cb_owner):
+            return
+        mats = np.empty((len(self.curve_draws), 4, 4))
+        sel = self.app.selection
+        cols = self._cb_col.copy()
+        for k, (ri, n, first, count, col) in enumerate(self.curve_draws):
+            m = snaps[ri]["ctrl"].get(n.name)
+            mats[k] = m if m is not None else np.identity(4)
+        hidden = np.array([not self.app.scene.rigs[ri].visible for ri, n, f, c, col in self.curve_draws])
+        if sel:
+            selk = np.array([(ri, n.name) in sel for ri, n, f, c, col in self.curve_draws])
+            cols[selk[self._cb_owner]] = (0.3, 1.0, 0.45)
+        M = mats[self._cb_owner]
+        P = self._cb_pts
+        W = np.einsum("ni,nij->nj", np.hstack([P, np.ones((len(P), 1))]), M)[:, :3]
+        keep = ~hidden[self._cb_owner[self._cb_seg]]
+        idx = self._cb_seg[keep]
+        data = np.hstack([W[idx], cols[idx]]).astype(np.float32)
+        gl.glUseProgram(self.line_prog)
+        gl.glLineWidth(2.0)
+        gl.glDisable(gl.GL_DEPTH_TEST)
+        self._draw_dyn(data, gl.GL_LINES, (1, 1, 1, 1), vertex_color=True)
+        gl.glLineWidth(1.0)
+        gl.glEnable(gl.GL_DEPTH_TEST)
+
+    def _draw_joints(self, snaps):
+        lines = []
+        for ri, inst in enumerate(self.app.scene.rigs):
+            js = snaps[ri]["joints"]
+            for n in inst.rig.nodes.values():
+                if n.type == "joint" and n.parent is not None and n.parent.name in js and n.name in js:
+                    lines += [js[n.parent.name][3, :3], js[n.name][3, :3]]
+        gl.glDisable(gl.GL_DEPTH_TEST)
+        self._draw_dyn(np.array(lines), gl.GL_LINES, (0.9, 0.6, 0.9, 1))
+        gl.glEnable(gl.GL_DEPTH_TEST)
+
+    def _draw_trails(self):
+        scene = self.app.scene
+        for ri, name in self.app.selection:
+            pts = []
+            keys = set(scene.key_times(ri, self.app.channels_of(ri, name)))
+            kp = []
+            for f in range(scene.start, scene.end + 1):
+                s = scene.cache.get(f)
+                if s is None:
+                    continue
+                m = s[ri]["ctrl"].get(name)
+                if m is None:
+                    continue
+                pts.append(m[3, :3])
+                if f in keys:
+                    kp.append(m[3, :3])
+            if len(pts) > 1:
+                gl.glDisable(gl.GL_DEPTH_TEST)
+                self._draw_dyn(np.array(pts), gl.GL_LINE_STRIP, (1.0, 0.75, 0.2, 0.9))
+                gl.glPointSize(6.0)
+                if kp:
+                    self._draw_dyn(np.array(kp), gl.GL_POINTS, (1.0, 0.25, 0.2, 1.0))
+                gl.glPointSize(1.0)
+                gl.glEnable(gl.GL_DEPTH_TEST)
+
+    # ------------------------------------------------------------------ gizmo
+    def gizmo_frame(self, snaps=None):
+        """Returns (center, axes 3x3 rows, size) for the primary selection or None."""
+        if not self.app.selection or self.tool == "select":
+            return None
+        ri, name = self.app.selection[-1]
+        snaps = snaps or self.snaps
+        if not snaps:
+            return None
+        m = snaps[ri]["ctrl"].get(name)
+        if m is None:
+            return None
+        c = m[3, :3].copy()
+        if self.space == "local":
+            axes = mu.normalize_rows(m[:3, :3].copy())
+        else:
+            axes = np.identity(3)
+        size = np.linalg.norm(self.cam.eye() - c) * 0.12
+        return c, axes, size
+
+    def _gizmo_geometry(self, gf):
+        c, axes, size = gf
+        segs = {}
+        if self.tool == "translate":
+            for i in range(3):
+                segs[i] = np.array([c, c + axes[i] * size])
+        else:
+            for i in range(3):
+                u = axes[(i + 1) % 3]; v = axes[(i + 2) % 3]
+                ts = np.linspace(0, 2 * math.pi, 65)
+                segs[i] = c + size * (np.outer(np.cos(ts), u) + np.outer(np.sin(ts), v))
+        return segs
+
+    def _draw_gizmo(self, snaps, vp):
+        gf = self.gizmo_frame(snaps)
+        if gf is None:
+            return
+        segs = self._gizmo_geometry(gf)
+        cols = [(0.95, 0.25, 0.25, 1), (0.3, 0.9, 0.3, 1), (0.3, 0.5, 1.0, 1)]
+        gl.glDisable(gl.GL_DEPTH_TEST)
+        gl.glLineWidth(3.0)
+        for i, pts in segs.items():
+            col = (1, 1, 0.2, 1) if self.hover_axis == i or (self.drag and self.drag.get("axis") == i) else cols[i]
+            self._draw_dyn(pts, gl.GL_LINE_STRIP, col)
+        gl.glLineWidth(1.0)
+        gl.glEnable(gl.GL_DEPTH_TEST)
+
+    def _pick_axis(self, pos):
+        gf = self.gizmo_frame()
+        if gf is None:
+            return None
+        best, bd = None, 12.0
+        vp = self.view_proj()
+        for i, pts in self._gizmo_geometry(gf).items():
+            sp, ok = self.project(pts, vp)
+            if not ok.all():
+                continue
+            for a, b in zip(sp[:-1], sp[1:]):
+                d = _seg_dist(np.array([pos.x(), pos.y()]), a, b)
+                if d < bd:
+                    best, bd = i, d
+        return best
+
+    # ------------------------------------------------------------------ picking
+    def pick_curve(self, pos, radius=8.0):
+        best, bd = None, radius
+        vp = self.view_proj()
+        snaps = self.snaps
+        p = np.array([pos.x(), pos.y()])
+        for ri, n, first, count, col in self.curve_draws:
+            if not n.is_control:
+                continue
+            m = snaps[ri]["ctrl"].get(n.name)
+            if m is None:
+                continue
+            for shp in n.shapes:
+                pts = np.asarray(shp["points"], float)
+                wp = (np.hstack([pts, np.ones((len(pts), 1))]) @ m)[:, :3]
+                sp, ok = self.project(wp, vp)
+                if not ok.any():
+                    continue
+                for a, b in zip(sp[:-1], sp[1:]):
+                    d = _seg_dist(p, a, b)
+                    if d < bd:
+                        best, bd = (ri, n.name), d
+        return best
+
+    def pick_mesh(self, pos):
+        if not self.mesh_gpu or not self.snaps:
+            return None
+        self.makeCurrent()
+        dpr = self.devicePixelRatioF()
+        w, h = int(self.width() * dpr), int(self.height() * dpr)
+        if self.pick_fbo is None or self.pick_fbo[1] != (w, h):
+            fbo = gl.glGenFramebuffers(1)
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo)
+            rb = gl.glGenRenderbuffers(2)
+            gl.glBindRenderbuffer(gl.GL_RENDERBUFFER, rb[0])
+            gl.glRenderbufferStorage(gl.GL_RENDERBUFFER, gl.GL_RGBA8, w, h)
+            gl.glFramebufferRenderbuffer(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_RENDERBUFFER, rb[0])
+            gl.glBindRenderbuffer(gl.GL_RENDERBUFFER, rb[1])
+            gl.glRenderbufferStorage(gl.GL_RENDERBUFFER, gl.GL_DEPTH_COMPONENT24, w, h)
+            gl.glFramebufferRenderbuffer(gl.GL_FRAMEBUFFER, gl.GL_DEPTH_ATTACHMENT, gl.GL_RENDERBUFFER, rb[1])
+            self.pick_fbo = (fbo, (w, h))
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.pick_fbo[0])
+        gl.glViewport(0, 0, w, h)
+        gl.glDisable(gl.GL_MULTISAMPLE)
+        gl.glClearColor(0, 0, 0, 1)
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
+        gl.glEnable(gl.GL_DEPTH_TEST)
+        self._draw_meshes(self.snaps, self.view_proj(), pick=True)
+        px = gl.glReadPixels(int(pos.x() * dpr), int(h - pos.y() * dpr - 1), 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE)
+        px = np.frombuffer(px, np.uint8)
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
+        gl.glClearColor(0.16, 0.17, 0.19, 1.0)
+        gl.glEnable(gl.GL_MULTISAMPLE)
+        self.doneCurrent()
+        pid = int(px[0]) + int(px[1]) * 256 + int(px[2]) * 65536
+        if 0 < pid <= len(self.pick_targets):
+            ri, n = self.pick_targets[pid - 1]
+            return (ri, n.name), pid
+        return None, 0
+
+    # ------------------------------------------------------------------ overlay
+    def _draw_overlay(self, t0):
+        dt = time.perf_counter() - t0
+        now = time.perf_counter()
+        self.fps_hist.append(now)
+        self.fps_hist = [t for t in self.fps_hist if now - t < 1.0]
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtGui.QColor(220, 220, 220))
+        f = painter.font(); f.setPointSize(10); painter.setFont(f)
+        scene = self.app.scene
+        txt = "frame %d   |   %d fps   |   draw %.1f ms   |   cache %d%%" % (
+            scene.frame, len(self.fps_hist), dt * 1000, scene.cache_ratio() * 100)
+        painter.drawText(12, 20, txt)
+        painter.setPen(QtGui.QColor(150, 150, 150))
+        painter.drawText(12, self.height() - 12, "tool: %s (%s)   Alt+LMB orbit · Alt+MMB pan · Alt+RMB zoom · F frame" % (self.tool, self.space))
+        if self.marquee:
+            a, b = self.marquee
+            painter.setPen(QtGui.QPen(QtGui.QColor(120, 200, 255), 1, QtCore.Qt.DashLine))
+            painter.drawRect(QtCore.QRectF(a, b).normalized())
+        painter.end()
+
+    # ------------------------------------------------------------------ input
+    def mousePressEvent(self, e):
+        self.last_mouse = e.position()
+        alt = e.modifiers() & QtCore.Qt.AltModifier
+        if alt:
+            return
+        if e.button() == QtCore.Qt.LeftButton or e.button() == QtCore.Qt.MiddleButton:
+            axis = self._pick_axis(e.position()) if e.button() == QtCore.Qt.LeftButton else self.hover_axis
+            if e.button() == QtCore.Qt.MiddleButton and axis is None and self.gizmo_frame() is not None:
+                axis = 0 if self.tool == "translate" else 1
+            if axis is not None:
+                self._begin_drag(axis, e.position())
+                return
+            if e.button() == QtCore.Qt.LeftButton:
+                self.marquee = [e.position(), e.position()]
+
+    def mouseMoveEvent(self, e):
+        pos = e.position()
+        if self.last_mouse is None:
+            self.last_mouse = pos
+        d = pos - self.last_mouse
+        self.last_mouse = pos
+        btn = e.buttons()
+        if e.modifiers() & QtCore.Qt.AltModifier and btn:
+            if btn & QtCore.Qt.LeftButton:
+                self.cam.yaw -= d.x() * 0.008
+                self.cam.pitch = max(-1.55, min(1.55, self.cam.pitch + d.y() * 0.008))
+            elif btn & QtCore.Qt.MiddleButton:
+                v = self.cam.view()
+                right = v[:3, 0]; up = v[:3, 1]
+                k = self.cam.dist * 0.0018
+                self.cam.target += (-right * d.x() + up * d.y()) * k
+            elif btn & QtCore.Qt.RightButton:
+                self.cam.dist = max(0.5, self.cam.dist * (1 - (d.x() - d.y()) * 0.005))
+            self.update()
+            return
+        if self.drag:
+            self._update_drag(pos)
+            return
+        if self.marquee:
+            self.marquee[1] = pos
+            self.update()
+            return
+        if not btn:
+            ax = self._pick_axis(pos)
+            if ax != self.hover_axis:
+                self.hover_axis = ax
+                self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self.drag:
+            self._end_drag()
+            return
+        if self.marquee:
+            a, b = self.marquee
+            self.marquee = None
+            mods = e.modifiers()
+            if (b - a).manhattanLength() < 4:
+                hit = self.pick_curve(a)
+                if hit is None:
+                    hit, pid = self.pick_mesh(a)
+                self.app.select([hit] if hit else [], mods)
+            else:
+                rect = QtCore.QRectF(a, b).normalized()
+                hits = []
+                for ri, n in self.pick_targets:
+                    m = self.snaps[ri]["ctrl"].get(n.name)
+                    if m is None:
+                        continue
+                    sp, ok = self.project(m[3:4, :3])
+                    if ok[0] and rect.contains(QtCore.QPointF(sp[0, 0], sp[0, 1])):
+                        hits.append((ri, n.name))
+                self.app.select(hits, mods)
+            self.update()
+
+    def wheelEvent(self, e):
+        self.cam.dist = max(0.5, self.cam.dist * (0.9 if e.angleDelta().y() > 0 else 1.1))
+        self.update()
+
+    def frame_selection(self):
+        pts = []
+        if not self.snaps and self.app.scene.rigs:
+            self.snaps = self.app.scene.snapshot(self.app.scene.frame)
+        if self.snaps and not self.app.selection and self.mesh_gpu:
+            c, r, _ = self._scene_bounds(self.snaps)
+            self.cam.target = np.array(c, float)
+            self.cam.dist = r * 1.15 / math.tan(math.radians(self.cam.fov / 2))
+            self.update()
+            return
+        if self.snaps:
+            items = self.app.selection or [(ri, n.name) for ri, n in self.pick_targets]
+            for ri, name in items:
+                m = self.snaps[ri]["ctrl"].get(name)
+                if m is not None:
+                    pts.append(m[3, :3])
+        if not pts:
+            return
+        pts = np.array(pts)
+        c = pts.mean(0)
+        r = float(np.linalg.norm(pts - c, axis=1).max()) * 1.4
+        if len(pts) == 1:
+            r = max(r, 25.0)
+        r = max(r, 2.0)
+        self.cam.target = c
+        self.cam.dist = r / math.tan(math.radians(self.cam.fov / 2))
+        self.update()
+
+    # ------------------------------------------------------------------ manipulation
+    def _begin_drag(self, axis, pos):
+        # rig node state may belong to another frame (background caching): re-evaluate live
+        self.snaps = self.app.scene.evaluate()
+        gf = self.gizmo_frame()
+        self.app.scene.checkpoint()
+        items = []
+        for sri, sname in self.app.selection:
+            snode = self.app.scene.rigs[sri].rig.nodes[sname]
+            world = self.snaps[sri]["ctrl"].get(sname, np.identity(4))
+            parent = snode.parent.out.get("worldMatrix", np.identity(4)) if snode.parent is not None else np.identity(4)
+            opm = mu.as_mat(snode.values.get("offsetParentMatrix"))
+            A = (opm @ parent)[:3, :3]
+            chans = self.app.channel_map(sri, sname)
+            vals = {k: self.app.scene.current_value(sri, cid) for k, cid in chans.items()}
+            items.append({"ri": sri, "node": snode, "world": world, "A": A, "chans": chans, "vals": vals})
+        self.drag = {"axis": axis, "start": np.array([pos.x(), pos.y()]), "gf": gf, "items": items}
+        if self.tool == "rotate":
+            c = self.project(gf[0][None])[0][0]
+            self.drag["center"] = c
+            self.drag["a0"] = math.atan2(pos.y() - c[1], pos.x() - c[0])
+
+    def _update_drag(self, pos):
+        d = self.drag
+        c, axes, size = d["gf"]
+        ax = axes[d["axis"]]
+        m = np.array([pos.x(), pos.y()])
+        scene = self.app.scene
+        if self.tool == "translate":
+            sp, _ = self.project(np.array([c, c + ax * size]))
+            sdir = sp[1] - sp[0]
+            L2 = float(np.dot(sdir, sdir))
+            if L2 < 1e-6:
+                return
+            t = float(np.dot(m - d["start"], sdir)) / L2 * size
+            dw = ax * t
+            for it in d["items"]:
+                dl = dw @ mu.inv(np.pad(it["A"], ((0, 1), (0, 1))) + np.diag([0, 0, 0, 1]))[:3, :3]
+                for i, k in enumerate(("tx", "ty", "tz")):
+                    if k in it["chans"]:
+                        scene.set_value(it["ri"], it["chans"][k], it["vals"][k] + dl[i])
+        else:
+            cc = d["center"]
+            a1 = math.atan2(pos.y() - cc[1], pos.x() - cc[0])
+            ang = a1 - d["a0"]
+            # screen y is down: flip so dragging follows the ring; flip again if axis faces camera
+            view_dir = self.cam.eye() - c
+            sign = -1.0 if np.dot(ax, view_dir) > 0 else 1.0
+            ang = -ang * sign
+            D = mu.axis_angle_mat(ax, ang)[:3, :3]
+            for it in d["items"]:
+                node = it["node"]
+                ro = int(node.values.get("rotateOrder", 0) or 0)
+                r0 = np.array([it["vals"].get(k, 0.0) for k in ("rx", "ry", "rz")])
+                R = mu.euler_to_mat(r0, ro)[:3, :3]
+                JO = mu.euler_to_mat(np.asarray(node.values.get("jointOrient", [0, 0, 0]), float))[:3, :3] if node.type == "joint" else np.identity(3)
+                A = mu.normalize_rows(it["A"].copy())
+                Rn = R @ JO @ A @ D @ A.T @ JO.T
+                e = np.array(mu.rot3_to_euler(Rn, ro))
+                e = r0 + (e - r0 + math.pi) % (2 * math.pi) - math.pi  # closest to previous
+                for i, k in enumerate(("rx", "ry", "rz")):
+                    if k in it["chans"]:
+                        scene.set_value(it["ri"], it["chans"][k], float(e[i]))
+        self.poseEdited.emit(False)
+        self.update()
+
+    def _end_drag(self):
+        self.drag = None
+        self.poseEdited.emit(True)
+        self.update()
+
+
+def _seg_dist(p, a, b):
+    ab = b - a
+    L = float(np.dot(ab, ab))
+    if L < 1e-9:
+        return float(np.linalg.norm(p - a))
+    t = max(0.0, min(1.0, float(np.dot(p - a, ab)) / L))
+    return float(np.linalg.norm(p - (a + ab * t)))
