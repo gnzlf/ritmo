@@ -199,7 +199,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return a
         f = mb.addMenu("&File")
         act(f, "Load rig…", self.open_rig, "Ctrl+I")
-        act(f, "Reference set / prop (FBX)…", self.reference_set, "Ctrl+Shift+R")
+        act(f, "Reference set / prop (FBX, Alembic, USD)…", self.reference_set, "Ctrl+Shift+R")
+        act(f, "Import animation (.ranim.json)…", self.import_animation_dialog)
+        act(f, "Import camera (Alembic, USD, .rcam.json)…", self.import_camera_dialog)
+        act(f, "Import Maya shot (.ma / .mb, needs Maya)…", self.import_maya_shot)
         act(f, "Import audio (WAV)…", self.import_audio)
         act(f, "Remove audio", self.remove_audio)
         act(f, "Playblast…", self.playblast_dialog, "Ctrl+Shift+B")
@@ -241,6 +244,10 @@ class MainWindow(QtWidgets.QMainWindow):
         act(v, "Frame selection", self.viewport.frame_selection, "F")
         act(v, "Toggle ghosts", lambda: self.ghost_act.toggle(), "G")
         act(v, "Show / hide controls", self.toggle_controls, "Alt+A")
+        self.cam_menu = v.addMenu("Look through")
+        self.cam_menu.aboutToShow.connect(self._fill_cam_menu)
+        self.dressing_act = act(v, "Set dressing (move objects of referenced sets)", self.toggle_set_dressing, "Ctrl+Shift+D")
+        self.dressing_act.setCheckable(True)
         n = mb.addMenu("&Time")
         act(n, "Play / stop", self.toggle_play, "Space")
         act(n, "Next frame", lambda: self.step(1), "Alt+.")
@@ -695,7 +702,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def reference_set(self, path=None):
         if not path:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Reference set or prop", "", "FBX (*.fbx)")
+            from ..io.sets import SET_FILTER
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Reference set or prop", "", SET_FILTER)
         if not path:
             return
         t0 = time.time()
@@ -713,9 +721,143 @@ class MainWindow(QtWidgets.QMainWindow):
         for i, st in enumerate(self.scene.sets):
             a = m.addAction(st["name"]); a.setCheckable(True); a.setChecked(st.get("visible", True))
             a.toggled.connect(lambda v, i=i: self._set_visible(i, v))
-        m.addSeparator()
+        from ..io.sets import latest_version
         for i, st in enumerate(self.scene.sets):
+            m.addSeparator()
+            n = len(st.get("overrides", {}))
+            m.addAction("%s: replace with another file / version…" % st["name"], lambda i=i: self.replace_set(i))
+            nxt = latest_version(st["path"])
+            a = m.addAction("%s: update to latest%s" % (st["name"], (" (" + os.path.basename(nxt) + ")") if nxt else " (up to date)"),
+                            lambda i=i: self.update_set_latest(i))
+            a.setEnabled(bool(nxt))
+            if self.viewport.set_sel and self.viewport.set_sel[0] == i:
+                m.addAction("%s: reset selected object" % st["name"],
+                            lambda i=i: self.reset_set_overrides(i, self.viewport.set_sel[1]))
+            a = m.addAction("%s: reset all overrides (%d)" % (st["name"], n), lambda i=i: self.reset_set_overrides(i))
+            a.setEnabled(n > 0)
             m.addAction("Remove " + st["name"], lambda i=i: self._remove_set(i))
+
+    # ----------------------------------------------------------------- shots: animation + cameras
+    def import_animation_dialog(self, path=None):
+        if not path:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Import animation", "", "Ritmo animation (*.ranim.json *.json)")
+        if not path:
+            return
+        self.scene.checkpoint()
+        touched, n, missing = self.scene.import_animation(path)
+        self.start_spin.setValue(self.scene.start); self.end_spin.setValue(self.scene.end); self.fps_spin.setValue(self.scene.fps)
+        self.status.showMessage("Animation: %d channels on %d rig(s)%s" % (n, touched, (", %d not found" % len(missing)) if missing else ""), 6000)
+        self.pose_changed(True)
+
+    def import_camera_dialog(self, path=None):
+        if not path:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Import camera", "", "Cameras (*.abc *.usd *.usda *.usdc *.rcam.json)")
+        if not path:
+            return
+        from ..io.sets import load_cameras
+        cams = load_cameras(path, self.scene.fps)
+        for c in cams:
+            self.scene.cameras.append({"path": os.path.abspath(path), "name": c["name"]})
+        self._cam_cache = {}
+        if cams:
+            self.look_through(len(self.scene.cameras) - len(cams))
+        self.status.showMessage("Imported %d camera(s) from %s" % (len(cams), os.path.basename(path)), 5000)
+
+    def _scene_camera(self, i):
+        from .scenecam import SceneCamera
+        from ..io.sets import load_cameras
+        cache = self.__dict__.setdefault("_cam_cache", {})
+        ent = self.scene.cameras[i]
+        if ent["path"] not in cache:
+            cache[ent["path"]] = load_cameras(ent["path"], self.scene.fps)
+        for c in cache[ent["path"]]:
+            if c["name"] == ent["name"]:
+                return SceneCamera(c["name"], c["samples"], self.scene)
+        return None
+
+    def look_through(self, i):
+        self.viewport.look_through(None if i is None else self._scene_camera(i))
+
+    def _cam_changed(self):
+        pass
+
+    def _fill_cam_menu(self):
+        m = self.cam_menu
+        m.clear()
+        a = m.addAction("Perspective"); a.setCheckable(True); a.setChecked(self.viewport.scene_cam is None)
+        a.triggered.connect(lambda: self.look_through(None))
+        for i, c in enumerate(self.scene.cameras):
+            a = m.addAction(c["name"]); a.setCheckable(True)
+            a.setChecked(self.viewport.scene_cam is not None and self.viewport.scene_cam.name == c["name"])
+            a.triggered.connect(lambda _=None, i=i: self.look_through(i))
+
+    def import_maya_shot(self, path=None):
+        """Export animation + cameras from a Maya scene with mayapy, then import them here."""
+        from .. import mayashot
+        if not path:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Maya shot", "", "Maya scenes (*.ma *.mb)")
+        if not path:
+            return
+        mayapy = mayashot.find_mayapy()
+        if not mayapy:
+            QtWidgets.QMessageBox.warning(self, "Maya shot", "Maya (mayapy.exe) was not found on this computer.")
+            return
+        dlg = QtWidgets.QProgressDialog("Reading the shot in Maya (this can take a minute)…", None, 0, 0, self)
+        dlg.setWindowModality(QtCore.Qt.WindowModal); dlg.show(); QtWidgets.QApplication.processEvents()
+        try:
+            res = mayashot.export_shot(path, mayapy=mayapy)
+        except Exception as e:
+            dlg.close()
+            QtWidgets.QMessageBox.warning(self, "Maya shot", "Export failed:\n%s" % e)
+            return
+        dlg.close()
+        self.import_animation_dialog(res["anim"])
+        if res.get("cameras"):
+            self.import_camera_dialog(res["cameras"])
+
+    def toggle_set_dressing(self, on=None):
+        vp = self.viewport
+        vp.set_dressing = (not vp.set_dressing) if on is None or isinstance(on, bool) and on == vp.set_dressing else bool(on)
+        self.dressing_act.setChecked(vp.set_dressing)
+        if not vp.set_dressing:
+            vp.set_sel = None
+        self.status.showMessage("Set dressing %s" % ("ON: click set objects, W/E to move/rotate" if vp.set_dressing else "off"), 4000)
+        vp.update()
+
+    def replace_set(self, i, path=None):
+        """Point a reference to another file / version, keeping its overrides (matched by object path)."""
+        from ..io.sets import SET_FILTER
+        st = self.scene.sets[i]
+        if not path:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Replace %s" % st["name"], os.path.dirname(st["path"]), SET_FILTER)
+        if not path:
+            return
+        self.scene.checkpoint()
+        st["path"] = os.path.abspath(path)
+        self.viewport.rebuild()
+        found = {g["path"] for g in self.viewport.mesh_gpu if g.get("static") and g["set"] == i}
+        lost = [p for p in st.get("overrides", {}) if p not in found]
+        msg = "%s -> %s: %d overrides kept" % (st["name"], os.path.basename(path), len(st.get("overrides", {})) - len(lost))
+        if lost:
+            msg += ", %d objects not found in the new version (%s)" % (len(lost), ", ".join(lost[:4]))
+        self.status.showMessage(msg, 10000)
+        return lost
+
+    def update_set_latest(self, i):
+        from ..io.sets import latest_version
+        nxt = latest_version(self.scene.sets[i]["path"])
+        if nxt:
+            return self.replace_set(i, nxt)
+        self.status.showMessage("%s is already the latest version" % self.scene.sets[i]["name"], 4000)
+
+    def reset_set_overrides(self, i, path=None):
+        self.scene.checkpoint()
+        ov = self.scene.sets[i].setdefault("overrides", {})
+        if path:
+            ov.pop(path, None)
+        else:
+            ov.clear()
+        self.viewport.update()
 
     def _set_visible(self, i, v):
         self.scene.sets[i]["visible"] = v
@@ -839,7 +981,7 @@ def main(argv=None):
             w.open_scene(a)
         elif a.endswith(".rrig.json"):
             w.load_rig(a)
-        elif a.lower().endswith(".fbx"):
+        elif a.lower().endswith((".fbx", ".abc", ".usd", ".usda", ".usdc", ".usdz")):
             w.reference_set(a)
         elif a.lower().endswith(".wav"):
             w.import_audio(a)

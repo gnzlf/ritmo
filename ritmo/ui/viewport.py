@@ -16,6 +16,8 @@ from ..core import mathutil as mu
 from .render import Lighting
 from .textures import TextureCache, build_render_mesh
 
+SET_PID = 1048576    # pick ids of set objects start here
+
 MESH_VS = """
 #version 330
 layout(location=0) in vec3 pos;
@@ -167,7 +169,8 @@ class Viewport(QOpenGLWidget):
     def __init__(self, app, parent=None):
         super().__init__(parent)
         self.app = app
-        self.cam = Camera()
+        self.persp = Camera()
+        self.scene_cam = None        # SceneCamera when looking through an imported camera
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
         self.setMouseTracking(True)
         self.ready = False
@@ -195,11 +198,25 @@ class Viewport(QOpenGLWidget):
         self.lit = True
         self.floor = True
         self.show_curves = True
+        self.bg_color = (0.16, 0.17, 0.19)
+        self.silhouette = False        # comparison masks: meshes drawn flat white
+        self.set_dressing = False     # sets are locked unless set dressing is on
+        self.set_sel = None           # (set index, object path) selected in set dressing
+        self.set_pick = []            # pid - SET_PID -> (set index, path)
         self._bounds = (None, None)
+
+    @property
+    def cam(self):
+        return self.scene_cam if self.scene_cam is not None else self.persp
+
+    def look_through(self, cam):
+        """cam: SceneCamera or None (perspective)."""
+        self.scene_cam = cam
+        self.update()
 
     # ------------------------------------------------------------------ GL setup
     def initializeGL(self):
-        gl.glClearColor(0.16, 0.17, 0.19, 1.0)
+        gl.glClearColor(*self.bg_color, 1.0)
         gl.glEnable(gl.GL_DEPTH_TEST)
         gl.glEnable(gl.GL_MULTISAMPLE)
         try:
@@ -360,7 +377,8 @@ class Viewport(QOpenGLWidget):
                     for p in pts:
                         curve_data.append([p[0], p[1], p[2]] + list(col))
                     self.curve_draws.append((ri, n, first, len(pts), col))
-        # referenced sets (FBX): static textured meshes
+        # referenced sets (FBX / Alembic / USD): static textured meshes
+        self.set_pick = []
         for si, st in enumerate(self.app.scene.sets):
             try:
                 meshes = self._load_set(st["path"])
@@ -374,12 +392,29 @@ class Viewport(QOpenGLWidget):
         self.doneCurrent()
         self.update()
 
+    def set_matrix(self, g):
+        """Row-vector world delta of a set object (its override), identity if untouched."""
+        sets = self.app.scene.sets
+        if g["set"] >= len(sets):
+            return np.identity(4)
+        ov = sets[g["set"]].get("overrides", {}).get(g["path"])
+        if not ov:
+            return np.identity(4)
+        from ..io.sets import override_matrix
+        return override_matrix(ov, g["pivot"])
+
+    def _set_mesh(self, si, path):
+        for g in self.mesh_gpu:
+            if g.get("static") and g["set"] == si and g["path"] == path:
+                return g
+        return None
+
     def _load_set(self, path):
         cache = self.__dict__.setdefault("_set_cache", {})
         key = (path, os.path.getmtime(path) if os.path.exists(path) else 0)
         if key not in cache:
-            from ..io import fbx
-            cache[key] = fbx.load(path)[0]
+            from ..io import sets as setio
+            cache[key] = setio.load(path)[0]
         return cache[key]
 
     def _upload_static(self, m, si, mi, base_dir):
@@ -399,8 +434,10 @@ class Viewport(QOpenGLWidget):
         remap, ruv, idx, groups = build_render_mesh(tris, tris, m["tri_mat"], uv, len(mats))
         nv = len(remap)
         pos = np.ascontiguousarray(P[remap], np.float32); nrm = np.ascontiguousarray(N[remap], np.float32)
+        self.set_pick.append((si, m.get("path", m["name"])))
+        spid = float(SET_PID + len(self.set_pick) - 1)
         stat = np.hstack([np.zeros((nv, 4), np.float32), np.tile(np.array([1, 0, 0, 0], np.float32), (nv, 1)),
-                          np.zeros((nv, 1), np.float32), ruv]).astype(np.float32)
+                          np.full((nv, 1), spid, np.float32), ruv]).astype(np.float32)
         vao = gl.glGenVertexArrays(1); vbo = gl.glGenBuffers(1); ebo = gl.glGenBuffers(1); dvbo = gl.glGenBuffers(1)
         gl.glBindVertexArray(vao)
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
@@ -421,7 +458,8 @@ class Viewport(QOpenGLWidget):
         gl.glBindVertexArray(0)
         self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "dvbo": dvbo, "count": idx.size, "ri": -1, "mi": mi,
                               "set": si, "static": True, "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
-                              "base_dirs": [base_dir]})
+                              "base_dirs": [base_dir], "path": m.get("path", m["name"]), "pid": spid,
+                              "pivot": __import__("ritmo.io.sets", fromlist=["x"]).mesh_pivot(P)})
 
     # ------------------------------------------------------------------ helpers
     def view_proj(self):
@@ -473,7 +511,7 @@ class Viewport(QOpenGLWidget):
         for g in self.mesh_gpu:
             if g.get("static"):
                 bases[(g["ri"], g["mi"], g.get("set"))] = base
-                mats.append(np.identity(4, dtype=np.float32).reshape(-1, 16))
+                mats.append(self.set_matrix(g).astype(np.float32).reshape(-1, 16))
                 base += 1
                 continue
             pal = snaps[g["ri"]]["mesh"][g["mi"]]
@@ -511,6 +549,8 @@ class Viewport(QOpenGLWidget):
         self._set_mat(p, "viewProj", vp)
         gl.glUniform1i(self._uloc(p, "palette"), 0)
         mode = (1 if pick else 0) if mode is None else mode
+        if mode == 0 and self.silhouette:
+            mode = 4
         gl.glUniform1i(self._uloc(p, "pickMode"), mode)
         if self.lighting is not None:
             gl.glUniform1i(self._uloc(p, "lit"), 1 if (self.lit and mode == 0) else 0)
@@ -521,7 +561,11 @@ class Viewport(QOpenGLWidget):
                                                 self.shadows and color is None, self.ssao and color is None)
             elif mode == 2:
                 self._set_mat(p, "view", self.cam.view())
-        gl.glUniform1f(self._uloc(p, "hiPid"), float(self.hover_pid if not pick and color is None else 0))
+        hi = self.hover_pid
+        if self.set_sel is not None:
+            g_sel = self._set_mesh(*self.set_sel)
+            hi = g_sel["pid"] if g_sel is not None else hi
+        gl.glUniform1f(self._uloc(p, "hiPid"), float(hi if not pick and color is None else 0))
         gl.glUniform3f(self._uloc(p, "eye"), *self.cam.eye())
         for g in self.mesh_gpu:
             if g.get("static"):
@@ -565,7 +609,7 @@ class Viewport(QOpenGLWidget):
         vp = self.view_proj()
         snaps = scene.snapshot(scene.frame, live=self.drag is not None) if scene.rigs else []
         self.snaps = snaps
-        L = self.lighting if (self.lit and self.show_mesh and snaps and self.mesh_gpu) else None
+        L = self.lighting if (self.lit and self.show_mesh and snaps and self.mesh_gpu and not self.silhouette) else None
         center = radius = None
         if L is not None:
             center, radius, floor_y = self._scene_bounds(snaps)
@@ -580,12 +624,12 @@ class Viewport(QOpenGLWidget):
                 L.ssao_pass(lambda m, mode: self._draw_meshes(snaps, m, mode=mode), vp, self.cam.proj(w / h),
                             radius * 0.06, dfbo)
             gl.glViewport(0, 0, int(self.width() * self.devicePixelRatioF()), int(self.height() * self.devicePixelRatioF()))
-            gl.glClearColor(0.16, 0.17, 0.19, 1.0)
+            gl.glClearColor(*self.bg_color, 1.0)
         gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
         if L is not None and self.floor:
             dpr = self.devicePixelRatioF()
             L.draw_floor(vp, self._uloc, center, radius, floor_y, (self.width() * dpr, self.height() * dpr),
-                         self.shadows, self.ssao, (0.16, 0.17, 0.19))
+                         self.shadows, self.ssao, tuple(self.bg_color))
         # grid
         gl.glUseProgram(self.line_prog)
         self._set_mat(self.line_prog, "viewProj", vp)
@@ -736,7 +780,17 @@ class Viewport(QOpenGLWidget):
     # ------------------------------------------------------------------ gizmo
     def gizmo_frame(self, snaps=None):
         """Returns (center, axes 3x3 rows, size) for the primary selection or None."""
-        if not self.app.selection or self.tool == "select":
+        if self.tool == "select":
+            return None
+        if self.set_sel is not None and not self.app.selection:
+            g = self._set_mesh(*self.set_sel)
+            if g is None:
+                return None
+            M = self.set_matrix(g)
+            c = (np.r_[g["pivot"], 1.0] @ M)[:3]
+            axes = mu.normalize_rows(M[:3, :3].copy()) if self.space != "world" else np.identity(3)
+            return c, axes, np.linalg.norm(self.cam.eye() - c) * 0.12
+        if not self.app.selection:
             return None
         ri, name = self.app.selection[-1]
         snaps = snaps or self.snaps
@@ -874,10 +928,15 @@ class Viewport(QOpenGLWidget):
         px = gl.glReadPixels(int(pos.x() * dpr), int(h - pos.y() * dpr - 1), 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE)
         px = np.frombuffer(px, np.uint8)
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
-        gl.glClearColor(0.16, 0.17, 0.19, 1.0)
+        gl.glClearColor(*self.bg_color, 1.0)
         gl.glEnable(gl.GL_MULTISAMPLE)
         self.doneCurrent()
         pid = int(px[0]) + int(px[1]) * 256 + int(px[2]) * 65536
+        if pid >= SET_PID:
+            k = pid - SET_PID
+            if self.set_dressing and k < len(self.set_pick):
+                return ("set",) + tuple(self.set_pick[k]), pid
+            return None, 0
         if 0 < pid <= len(self.pick_targets):
             ri, n = self.pick_targets[pid - 1]
             return (ri, n.name), pid
@@ -885,6 +944,11 @@ class Viewport(QOpenGLWidget):
 
     # ------------------------------------------------------------------ overlay
     def _draw_overlay(self, t0):
+        if self.scene_cam is not None and not getattr(self, "hide_overlay", False):
+            pg = QtGui.QPainter(self)
+            pg.setPen(QtGui.QColor(255, 220, 120))
+            pg.drawText(12, 40, "camera: %s   (Alt+drag leaves the shot camera)" % self.scene_cam.name)
+            pg.end()
         if getattr(self, "hide_overlay", False):
             return
         dt = time.perf_counter() - t0
@@ -930,6 +994,9 @@ class Viewport(QOpenGLWidget):
         d = pos - self.last_mouse
         self.last_mouse = pos
         btn = e.buttons()
+        if e.modifiers() & QtCore.Qt.AltModifier and btn and self.scene_cam is not None:
+            # leave the locked shot camera: continue from its point of view in the perspective camera
+            self._persp_from_scene_cam()
         if e.modifiers() & QtCore.Qt.AltModifier and btn:
             if btn & QtCore.Qt.LeftButton:
                 self.cam.yaw -= d.x() * 0.008
@@ -965,10 +1032,16 @@ class Viewport(QOpenGLWidget):
             self.marquee = None
             mods = e.modifiers()
             if (b - a).manhattanLength() < 4:
-                hit = self.pick_curve(a)
+                hit = None if self.set_dressing else self.pick_curve(a)
                 if hit is None:
                     hit, pid = self.pick_mesh(a)
-                self.app.select([hit] if hit else [], mods)
+                if hit and hit[0] == "set":
+                    self.set_sel = (hit[1], hit[2])
+                    self.app.select([], QtCore.Qt.NoModifier)
+                    self.app.status.showMessage("Set object: %s" % hit[2], 3000)
+                else:
+                    self.set_sel = None
+                    self.app.select([hit] if hit else [], mods)
             else:
                 rect = QtCore.QRectF(a, b).normalized()
                 hits = []
@@ -982,7 +1055,23 @@ class Viewport(QOpenGLWidget):
                 self.app.select(hits, mods)
             self.update()
 
+    def _persp_from_scene_cam(self):
+        sc = self.scene_cam
+        eye = sc.eye()
+        fwd = -sc.view()[:3, 2]          # camera looks down -Z
+        fwd = -np.linalg.inv(sc.view())[2, :3]
+        d = max(np.linalg.norm(eye - (self.persp.target if self.persp.target is not None else eye)), 100.0)
+        self.persp.target = eye + fwd * d
+        self.persp.dist = d
+        self.persp.yaw = math.atan2(-fwd[0], -fwd[2])
+        self.persp.pitch = -math.asin(max(-1.0, min(1.0, -fwd[1])))
+        self.scene_cam = None
+        if hasattr(self.app, "_cam_changed"):
+            self.app._cam_changed()
+
     def wheelEvent(self, e):
+        if self.scene_cam is not None:
+            self._persp_from_scene_cam()
         self.cam.dist = max(0.5, self.cam.dist * (0.9 if e.angleDelta().y() > 0 else 1.1))
         self.update()
 
@@ -1016,6 +1105,47 @@ class Viewport(QOpenGLWidget):
 
     # ------------------------------------------------------------------ manipulation
     def _begin_drag(self, axis, pos):
+        if self.set_sel is not None and not self.app.selection:
+            gf = self.gizmo_frame()
+            si, path = self.set_sel
+            st = self.app.scene.sets[si]
+            self.app.scene.checkpoint()
+            ov = dict(st.setdefault("overrides", {}).get(path) or {"t": [0, 0, 0], "r": [0, 0, 0], "s": [1, 1, 1]})
+            self.drag = {"axis": axis, "start": np.array([pos.x(), pos.y()]), "gf": gf, "set": (si, path), "ov0": ov}
+            if self.tool == "rotate":
+                c = self.project(gf[0][None])[0][0]
+                self.drag["center"] = c
+                self.drag["a0"] = math.atan2(pos.y() - c[1], pos.x() - c[0])
+            return
+        self._begin_drag_controls(axis, pos)
+
+    def _drag_set(self, pos):
+        from ..io.sets import euler_xyz
+        d = self.drag
+        c, axes, size = d["gf"]
+        ax = axes[d["axis"]]
+        m = np.array([pos.x(), pos.y()])
+        si, path = d["set"]
+        ov = {k: list(v) for k, v in d["ov0"].items()}
+        if self.tool == "translate":
+            sp, _ = self.project(np.array([c, c + ax * size]))
+            sdir = sp[1] - sp[0]
+            L2 = float(np.dot(sdir, sdir))
+            if L2 < 1e-6:
+                return
+            t = float(np.dot(m - d["start"], sdir)) / L2 * size
+            ov["t"] = list(np.asarray(ov["t"], float) + ax * t)
+        else:
+            cc = d["center"]
+            ang = math.atan2(pos.y() - cc[1], pos.x() - cc[0]) - d["a0"]
+            sign = -1.0 if np.dot(ax, self.cam.eye() - c) > 0 else 1.0
+            D = mu.axis_angle_mat(ax, -ang * sign)[:3, :3]
+            R = euler_xyz(ov["r"]) @ D
+            ov["r"] = [math.degrees(a) for a in mu.rot3_to_euler(R, 0)]
+        self.app.scene.sets[si]["overrides"][path] = ov
+        self.update()
+
+    def _begin_drag_controls(self, axis, pos):
         # rig node state may belong to another frame (background caching): re-evaluate live
         self.snaps = self.app.scene.evaluate()
         gf = self.gizmo_frame()
@@ -1037,6 +1167,8 @@ class Viewport(QOpenGLWidget):
             self.drag["a0"] = math.atan2(pos.y() - c[1], pos.x() - c[0])
 
     def _update_drag(self, pos):
+        if "set" in self.drag:
+            return self._drag_set(pos)
         d = self.drag
         c, axes, size = d["gf"]
         ax = axes[d["axis"]]
@@ -1089,7 +1221,11 @@ class Viewport(QOpenGLWidget):
         self.update()
 
     def _end_drag(self):
+        was_set = self.drag is not None and "set" in self.drag
         self.drag = None
+        if was_set:
+            self.update()
+            return
         self.poseEdited.emit(True)
         self.update()
 

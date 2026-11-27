@@ -390,7 +390,12 @@ def load(path):
                 mats = [{"name": "default", "color": [0.7, 0.7, 0.7], "texture": None}]
             if np.linalg.det(W[:3, :3]) < 0:
                 tri = tri[:, ::-1]
-            meshes.append({"name": clean(model), "points": P.astype(np.float32), "tris": tri,
+            chain = []
+            pm = mid
+            while pm in by_id and by_id[pm].name == "Model":
+                chain.append(clean(by_id[pm])); pm = parent.get(pm)
+            meshes.append({"name": clean(model), "path": "/" + "/".join(reversed(chain)),
+                           "points": P.astype(np.float32), "tris": tri,
                            "normals": None if N is None else N.astype(np.float32),
                            "uv": None if uv_c is None else uv_c.astype(np.float32),
                            "tri_mat": tmat, "materials": mats})

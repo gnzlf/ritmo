@@ -68,7 +68,7 @@ void main(){
     frag2 = vec4(normalize(mat3(view) * n), 1.0);
     return;
   }
-  if(pickMode == 3){ frag = vec4(1.0); return; }
+  if(pickMode == 3 || pickMode == 4){ frag = vec4(1.0); return; }   // 3 depth only, 4 white silhouette
   vec3 albedo = color.rgb;
   if(useTex == 1) albedo = texture(diffTex, vUV - tileOff).rgb;
   vec3 base = pow(albedo, vec3(2.2));

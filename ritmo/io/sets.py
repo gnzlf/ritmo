@@ -1,0 +1,93 @@
+"""Set / prop / camera references: one entry point for FBX, Alembic and USD, plus per-object overrides."""
+import math
+import os
+import re
+
+import numpy as np
+
+SET_FILTER = "Sets and props (*.fbx *.abc *.usd *.usda *.usdc *.usdz)"
+
+
+def load(path):
+    """(meshes, cameras) in Maya units. Meshes carry a stable 'path' used to key overrides."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".fbx":
+        from . import fbx
+        return fbx.load(path)[0], []
+    if ext == ".abc":
+        from .abc_scene import Scene
+        sc = Scene(path)
+        return sc.meshes(None), sc.cameras()
+    if ext in (".usd", ".usda", ".usdc", ".usdz"):
+        from . import usd
+        return usd.load(path)
+    raise ValueError("unsupported reference format: %s" % ext)
+
+
+def load_cameras(path, fps=24.0):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".abc":
+        from .abc_scene import Scene
+        return Scene(path).cameras(fps)
+    if ext in (".usd", ".usda", ".usdc", ".usdz"):
+        from . import usd
+        return usd.load(path)[1]
+    if ext == ".rcam" or path.endswith(".rcam.json"):
+        import json
+        d = json.load(open(path, encoding="utf-8"))
+        res = []
+        for c in d.get("cameras", []):
+            res.append({"name": c["name"], "path": c["name"],
+                        "samples": {float(f): (np.asarray(s["m"], float).reshape(4, 4), s["fl"], s["hfa"], s["vfa"],
+                                               s.get("near", 0.1), s.get("far", 100000.0))
+                                    for f, s in c["samples"].items()}})
+        return res
+    raise ValueError("cameras are read from Alembic, USD or .rcam.json files")
+
+
+# ----------------------------------------------------------------------------- overrides
+def euler_xyz(r):
+    rx, ry, rz = [math.radians(a) for a in r]
+    X = np.array([[1, 0, 0], [0, math.cos(rx), math.sin(rx)], [0, -math.sin(rx), math.cos(rx)]])
+    Y = np.array([[math.cos(ry), 0, -math.sin(ry)], [0, 1, 0], [math.sin(ry), 0, math.cos(ry)]])
+    Z = np.array([[math.cos(rz), math.sin(rz), 0], [-math.sin(rz), math.cos(rz), 0], [0, 0, 1]])
+    return X @ Y @ Z      # row-vector, x applied first (Maya xyz)
+
+
+def override_matrix(ov, pivot):
+    """Row-vector world delta for an override {t, r (deg), s} applied about the object's pivot."""
+    t = np.asarray(ov.get("t", [0, 0, 0]), float)
+    r = ov.get("r", [0, 0, 0])
+    s = np.asarray(ov.get("s", [1, 1, 1]), float)
+    M = np.identity(4)
+    M[:3, :3] = np.diag(s) @ euler_xyz(r)
+    A = np.identity(4); A[3, :3] = -np.asarray(pivot, float)
+    B = np.identity(4); B[3, :3] = np.asarray(pivot, float) + t
+    return A @ M @ B
+
+
+def mesh_pivot(points):
+    p = np.asarray(points, float)
+    if len(p) == 0:
+        return np.zeros(3)
+    lo, hi = p.min(0), p.max(0)
+    return np.array([(lo[0] + hi[0]) * 0.5, lo[1], (lo[2] + hi[2]) * 0.5])    # bottom centre (like a prop's pivot)
+
+
+# ----------------------------------------------------------------------------- versions
+_VER = re.compile(r"^(.*?)([._-]v)(\d+)(.*)$", re.IGNORECASE)
+
+
+def latest_version(path):
+    """Newest sibling file that only differs in its version number (name_v003.abc -> name_v007.abc)."""
+    d, base = os.path.split(path)
+    m = _VER.match(base)
+    if not m or not os.path.isdir(d):
+        return None
+    pre, sep, num, post = m.groups()
+    best, bestn = None, int(num)
+    for f in os.listdir(d):
+        mm = _VER.match(f)
+        if mm and mm.group(1) == pre and mm.group(4) == post and int(mm.group(3)) > bestn:
+            best, bestn = os.path.join(d, f), int(mm.group(3))
+    return best

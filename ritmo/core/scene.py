@@ -161,6 +161,7 @@ class Scene:
         self.sets = []             # referenced environments / props: {path, name, visible}
         self.selection_sets = []   # {name, items: [[rig index, control]]}
         self.audio = None          # {path, offset (frame where the sound starts)}
+        self.cameras = []          # imported shot cameras: {path, name}
         self.active_layer = 0      # 0 = base
 
     # ------------------------------------------------------------- rigs
@@ -193,9 +194,45 @@ class Scene:
 
     # ------------------------------------------------------------- set references
     def add_set(self, path):
-        st = {"path": os.path.abspath(path), "name": os.path.splitext(os.path.basename(path))[0], "visible": True}
+        st = {"path": os.path.abspath(path), "name": os.path.splitext(os.path.basename(path))[0], "visible": True,
+              "overrides": {}}
         self.sets.append(st)
         return st
+
+    def import_animation(self, path, ri=None):
+        """Apply a .ranim.json (Ritmo or Maya shot export) to the rig instances it names.
+        Curves replace the base layer; statics set un-keyed channels. Returns (rigs touched, channels, missing)."""
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        touched = 0; nch = 0; missing = []
+        for rd in data.get("rigs", []):
+            targets = [ri] if ri is not None else [i for i, r in enumerate(self.rigs)
+                                                     if r.namespace == rd.get("namespace") or r.rig.name == rd.get("rigName")]
+            if not targets and len(self.rigs) == 1 and len(data.get("rigs", [])) == 1:
+                targets = [0]
+            for ti in targets:
+                inst = self.rigs[ti]
+                touched += 1
+                for cid, cd in rd.get("curves", {}).items():
+                    if cid not in inst.rig.channels:
+                        missing.append(cid); continue
+                    inst.layer_curves[0][cid] = AnimCurve.from_dict(cd)
+                    nch += 1
+                for cid, v in rd.get("static", {}).items():
+                    if cid in inst.rig.channels and cid not in rd.get("curves", {}):
+                        inst.static[cid] = float(v)
+                        inst.layer_curves[0].pop(cid, None)
+                        nch += 1
+                for node, ro in rd.get("rotateOrders", {}).items():
+                    if node in inst.rig.nodes and hasattr(inst.rig, "set_rotate_order"):
+                        inst.rig.set_rotate_order(node, int(ro)); inst.rotate_orders[node] = int(ro)
+        if "start" in data:
+            self.start, self.end = int(data["start"]), int(data["end"])
+        if "fps" in data:
+            self.fps = float(data["fps"])
+        self.pending.clear()
+        self.invalidate()
+        return touched, nch, missing
 
     # ------------------------------------------------------------- evaluation
     def pending_for(self, ri):
@@ -268,7 +305,8 @@ class Scene:
     def _state(self):
         return {"rigs": [([{k: c.copy() for k, c in lc.items()} for lc in r.layer_curves], dict(r.static))
                          for r in self.rigs],
-                "layers": copy.deepcopy(self.layers), "active": self.active_layer}
+                "layers": copy.deepcopy(self.layers), "active": self.active_layer,
+                "sets": copy.deepcopy(self.sets)}
 
     def checkpoint(self):
         state = self._state()
@@ -279,6 +317,8 @@ class Scene:
 
     def _restore(self, state):
         self.layers[:] = state["layers"]
+        if "sets" in state:
+            self.sets[:] = state["sets"]
         for r, (lcs, static) in zip(self.rigs, state["rigs"]):
             r.layer_curves = lcs
             r.static = static
@@ -465,6 +505,7 @@ class Scene:
         data["layers"] = self.layers
         data["sets"] = self.sets
         data["selectionSets"] = self.selection_sets
+        data["cameras"] = self.cameras
         data["audio"] = {k: v for k, v in self.audio.items() if not k.startswith("_")} if self.audio else None
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
@@ -479,6 +520,7 @@ class Scene:
         self.rigs = []
         self.layers[:] = data.get("layers", [])
         self.selection_sets = data.get("selectionSets", [])
+        self.cameras = data.get("cameras", [])
         self.audio = data.get("audio")
         self.sets = []
         for st in data.get("sets", []):

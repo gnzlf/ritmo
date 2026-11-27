@@ -169,7 +169,11 @@ Flujo de depuración:
 | **Gimbal (como Maya)** | `X` alterna World → Local → Gimbal | En gimbal, cada anillo es el eje Euler real según el rotate order. Arrastrar un anillo cambia solo ese canal. |
 | **Tangentes en el graph editor** | arrastrar los manejadores, `B` break, `U` unify | Los manejadores de las keys seleccionadas se arrastran para cambiar la pendiente. Con *unify* se mueven juntos y con *break* son independientes. |
 | **Rotate order switch** | *Animation → Rotate order switch…* | Convierte todas las keys de rotación al nuevo orden con la misma orientación (error ~1e-16) y continuidad Euler. Sugiere el orden con menos gimbal lock y lo exporta a Maya. |
-| **Sets y props (FBX)** | *File → Reference set / prop (FBX)* (`Ctrl+Shift+R`) | Lector propio de FBX binario y ASCII (geometría, jerarquía con pivotes y offsets, normales, UVs, materiales por cara y texturas). Coincide con Maya en ~1e-6. Las referencias se guardan en la escena y se pueden ocultar en *File → Set references*. |
+| **Sets y props (FBX, Alembic, USD)** | *File → Reference set* (`Ctrl+Shift+R`) | Lectores propios de FBX (binario y ASCII) y Alembic (Ogawa, sin dependencias), y USD vía `usd-core` (`.usd/.usda/.usdc/.usdz`). Leen geometría, jerarquía, normales, UVs, materiales por cara y texturas. Coinciden con Maya en ~1e-6. |
+| **Mover objetos del set y actualizar versión** | clic en un objeto del set + `W`/`E`; *File → Set references → Update to latest version* | Lo que mueves se guarda como *override* por ruta de objeto (`/set/props/ball`), no por índice. Al cambiar a otra versión (`set_v001 → set_v002`), o al reemplazar el archivo, los objetos movidos mantienen su posición, los demás siguen a la nueva versión y aparecen los objetos nuevos. Funciona igual en FBX, Alembic y USD, y tiene undo y *Reset overrides*. `Ctrl+Shift+D` activa o desactiva la edición del set. |
+| **Cámaras** | *File → Import camera* · *View → Look through* | Cámaras animadas desde Alembic, USD o un shot de Maya, con focal, film back y film fit de Maya. El viewport mira por la cámara con su encuadre exacto. |
+| **Shot de Maya → Ritmo** | *File → Import Maya shot…* | Abre una escena de animación `.ma/.mb` con `mayapy` y trae las curvas (por namespace del rig), los rotate orders, el rango, los fps y la cámara. Paridad medida: controles ≤ 5e-5 y malla ≤ 5e-4. |
+| **Comparar playblasts Maya vs Ritmo** | `python tests/compare_playblast.py shot.ma rig.rrig.json salida/` | Hace el playblast en Maya y en Ritmo con la misma cámara y resolución, y genera `maya_vs_ritmo.mp4` con tres paneles: Maya, Ritmo y siluetas superpuestas (rojo solo Maya, cian solo Ritmo, blanco ambos). También da el IoU por frame. |
 | **Texturas del personaje** | automático al exportar el rig | El exportador guarda UVs, materiales por cara y texturas (con UDIM). El viewport las muestra con luces, sombras y AO. Hay que reexportar los rigs antiguos para verlas. |
 | **Selection sets** | pestaña *Selection Sets* | Grupos de controles con nombre que se guardan en la escena. |
 | **Script** | *Windows → Script* (`Ctrl+Shift+P`) | Consola de Python con `app`, `scene` y `tools`. `Ctrl+Enter` ejecuta y también puede ejecutar archivos. |
@@ -178,7 +182,7 @@ Flujo de depuración:
 | **Playblast** | *File → Playblast* (`Ctrl+Shift+B`) | Exporta la secuencia PNG del viewport. Con `ffmpeg` en el PATH genera además un MP4 con el audio. |
 | **Atajos Rumba** | | `J`/`K` frame anterior/siguiente y `U`/`I` key anterior/siguiente (además de los de Maya). |
 
-Tests: `tests/test_layers.py`, `tests/test_tools.py` y `tests/ui_tools_test.py`, este último por la UI.
+Tests: `tests/test_layers.py`, `tests/test_tools.py`, `tests/ui_tools_test.py` y `tests/ui_sets_test.py` (versiones de sets en FBX, Alembic y USD), más `tests/shot_compare.py` y `tests/compare_playblast.py` (contra Maya).
 
 ## Hoja de ruta para igualar o superar a Rumba
 
@@ -186,6 +190,6 @@ Tests: `tests/test_layers.py`, `tests/test_tools.py` y `tests/ui_tools_test.py`,
 2. Deformadores: blendShapes (correctivos), deltaMush, cluster y lattice, en GPU o compute.
 3. Ribbons, `uvPin`/`proximityPin`, deltaMush.
 4. Dope sheet, *retiming*, *offset* de curvas y rotate order switch.
-5. Referencias múltiples con namespaces, audio, image planes y cámaras.
+5. Image planes y exportación de cámaras a FBX.
 6. Sculpt/sticky layers, capas de dinámica e imágenes en el picker.
-7. Exportación a USD/Alembic y scripting en Python dentro de la app.
+7. Exportación de la animación a USD/Alembic.
