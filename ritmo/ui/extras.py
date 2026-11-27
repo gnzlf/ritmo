@@ -305,7 +305,7 @@ def load_wave_peaks(path, buckets_per_second=200):
 
 
 class AudioPlayer:
-    """Plays the scene audio in sync with Ritmo's playback (QtMultimedia when available)."""
+    """Plays the scene audio in sync with toolanim's playback (QtMultimedia when available)."""
 
     def __init__(self):
         self.player = None

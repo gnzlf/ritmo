@@ -1,9 +1,9 @@
 """Auto-update from GitHub Releases.
 
 The app asks https://api.github.com/repos/<repo>/releases/latest (no token needed for a public repo).
-If the release tag (vX.Y.Z) is newer than ritmo.__version__ and it has a RitmoSetup-*.exe asset, the user
-is offered the update; the installer is downloaded to %LOCALAPPDATA%/Ritmo/updates and run with /S /UPDATE,
-which waits for Ritmo to close, replaces the files and relaunches it.
+If the release tag (vX.Y.Z) is newer than ritmo.__version__ and it has a toolanimSetup-*.exe asset, the user
+is offered the update; the installer is downloaded to %LOCALAPPDATA%/toolanim/updates and run with /S /UPDATE,
+which waits for the app to close, replaces the files (with a progress window) and relaunches it.
 """
 import json
 import os
@@ -17,7 +17,8 @@ from . import __version__, UPDATE_REPO
 from .app_paths import data_dir, frozen
 
 API = "https://api.github.com/repos/%s/releases/latest"
-UA = "Ritmo-updater"
+UA = "toolanim-updater"
+ASSET_PREFIXES = ("toolanimsetup", "ritmosetup")   # ritmosetup: releases from before the rename
 
 
 def repo():
@@ -35,7 +36,7 @@ def latest_release(timeout=6.0):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         d = json.load(r)
     for a in d.get("assets", []):
-        if a.get("name", "").lower().startswith("ritmosetup") and a["name"].lower().endswith(".exe"):
+        if a.get("name", "").lower().startswith(ASSET_PREFIXES) and a["name"].lower().endswith(".exe"):
             return {"version": d.get("tag_name", ""), "url": a["browser_download_url"], "name": a["name"],
                     "notes": d.get("body") or "", "size": a.get("size", 0)}
     return None
@@ -80,7 +81,10 @@ def run_installer(path):
     """Start the installer detached (silent update) — the caller then quits the app."""
     flags = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     args = [path, "/S", "/UPDATE", "/PID=%d" % os.getpid()]
-    subprocess.Popen(args, creationflags=flags, close_fds=True)
+    try:   # also leave our job object, so closing the app (or whatever launched it) cannot kill the installer
+        subprocess.Popen(args, creationflags=flags | 0x01000000, close_fds=True)
+    except OSError:
+        subprocess.Popen(args, creationflags=flags, close_fds=True)
 
 
 def can_self_update():

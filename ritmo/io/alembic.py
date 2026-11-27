@@ -2,7 +2,7 @@
 
 Ogawa layout: groups (child offset tables) and data blocks. AbcCoreOgawa stores, per object, a compound
 property group, the child object groups and a header block; property samples are data blocks prefixed
-with a 16-byte digest. Only what Ritmo needs is decoded: PolyMesh (P, faces, uv, N, face sets),
+with a 16-byte digest. Only what toolanim needs is decoded: PolyMesh (P, faces, uv, N, face sets),
 Xform (.ops/.vals/.inherits) and Camera (.core), with time samplings for animation.
 """
 import math

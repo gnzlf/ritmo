@@ -1,5 +1,6 @@
-# Builds RitmoSetup-<version>.exe on Windows and publishes it as a GitHub Release when a tag vX.Y.Z is pushed.
-# Installed copies of Ritmo check the latest release on start and update themselves.
+# Builds toolanimSetup-<version>.exe on Windows and publishes it as a GitHub Release when a tag vX.Y.Z is pushed.
+# Installed copies check the latest release on start and update themselves. The same installer is also published
+# as RitmoSetup-<version>.exe so installs from before the rename (they look for that name) can update.
 name: release
 on:
   push:
@@ -27,9 +28,17 @@ jobs:
           test "v$v" = "${GITHUB_REF_NAME}" || (echo "ritmo.__version__ ($v) != tag ${GITHUB_REF_NAME}"; exit 1)
       - name: Build installer
         run: python packaging/build.py
+      - name: Copy for pre-rename installs
+        shell: bash
+        run: |
+          v=$(python -c "import ritmo; print(ritmo.__version__)")
+          cp "dist/toolanimSetup-$v.exe" "dist/RitmoSetup-$v.exe"
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/RitmoSetup-*.exe
+          name: toolanim ${{ github.ref_name }}
+          files: |
+            dist/toolanimSetup-*.exe
+            dist/RitmoSetup-*.exe
           generate_release_notes: true

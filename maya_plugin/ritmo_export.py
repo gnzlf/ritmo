@@ -1,4 +1,4 @@
-"""Ritmo rig exporter v2 (production rigs).
+"""toolanim rig exporter v2 (production rigs).
 
 * Constant folding: only nodes that depend on an animatable control are exported;
   every value they read from static nodes (matrices, numbers, geometry) is baked.
@@ -348,7 +348,7 @@ def export_rig(roots, path, log=print):
                 free.append(a)
         if free and _visible(x):
             controls[x] = free
-    log("Ritmo: %d controls" % len(controls))
+    log("toolanim: %d controls" % len(controls))
 
     # ---- adjacency (downstream) over the whole scene graph reachable from the rig
     down = defaultdict(set)
@@ -438,7 +438,7 @@ def export_rig(roots, path, log=print):
         for s in up.get(n, ()):
             if s in dynamic and s not in E:
                 q.append(s)
-    log("Ritmo: %d nodes reachable, %d dynamic, %d exported (constant folding)" % (len(seen), len(dynamic), len(E)))
+    log("toolanim: %d nodes reachable, %d dynamic, %d exported (constant folding)" % (len(seen), len(dynamic), len(E)))
 
     # ---- export nodes
     nodes = {}
@@ -538,7 +538,7 @@ def export_rig(roots, path, log=print):
             "warnings": warnings}
     with open(path, "w") as f:
         json.dump(data, f)
-    log("Ritmo: exported %d nodes / %d connections / %d meshes in %.1fs -> %s" % (
+    log("toolanim: exported %d nodes / %d connections / %d meshes in %.1fs -> %s" % (
         len(order), len(conns), len(display), time.time() - t0, path))
     for w in warnings[:60]:
         log("  warning: " + w)

@@ -253,7 +253,7 @@ def autosave_path(scene_path, slot=0):
         folder = os.path.join(os.path.expanduser("~"), ".ritmo", "autosave")
         base = "untitled"
     os.makedirs(folder, exist_ok=True)
-    return os.path.join(folder, "%s_autosave_%d.ritmo" % (base, slot % 3))
+    return os.path.join(folder, "%s_autosave_%d.toolanim" % (base, slot % 3))
 
 
 # ----------------------------------------------------------------------------- space switch

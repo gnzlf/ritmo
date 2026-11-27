@@ -1,4 +1,4 @@
-"""Export a Maya animation shot for Ritmo: control animation (.ranim.json) + cameras (.rcam.json).
+"""Export a Maya animation shot for toolanim: control animation (.ranim.json) + cameras (.rcam.json).
 
 In Maya:      import ritmo_shot; ritmo_shot.export_shot("C:/shots/sh010_ritmo")
 From mayapy:  mayapy ritmo_shot.py scene.ma out_dir
@@ -41,7 +41,7 @@ def _plug_value(node, attr):
     try:
         sl = om.MSelectionList(); sl.add(node + "." + attr)
         p = sl.getPlug(0)
-        return p.asDouble()            # internal units (radians for angles), like Ritmo
+        return p.asDouble()            # internal units (radians for angles), like toolanim
     except Exception:
         return None
 

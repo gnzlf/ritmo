@@ -1,4 +1,4 @@
-"""Ritmo main window."""
+"""toolanim main window."""
 import os
 import sys
 import time
@@ -12,7 +12,7 @@ from .anim_panels import LayerPanel, PoseLibrary
 from .picker import PickerPanel
 from . import extras
 from ..core import tools
-from .. import __version__
+from .. import __version__, APP_NAME, SCENE_EXT
 from .. import updater
 
 STYLE = """
@@ -45,7 +45,7 @@ class _Bridge(QtCore.QObject):
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Ritmo %s — open source animation" % __version__)
+        self.setWindowTitle("%s %s — open source animation" % (APP_NAME, __version__))
         self.resize(1600, 950)
         self.scene = Scene()
         self.selection = []
@@ -272,7 +272,7 @@ class MainWindow(QtWidgets.QMainWindow):
         h = mb.addMenu("&Help")
         act(h, "Rig report", self.rig_report)
         act(h, "Check for updates…", lambda: self.check_updates(manual=True))
-        act(h, "About Ritmo", self.about)
+        act(h, "About " + APP_NAME, self.about)
 
     # ----------------------------------------------------------------- channels
     def channels_of(self, ri, name):
@@ -440,7 +440,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def playblast_dialog(self):
         base = os.path.splitext(self.scene.path)[0] + "_playblast" if self.scene.path else \
-            os.path.join(os.path.expanduser("~"), "Ritmo_playblast")
+            os.path.join(os.path.expanduser("~"), APP_NAME + "_playblast")
         folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Playblast folder", os.path.dirname(base))
         if not folder:
             return
@@ -740,7 +740,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # ----------------------------------------------------------------- shots: animation + cameras
     def import_animation_dialog(self, path=None):
         if not path:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Import animation", "", "Ritmo animation (*.ranim.json *.json)")
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Import animation", "", "Animation (*.ranim.json *.json)")
         if not path:
             return
         self.scene.checkpoint()
@@ -868,22 +868,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.rebuild()
 
     def open_rig(self):
-        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load rig", "", "Ritmo rig (*.rrig.json)")
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load rig", "", "Rig (*.rrig.json)")
         if p:
             self.load_rig(p)
 
     def open_scene(self, path=None):
         if not path:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open scene", "", "Ritmo scene (*.ritmo)")
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open scene", "", "%s scene (*%s *.ritmo)" % (APP_NAME, SCENE_EXT))
         if path:
             self.scene.load(path)
             self._after_load()
-            self.setWindowTitle("Ritmo — " + os.path.basename(path))
+            self.setWindowTitle(APP_NAME + " — " + os.path.basename(path))
 
     def save_scene(self, ask=False, backup=False):
         p = self.scene.path
         if ask or not p:
-            p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save scene", "", "Ritmo scene (*.ritmo)")
+            p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save scene", "", "%s scene (*%s)" % (APP_NAME, SCENE_EXT))
+            if p and not p.lower().endswith((SCENE_EXT, ".ritmo")):
+                p += SCENE_EXT
         if p:
             if backup:
                 b = tools.backup_file(p)
@@ -891,10 +893,10 @@ class MainWindow(QtWidgets.QMainWindow):
                     print("backup:", b)
             self.scene.save(p)
             self.status.showMessage("Saved " + p, 3000)
-            self.setWindowTitle("Ritmo — " + os.path.basename(p))
+            self.setWindowTitle(APP_NAME + " — " + os.path.basename(p))
 
     def export_anim(self):
-        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export animation", "", "Ritmo animation (*.ranim.json)")
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export animation", "", "Animation (*.ranim.json)")
         if p:
             if not p.endswith(".ranim.json"):
                 p = os.path.splitext(p)[0] + ".ranim.json"
@@ -911,11 +913,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _update_found(self, info, err):
         if not info:
             if getattr(self, "_upd_manual", False):
-                msg = ("Could not check for updates:\n%s" % err) if err else "Ritmo %s is up to date." % __version__
+                msg = ("Could not check for updates:\n%s" % err) if err else "%s %s is up to date." % (APP_NAME, __version__)
                 QtWidgets.QMessageBox.information(self, "Updates", msg)
             return
-        txt = "Ritmo %s is available (you have %s).\n\n%s\n\nDownload and install now? Ritmo will restart." % (
-            info["version"], __version__, (info.get("notes") or "")[:800])
+        txt = "%s %s is available (you have %s).\n\n%s\n\nDownload and install now? %s will restart." % (
+            APP_NAME, info["version"], __version__, (info.get("notes") or "")[:800], APP_NAME)
         if QtWidgets.QMessageBox.question(self, "Update available", txt) != QtWidgets.QMessageBox.Yes:
             return
         if not updater.can_self_update():
@@ -946,8 +948,8 @@ class MainWindow(QtWidgets.QMainWindow):
         QtWidgets.QApplication.quit()
 
     def about(self):
-        QtWidgets.QMessageBox.about(self, "About Ritmo", "Ritmo %s\nOpen source animation for Maya rigs.\nUpdates: github.com/%s" % (
-            __version__, updater.repo()))
+        QtWidgets.QMessageBox.about(self, "About " + APP_NAME, "%s %s\nOpen source animation for Maya rigs.\nUpdates: github.com/%s" % (
+            APP_NAME, __version__, updater.repo()))
 
     def rig_report(self):
         lines = []
@@ -977,7 +979,7 @@ def main(argv=None):
     w.show()
     t0 = time.time()
     for a in argv[1:]:
-        if a.endswith(".ritmo"):
+        if a.lower().endswith((SCENE_EXT, ".ritmo")):
             w.open_scene(a)
         elif a.endswith(".rrig.json"):
             w.load_rig(a)

@@ -1,4 +1,4 @@
-"""Compile every numba kernel once (installer runs `Ritmo.exe --warmup`) so the first launch is fast."""
+"""Compile every numba kernel once (installer runs `toolanim.exe --warmup`) so the first launch is fast."""
 import time
 
 import numpy as np

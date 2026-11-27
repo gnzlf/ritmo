@@ -1,4 +1,4 @@
-"""Ritmo <-> Maya bridge.
+"""toolanim <-> Maya bridge.
 
 Install: copy this file to your Maya scripts folder (or add maya_plugin to PYTHONPATH),
 then in Maya's Script Editor (Python):
@@ -8,10 +8,10 @@ then in Maya's Script Editor (Python):
     ritmo_maya.import_animation("C:/shots/sh010.ranim.json")    # bring animation back to Maya
     ritmo_maya.show_ui()                                         # small window with buttons
 
-The exporter converts the Maya rig into a Ritmo graph: DAG transforms/joints, math and
+The exporter converts the Maya rig into a toolanim graph: DAG transforms/joints, math and
 matrix utility nodes, constraints, IK handles, driven keys, nurbs-curve control shapes
 and skinned meshes (skinCluster). All values are written in Maya *internal* units
-(radians / cm) so the Ritmo evaluation matches Maya's DG.
+(radians / cm) so the toolanim evaluation matches Maya's DG.
 """
 import json
 import math
@@ -96,7 +96,7 @@ def _plug_name(plug):
 
 
 def plug_key(plug):
-    """(key, comp) using Ritmo's convention: vector compounds are one key."""
+    """(key, comp) using toolanim's convention: vector compounds are one key."""
     if plug.isChild:
         parent = plug.parent()
         if _is_vector_compound(parent):
@@ -536,7 +536,7 @@ def export_rig(roots, path, name=None, log=print):
     }
     with open(path, "w") as f:
         json.dump(data, f)
-    log("Ritmo: exported %d nodes, %d connections, %d meshes -> %s" % (len(order), len(connections), len(data["meshes"]), path))
+    log("toolanim: exported %d nodes, %d connections, %d meshes -> %s" % (len(order), len(connections), len(data["meshes"]), path))
     for w in warnings:
         log("  warning: " + w)
     return data
@@ -712,7 +712,7 @@ def export_selected_rig(path=None):
         cmds.warning("Select the rig top node")
         return
     if path is None:
-        res = cmds.fileDialog2(fileFilter="Ritmo Rig (*.rrig.json)", dialogStyle=2, fileMode=0)
+        res = cmds.fileDialog2(fileFilter="toolanim Rig (*.rrig.json)", dialogStyle=2, fileMode=0)
         if not res:
             return
         path = res[0]
@@ -724,14 +724,14 @@ def export_selected_rig(path=None):
 # ----------------------------------------------------------------------------- animation back to Maya
 
 def import_animation(path=None, namespace=None):
-    """Apply a Ritmo .ranim.json to the matching rig in the open Maya scene.
+    """Apply a toolanim .ranim.json to the matching rig in the open Maya scene.
 
     namespace: Maya namespace of the referenced rig (e.g. "hero01"); None = no namespace.
     Keys and tangents are written through the API in internal units, so Maya evaluates
-    exactly the same curves Ritmo shows.
+    exactly the same curves toolanim shows.
     """
     if path is None:
-        res = cmds.fileDialog2(fileFilter="Ritmo Animation (*.ranim.json)", dialogStyle=2, fileMode=1)
+        res = cmds.fileDialog2(fileFilter="toolanim Animation (*.ranim.json)", dialogStyle=2, fileMode=1)
         if not res:
             return
         path = res[0]
@@ -781,15 +781,15 @@ def import_animation(path=None, namespace=None):
                     fn.setOutTangentType(i, oma.MFnAnimCurve.kTangentStep)
             count += 1
     cmds.playbackOptions(minTime=data.get("start", 1), maxTime=data.get("end", 100))
-    print("Ritmo: applied %d curves%s" % (count, (", missing: %s" % missing[:10]) if missing else ""))
+    print("toolanim: applied %d curves%s" % (count, (", missing: %s" % missing[:10]) if missing else ""))
     return count
 
 
 def show_ui():
     if cmds.window("ritmoWin", exists=True):
         cmds.deleteUI("ritmoWin")
-    cmds.window("ritmoWin", title="Ritmo bridge", widthHeight=(260, 110))
+    cmds.window("ritmoWin", title="toolanim bridge", widthHeight=(260, 110))
     cmds.columnLayout(adjustableColumn=True, rowSpacing=6)
-    cmds.button(label="Export selected rig to Ritmo", command=lambda *_: export_selected_rig())
-    cmds.button(label="Import Ritmo animation", command=lambda *_: import_animation())
+    cmds.button(label="Export selected rig to toolanim", command=lambda *_: export_selected_rig())
+    cmds.button(label="Import toolanim animation", command=lambda *_: import_animation())
     cmds.showWindow("ritmoWin")

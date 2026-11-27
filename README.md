@@ -1,7 +1,9 @@
-# Ritmo — animación open source para rigs de Maya
+# toolanim — animación open source para rigs de Maya
 
-Ritmo es una herramienta de animación libre y sin fines de lucro, inspirada en el flujo de trabajo de Rumba:
-**riggeas en Maya, animas en Ritmo y devuelves la animación a Maya.** El objetivo es un playback
+> Antes se llamaba *Ritmo*; el paquete de Python y los módulos de Maya (`ritmo`, `ritmo_maya`) mantienen ese nombre.
+
+toolanim es una herramienta de animación libre y sin fines de lucro, inspirada en el flujo de trabajo de Rumba:
+**riggeas en Maya, animas en toolanim y devuelves la animación a Maya.** El objetivo es un playback
 rápido y estable, y posar de forma inmediata.
 
 ## Estado actual (v0.1)
@@ -16,20 +18,20 @@ rápido y estable, y posar de forma inmediata.
 | **Selección** | Clic en curvas, selección por marco y **clic directo sobre la geometría**, que selecciona el control que mueve esa zona (como en Rumba). |
 | **Visualización** | Ghosts/onion skin, motion trails con las keys marcadas, joints y grid. |
 | **Editores** | Graph editor (mover keys, box select, tangentes auto/spline/linear/flat/step, F para encuadrar), timeline con keys y caché, channel box con virtual slider (botón central), outliner. |
-| **Archivos** | Escena `.ritmo`, rig `.rrig.json` + `.rgeo` (binario), animación `.ranim.json` para Maya. |
+| **Archivos** | Escena `.toolanim` (abre también `.ritmo`), rig `.rrig.json` + `.rgeo` (binario), animación `.ranim.json` para Maya. |
 
 ## Instalación (Windows)
 
-Descarga `RitmoSetup-<versión>.exe` de [Releases](https://github.com/gnzlf/ritmo/releases/latest) y ejecútalo.
+Descarga `toolanimSetup-<versión>.exe` de [Releases](https://github.com/gnzlf/ritmo/releases/latest) y ejecútalo.
 
-- Instala por usuario, sin permisos de administrador, en `%LOCALAPPDATA%\Programs\Ritmo`.
-- Crea accesos en el menú Inicio y el escritorio, asocia los archivos `.ritmo` y aparece en "Agregar o quitar programas".
+- Instala por usuario, sin permisos de administrador, en `%LOCALAPPDATA%\Programs\toolanim`.
+- Crea accesos en el menú Inicio y el escritorio, asocia los archivos `.toolanim` y `.ritmo` y aparece en "Agregar o quitar programas".
 - Al instalar se precompila el motor (1–2 min una sola vez), así que la app abre en segundos.
-- Modo silencioso: `RitmoSetup.exe /S` (opcional `/D=carpeta`).
+- Modo silencioso: `toolanimSetup.exe /S` (opcional `/D=carpeta`).
 
 **Actualizaciones automáticas:**
-- Al arrancar, Ritmo consulta la última *release* de GitHub (`ritmo.UPDATE_REPO`, o `RITMO_UPDATE_REPO`). También puedes comprobarlo en *Help → Check for updates*.
-- Si hay una versión nueva, la descarga, cierra Ritmo, instala encima y lo vuelve a abrir.
+- Al arrancar, toolanim consulta la última *release* de GitHub (`ritmo.UPDATE_REPO`, o `RITMO_UPDATE_REPO`). También puedes comprobarlo en *Help → Check for updates*.
+- Si hay una versión nueva, la descarga, cierra la app, muestra una ventana de progreso mientras instala y la vuelve a abrir. Si la carpeta está en uso, instala al lado en vez de fallar. Las instalaciones antiguas llamadas *Ritmo* se migran solas: se borran su carpeta, sus accesos directos y su entrada de desinstalación.
 - `RITMO_NO_UPDATE_CHECK=1` desactiva la comprobación.
 
 **Publicar una versión:**
@@ -39,7 +41,7 @@ Descarga `RitmoSetup-<versión>.exe` de [Releases](https://github.com/gnzlf/ritm
 
 Desde el PC también sirve: `.venv\Scripts\python packaging\release.py`.
 
-**Compilar localmente:** `.venv\Scripts\python packaging\build.py` genera `dist\Ritmo\Ritmo.exe` y `dist\RitmoSetup-<versión>.exe` (PyInstaller).
+**Compilar localmente:** `.venv\Scripts\python packaging\build.py` genera `dist\toolanim\toolanim.exe` y `dist\toolanimSetup-<versión>.exe` (PyInstaller).
 
 ## Uso
 
@@ -52,7 +54,7 @@ py -3.13 -m venv .venv; .venv\Scripts\pip install -r requirements.txt
 
 ```python
 import ritmo_maya
-ritmo_maya.show_ui()      # selecciona el grupo raíz del rig -> "Export selected rig to Ritmo"
+ritmo_maya.show_ui()      # selecciona el grupo raíz del rig -> "Export selected rig to toolanim"
 ritmo_maya.import_animation("C:/shots/sh010.ranim.json", namespace="hero01")
 ```
 
@@ -66,7 +68,7 @@ ritmo_maya.import_animation("C:/shots/sh010.ranim.json", namespace="hero01")
 
 ```powershell
 & "C:\Program Files\Autodesk\Maya2024\bin\mayapy.exe" tests\maya_build_test_rig.py samples   # construye y exporta el rig de prueba en Maya
-.venv\Scripts\python tests\test_parity.py samples\hero.rrig.json samples\hero_poses.json   # Ritmo vs Maya
+.venv\Scripts\python tests\test_parity.py samples\hero.rrig.json samples\hero_poses.json   # toolanim vs Maya
 .venv\Scripts\python tests\ui_smoke.py samples\hero.rrig.json samples                     # UI, benchmark, gizmo, undo
 ```
 
@@ -95,7 +97,7 @@ Para rigs grandes, como el personaje de producción de prueba (Advanced Skeleton
 2. **Compilador** (`compiler.py`). Convierte el grafo en bytecode plano y resuelve las conexiones como alias de memoria. Las dependencias se calculan registrando lo que lee cada operación, y la planificación es por partes (local/world de cada transform y cada geometría de cada deformador), lo que elimina los falsos ciclos típicos de Advanced Skeleton.
 3. **VM numba** (`vm.py`, `fast.py`, `nurbs.py`). Kernels compilados con aritmética afín sin allocations y deformadores en paralelo. Libera el GIL, así que varios rigs se evalúan en hilos.
 
-| Rig de producción (RTX 3070, i5-12400) | Ritmo | Maya 2024 |
+| Rig de producción (RTX 3070, i5-12400) | toolanim | Maya 2024 |
 |---|---|---|
 | Evaluación exacta de un frame (ciclos resueltos) | **18–22 ms** | ~40 ms (parallel EM, standalone) |
 | 3 rigs a la vez | **33–39 ms** | ~120 ms estimado (3 × 40 ms) |
@@ -172,8 +174,8 @@ Flujo de depuración:
 | **Sets y props (FBX, Alembic, USD)** | *File → Reference set* (`Ctrl+Shift+R`) | Lectores propios de FBX (binario y ASCII) y Alembic (Ogawa, sin dependencias), y USD vía `usd-core` (`.usd/.usda/.usdc/.usdz`). Leen geometría, jerarquía, normales, UVs, materiales por cara y texturas. Coinciden con Maya en ~1e-6. |
 | **Mover objetos del set y actualizar versión** | clic en un objeto del set + `W`/`E`; *File → Set references → Update to latest version* | Lo que mueves se guarda como *override* por ruta de objeto (`/set/props/ball`), no por índice. Al cambiar a otra versión (`set_v001 → set_v002`), o al reemplazar el archivo, los objetos movidos mantienen su posición, los demás siguen a la nueva versión y aparecen los objetos nuevos. Funciona igual en FBX, Alembic y USD, y tiene undo y *Reset overrides*. `Ctrl+Shift+D` activa o desactiva la edición del set. |
 | **Cámaras** | *File → Import camera* · *View → Look through* | Cámaras animadas desde Alembic, USD o un shot de Maya, con focal, film back y film fit de Maya. El viewport mira por la cámara con su encuadre exacto. |
-| **Shot de Maya → Ritmo** | *File → Import Maya shot…* | Abre una escena de animación `.ma/.mb` con `mayapy` y trae las curvas (por namespace del rig), los rotate orders, el rango, los fps y la cámara. Paridad medida: controles ≤ 5e-5 y malla ≤ 5e-4. |
-| **Comparar playblasts Maya vs Ritmo** | `python tests/compare_playblast.py shot.ma rig.rrig.json salida/` | Hace el playblast en Maya y en Ritmo con la misma cámara y resolución, y genera `maya_vs_ritmo.mp4` con tres paneles: Maya, Ritmo y siluetas superpuestas (rojo solo Maya, cian solo Ritmo, blanco ambos). También da el IoU por frame. |
+| **Shot de Maya → toolanim** | *File → Import Maya shot…* | Abre una escena de animación `.ma/.mb` con `mayapy` y trae las curvas (por namespace del rig), los rotate orders, el rango, los fps y la cámara. Paridad medida: controles ≤ 5e-5 y malla ≤ 5e-4. |
+| **Comparar playblasts Maya vs toolanim** | `python tests/compare_playblast.py shot.ma rig.rrig.json salida/` | Hace el playblast en Maya y en toolanim con la misma cámara y resolución, y genera `maya_vs_ritmo.mp4` con tres paneles: Maya, toolanim y siluetas superpuestas (rojo solo Maya, cian solo toolanim, blanco ambos). También da el IoU por frame. |
 | **Texturas del personaje** | automático al exportar el rig | El exportador guarda UVs, materiales por cara y texturas (con UDIM). El viewport las muestra con luces, sombras y AO. Hay que reexportar los rigs antiguos para verlas. |
 | **Selection sets** | pestaña *Selection Sets* | Grupos de controles con nombre que se guardan en la escena. |
 | **Script** | *Windows → Script* (`Ctrl+Shift+P`) | Consola de Python con `app`, `scene` y `tools`. `Ctrl+Enter` ejecuta y también puede ejecutar archivos. |

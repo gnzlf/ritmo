@@ -9,7 +9,8 @@ def frozen():
 
 def data_dir():
     base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
-    d = os.path.join(base, "Ritmo")
+    from . import APP_NAME
+    d = os.path.join(base, APP_NAME)
     os.makedirs(d, exist_ok=True)
     return d
 

@@ -1,4 +1,4 @@
-"""Compile an exported Ritmo rig (v2) into a flat VM program."""
+"""Compile an exported toolanim rig (v2) into a flat VM program."""
 import json
 import math
 import os

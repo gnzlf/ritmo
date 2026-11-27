@@ -1,9 +1,9 @@
-"""Build Ritmo for Windows:  .venv\\Scripts\\python packaging\\build.py
+"""Build toolanim for Windows:  .venv\\Scripts\\python packaging\\build.py
 
 1. icon (Qt-drawn) -> build/ritmo.ico
-2. PyInstaller onedir app -> dist/Ritmo/Ritmo.exe   (ritmo sources kept as .py so numba can cache)
+2. PyInstaller onedir app -> dist/toolanim/toolanim.exe   (ritmo sources kept as .py so numba can cache)
 3. payload.zip of the app + version.txt
-4. PyInstaller onefile installer -> dist/RitmoSetup-<version>.exe
+4. PyInstaller onefile installer -> dist/toolanimSetup-<version>.exe
 """
 import os
 import re
@@ -76,9 +76,9 @@ a = Analysis([{launcher!r}], pathex=[{root!r}], binaries=xb, datas={datas!r} + x
              excludes={excludes!r}, noarchive=False,
              module_collection_mode={{"ritmo": "py", "numba": "pyz+py", "OpenGL": "pyz+py"}})
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="Ritmo", console=False, icon={icon!r},
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="toolanim", console=False, icon={icon!r},
           version=None, upx=False)
-coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="Ritmo")
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="toolanim")
 '''
 
 
@@ -95,12 +95,12 @@ def main():
     datas = [(os.path.join(ROOT, "maya_plugin"), "maya_plugin"), (icon.replace(".ico", ".png"), ".")]
     if os.path.isdir(os.path.join(ROOT, "samples")):
         datas.append((os.path.join(ROOT, "samples"), "samples"))
-    spec = os.path.join(BUILD, "Ritmo.spec")
+    spec = os.path.join(BUILD, "toolanim.spec")
     with open(spec, "w", encoding="utf-8") as f:
         f.write(SPEC.format(launcher=os.path.join(ROOT, "packaging", "ritmo_launcher.py"), root=ROOT, datas=datas,
                             excludes=EXCLUDES, icon=icon))
     run([PY, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", DIST, "--workpath", os.path.join(BUILD, "app"), spec])
-    app_dir = os.path.join(DIST, "Ritmo")
+    app_dir = os.path.join(DIST, "toolanim")
     # payload
     payload = os.path.join(BUILD, "payload.zip")
     with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
@@ -110,7 +110,7 @@ def main():
                 z.write(full, os.path.relpath(full, app_dir))
     with open(os.path.join(BUILD, "version.txt"), "w") as f:
         f.write(ver)
-    name = "RitmoSetup-%s" % ver
+    name = "toolanimSetup-%s" % ver
     run([PY, "-m", "PyInstaller", "--noconfirm", "--onefile", "--windowed", "--name", name, "--icon", icon,
          "--distpath", DIST, "--workpath", os.path.join(BUILD, "setup"), "--specpath", BUILD,
          "--paths", ROOT, "--add-data", payload + os.pathsep + ".", "--add-data", os.path.join(BUILD, "version.txt") + os.pathsep + ".",

@@ -1,4 +1,4 @@
-"""Ritmo VM: executes a compiled rig program.
+"""toolanim VM: executes a compiled rig program.
 
 V : float64 value slots          G : float64 geometry points (x,y,z packed)
 D : float64 static data          I : int64 static int data

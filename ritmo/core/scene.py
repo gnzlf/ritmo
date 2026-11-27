@@ -20,7 +20,7 @@ class RigInstance:
         self.layers_meta = None                # shared Scene.layers list (name/weight/mute/solo)
         self.active = 0
         self.static = dict(rig.rest_values)    # values of un-keyed channels (base layer)
-        self.rotate_orders = {}                # control -> rotate order changed in Ritmo
+        self.rotate_orders = {}                # control -> rotate order changed in toolanim
         self.visible = True
         self.engine = getattr(rig, "engine", False)
         self.pick_map = {} if self.engine else self._build_pick_map()
@@ -200,7 +200,7 @@ class Scene:
         return st
 
     def import_animation(self, path, ri=None):
-        """Apply a .ranim.json (Ritmo or Maya shot export) to the rig instances it names.
+        """Apply a .ranim.json (toolanim or Maya shot export) to the rig instances it names.
         Curves replace the base layer; statics set un-keyed channels. Returns (rigs touched, channels, missing)."""
         with open(path, encoding="utf-8") as f:
             data = json.load(f)

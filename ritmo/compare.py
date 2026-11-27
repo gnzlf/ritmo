@@ -1,4 +1,4 @@
-"""Maya vs Ritmo playblast comparison: same shot, same camera, same resolution, side by side (+ difference)."""
+"""Maya vs toolanim playblast comparison: same shot, same camera, same resolution, side by side (+ difference)."""
 import glob
 import os
 import shutil
@@ -14,7 +14,7 @@ def ffmpeg_exe():
 
 
 def ritmo_playblast(win, folder, start, end, w, h, camera_name=None, clean=True):
-    """Render Ritmo's viewport at exactly w x h through the shot camera. Frames: folder/ritmo.####.png"""
+    """Render toolanim's viewport at exactly w x h through the shot camera. Frames: folder/ritmo.####.png"""
     from PySide6 import QtCore, QtWidgets
     vp = win.viewport
     s = win.scene
@@ -79,9 +79,9 @@ def side_by_side(folder, start, fps, out_mp4, diff=True):
         inputs += ["-framerate", str(fps), "-start_number", str(start), "-i", c]
         fc = ("[0:v]format=rgb24,%s[a];[1:v]format=rgb24,%s[b];[2:v]format=rgb24,%s[d];"
               "[a][b][d]hstack=inputs=3,scale=trunc(iw/4)*2:trunc(ih/4)*2[v]") % (
-            lab("Maya"), lab("Ritmo"), lab("Silhouettes  Maya red / Ritmo cyan / both white"))
+            lab("Maya"), lab("toolanim"), lab("Silhouettes  Maya red / toolanim cyan / both white"))
     else:
-        fc = "[0:v]%s[a];[1:v]%s[b];[a][b]hstack=inputs=2[v]" % (lab("Maya"), lab("Ritmo"))
+        fc = "[0:v]%s[a];[1:v]%s[b];[a][b]hstack=inputs=2[v]" % (lab("Maya"), lab("toolanim"))
     cmd = [ff, "-y"] + inputs + ["-filter_complex", fc, "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                                  "-crf", "18", out_mp4]
     r = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000)
@@ -112,7 +112,7 @@ def _mask(img, fill=True):
 
 
 def silhouette_frames(folder, start, end):
-    """overlay.####.png: Maya silhouette red, Ritmo cyan, both white. Returns per-frame IoU."""
+    """overlay.####.png: Maya silhouette red, toolanim cyan, both white. Returns per-frame IoU."""
     from PySide6 import QtGui
     import numpy as np
     app = QtGui.QGuiApplication.instance() or QtGui.QGuiApplication([])
