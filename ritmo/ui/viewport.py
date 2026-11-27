@@ -1,5 +1,6 @@
 """OpenGL viewport: GPU skinning, control curves, picking on geometry, gizmos, ghosts, trails."""
 import ctypes
+import os
 import math
 import time
 
@@ -13,6 +14,7 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from ..core import mathutil as mu
 from .render import Lighting
+from .textures import TextureCache, build_render_mesh
 
 MESH_VS = """
 #version 330
@@ -21,11 +23,13 @@ layout(location=1) in vec3 nrm;
 layout(location=2) in vec4 widx;
 layout(location=3) in vec4 wval;
 layout(location=4) in float pid;
+layout(location=5) in vec2 uv;
 uniform samplerBuffer palette;
 uniform int base;
 uniform mat4 viewProj;
 out vec3 vN;
 out vec3 vP;
+out vec2 vUV;
 flat out float vPid;
 mat4 getM(int i){ int o=(base+i)*4; return mat4(texelFetch(palette,o),texelFetch(palette,o+1),texelFetch(palette,o+2),texelFetch(palette,o+3)); }
 void main(){
@@ -34,6 +38,7 @@ void main(){
   vP = wp.xyz;
   vN = mat3(sk)*nrm;
   vPid = pid;
+  vUV = uv;
   gl_Position = viewProj*wp;
 }
 """
@@ -213,6 +218,8 @@ class Viewport(QOpenGLWidget):
         self.curve_vbo = gl.glGenBuffers(1)
         self.grid = self._make_grid()
         self.pick_fbo = None
+        self.textures = TextureCache()
+        self.show_textures = True
         self.ready = True
         self.rebuild()
 
@@ -267,20 +274,30 @@ class Viewport(QOpenGLWidget):
                 for mi, m in enumerate(rig.meshes):
                     pts = snap["mesh"][mi]
                     tris = np.ascontiguousarray(m["tris"], np.uint32)
-                    nv = len(pts)
-                    pids = np.zeros(nv, np.float32)
+                    nv0 = len(pts)
+                    pids0 = np.zeros(nv0, np.float32)
                     pk = m.get("pick")
                     if pk is not None:
                         for k, cname in enumerate(pk["names"]):
-                            pids[pk["idx"] == k] = pid_of.get((ri, cname), 0)
-                    stat = np.hstack([np.zeros((nv, 4), np.float32), np.tile(np.array([1, 0, 0, 0], np.float32), (nv, 1)), pids[:, None]])
+                            pids0[pk["idx"] == k] = pid_of.get((ri, cname), 0)
+                    sh = m.get("shading")
+                    remap = None; groups = None; ruv = None; mats = None
+                    if sh is not None and len(sh["triUV"]) == len(tris.reshape(-1, 3)):
+                        mats = sh["materials"]
+                        remap, ruv, tris, groups = build_render_mesh(tris, sh["triUV"], sh["triMat"], sh["uv"], len(mats))
+                    nv = len(remap) if remap is not None else nv0
+                    pids = pids0[remap] if remap is not None else pids0
+                    if ruv is None:
+                        ruv = np.zeros((nv, 2), np.float32)
+                    stat = np.hstack([np.zeros((nv, 4), np.float32), np.tile(np.array([1, 0, 0, 0], np.float32), (nv, 1)),
+                                      pids[:, None], ruv]).astype(np.float32)
                     vao = gl.glGenVertexArrays(1); vbo = gl.glGenBuffers(1); ebo = gl.glGenBuffers(1); dvbo = gl.glGenBuffers(1)
                     gl.glBindVertexArray(vao)
                     gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
                     gl.glBufferData(gl.GL_ARRAY_BUFFER, stat.nbytes, np.ascontiguousarray(stat), gl.GL_STATIC_DRAW)
-                    for loc, size, off in ((2, 4, 0), (3, 4, 16), (4, 1, 32)):
+                    for loc, size, off in ((2, 4, 0), (3, 4, 16), (4, 1, 32), (5, 2, 36)):
                         gl.glEnableVertexAttribArray(loc)
-                        gl.glVertexAttribPointer(loc, size, gl.GL_FLOAT, False, 36, ctypes.c_void_p(off))
+                        gl.glVertexAttribPointer(loc, size, gl.GL_FLOAT, False, 44, ctypes.c_void_p(off))
                     gl.glBindBuffer(gl.GL_ARRAY_BUFFER, dvbo)
                     gl.glBufferData(gl.GL_ARRAY_BUFFER, nv * 24, None, gl.GL_STREAM_DRAW)
                     gl.glEnableVertexAttribArray(0)
@@ -291,7 +308,9 @@ class Viewport(QOpenGLWidget):
                     gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, tris.nbytes, tris, gl.GL_STATIC_DRAW)
                     gl.glBindVertexArray(0)
                     self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "dvbo": dvbo, "count": tris.size, "ri": ri, "mi": mi,
-                                          "color": m.get("color", [0.62, 0.64, 0.68]), "dynamic": True, "tris": tris, "nv": nv, "last": None})
+                                          "color": m.get("color", [0.62, 0.64, 0.68]), "dynamic": True, "tris": tris, "nv": nv, "last": None,
+                                          "remap": remap, "groups": groups, "materials": mats,
+                                          "base_dirs": [m.get("base_dir", "")]})
                 for n in rig.nodes.values():
                     for shp in n.shapes:
                         pts = shp.get("points") or []
@@ -341,10 +360,68 @@ class Viewport(QOpenGLWidget):
                     for p in pts:
                         curve_data.append([p[0], p[1], p[2]] + list(col))
                     self.curve_draws.append((ri, n, first, len(pts), col))
+        # referenced sets (FBX): static textured meshes
+        for si, st in enumerate(self.app.scene.sets):
+            try:
+                meshes = self._load_set(st["path"])
+            except Exception as e:
+                print("set reference failed:", st["path"], e)
+                continue
+            for mi, m in enumerate(meshes):
+                self._upload_static(m, si, mi, os.path.dirname(st["path"]))
         if curve_data:
             self._upload(self.curve_vao, self.curve_vbo, np.array(curve_data, np.float32), [(0, 3), (1, 3)])
         self.doneCurrent()
         self.update()
+
+    def _load_set(self, path):
+        cache = self.__dict__.setdefault("_set_cache", {})
+        key = (path, os.path.getmtime(path) if os.path.exists(path) else 0)
+        if key not in cache:
+            from ..io import fbx
+            cache[key] = fbx.load(path)[0]
+        return cache[key]
+
+    def _upload_static(self, m, si, mi, base_dir):
+        P = np.asarray(m["points"], np.float32)
+        tris = np.asarray(m["tris"], np.int64)
+        N = m.get("normals")
+        if N is None:     # flat normals from the triangles (corners are unwelded)
+            N = np.zeros_like(P)
+            fn = np.cross(P[tris[:, 1]] - P[tris[:, 0]], P[tris[:, 2]] - P[tris[:, 0]])
+            for k in range(3):
+                np.add.at(N, tris[:, k], fn)
+            N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
+        uv = m.get("uv")
+        if uv is None:
+            uv = np.zeros((len(P), 2), np.float32)
+        mats = m["materials"]
+        remap, ruv, idx, groups = build_render_mesh(tris, tris, m["tri_mat"], uv, len(mats))
+        nv = len(remap)
+        pos = np.ascontiguousarray(P[remap], np.float32); nrm = np.ascontiguousarray(N[remap], np.float32)
+        stat = np.hstack([np.zeros((nv, 4), np.float32), np.tile(np.array([1, 0, 0, 0], np.float32), (nv, 1)),
+                          np.zeros((nv, 1), np.float32), ruv]).astype(np.float32)
+        vao = gl.glGenVertexArrays(1); vbo = gl.glGenBuffers(1); ebo = gl.glGenBuffers(1); dvbo = gl.glGenBuffers(1)
+        gl.glBindVertexArray(vao)
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, stat.nbytes, np.ascontiguousarray(stat), gl.GL_STATIC_DRAW)
+        for loc, size, off in ((2, 4, 0), (3, 4, 16), (4, 1, 32), (5, 2, 36)):
+            gl.glEnableVertexAttribArray(loc)
+            gl.glVertexAttribPointer(loc, size, gl.GL_FLOAT, False, 44, ctypes.c_void_p(off))
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, dvbo)
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, nv * 24, None, gl.GL_STATIC_DRAW)
+        gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, pos.nbytes, pos)
+        gl.glBufferSubData(gl.GL_ARRAY_BUFFER, pos.nbytes, nrm.nbytes, nrm)
+        gl.glEnableVertexAttribArray(0)
+        gl.glVertexAttribPointer(0, 3, gl.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+        gl.glEnableVertexAttribArray(1)
+        gl.glVertexAttribPointer(1, 3, gl.GL_FLOAT, False, 0, ctypes.c_void_p(nv * 12))
+        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, ebo)
+        gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, idx.nbytes, idx, gl.GL_STATIC_DRAW)
+        gl.glBindVertexArray(0)
+        self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "dvbo": dvbo, "count": idx.size, "ri": -1, "mi": mi,
+                              "set": si, "static": True, "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
+                              "base_dirs": [base_dir]})
 
     # ------------------------------------------------------------------ helpers
     def view_proj(self):
@@ -394,17 +471,25 @@ class Viewport(QOpenGLWidget):
         bases = {}
         base = 0
         for g in self.mesh_gpu:
+            if g.get("static"):
+                bases[(g["ri"], g["mi"], g.get("set"))] = base
+                mats.append(np.identity(4, dtype=np.float32).reshape(-1, 16))
+                base += 1
+                continue
             pal = snaps[g["ri"]]["mesh"][g["mi"]]
             if g.get("dynamic"):
                 pal = np.identity(4, dtype=np.float32)[None]
                 pts = snaps[g["ri"]]["mesh"][g["mi"]]
                 if g["last"] is not pts:
                     nrm = snaps[g["ri"]]["nrm"][g["mi"]]
+                    if g.get("remap") is not None:
+                        pts = np.ascontiguousarray(pts[g["remap"]])
+                        nrm = np.ascontiguousarray(nrm[g["remap"]])
                     gl.glBindBuffer(gl.GL_ARRAY_BUFFER, g["dvbo"])
                     gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, pts.nbytes, np.ascontiguousarray(pts))
                     gl.glBufferSubData(gl.GL_ARRAY_BUFFER, pts.nbytes, nrm.nbytes, nrm)
-                    g["last"] = pts
-            bases[(g["ri"], g["mi"])] = base
+                    g["last"] = snaps[g["ri"]]["mesh"][g["mi"]]
+            bases[(g["ri"], g["mi"], None)] = base
             mats.append(pal.reshape(-1, 16))
             base += len(pal)
         if not mats:
@@ -439,12 +524,33 @@ class Viewport(QOpenGLWidget):
         gl.glUniform1f(self._uloc(p, "hiPid"), float(self.hover_pid if not pick and color is None else 0))
         gl.glUniform3f(self._uloc(p, "eye"), *self.cam.eye())
         for g in self.mesh_gpu:
-            if not self.app.scene.rigs[g["ri"]].visible:
+            if g.get("static"):
+                sets = self.app.scene.sets
+                if g["set"] >= len(sets) or not sets[g["set"]].get("visible", True) or (color is not None):
+                    continue
+            elif not self.app.scene.rigs[g["ri"]].visible:
+                continue
+            gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"], g.get("set"))])
+            gl.glBindVertexArray(g["vao"])
+            if g.get("groups") and color is None and mode == 0:
+                for first, count, mat, tile in g["groups"]:
+                    md = g["materials"][mat] if mat < len(g["materials"]) else {}
+                    c = md.get("color") or g["color"]
+                    tid = self.textures.for_material(md, tile, g["base_dirs"]) if self.show_textures else 0
+                    gl.glUniform1i(self._uloc(p, "useTex"), 1 if tid else 0)
+                    if tid:
+                        gl.glActiveTexture(gl.GL_TEXTURE6)
+                        gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
+                        gl.glUniform1i(self._uloc(p, "diffTex"), 6)
+                        gl.glUniform2f(self._uloc(p, "tileOff"), float((tile - 1001) % 10), float((tile - 1001) // 10))
+                        gl.glActiveTexture(gl.GL_TEXTURE0)
+                    gl.glUniform4f(self._uloc(p, "color"), c[0], c[1], c[2], alpha)
+                    gl.glDrawElements(gl.GL_TRIANGLES, count, gl.GL_UNSIGNED_INT, ctypes.c_void_p(first * 4))
+                gl.glUniform1i(self._uloc(p, "useTex"), 0)
                 continue
             c = color or g["color"]
+            gl.glUniform1i(self._uloc(p, "useTex"), 0)
             gl.glUniform4f(self._uloc(p, "color"), c[0], c[1], c[2], alpha)
-            gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"])])
-            gl.glBindVertexArray(g["vao"])
             gl.glDrawElements(gl.GL_TRIANGLES, g["count"], gl.GL_UNSIGNED_INT, None)
         gl.glBindVertexArray(0)
 
@@ -640,12 +746,37 @@ class Viewport(QOpenGLWidget):
         if m is None:
             return None
         c = m[3, :3].copy()
-        if self.space == "local":
+        if self.space == "gimbal" and self.tool == "rotate":
+            axes = self.gimbal_axes(ri, name)
+        elif self.space in ("local", "gimbal"):
             axes = mu.normalize_rows(m[:3, :3].copy())
         else:
             axes = np.identity(3)
         size = np.linalg.norm(self.cam.eye() - c) * 0.12
         return c, axes, size
+
+    def gimbal_axes(self, ri, name):
+        """Maya gimbal: the true Euler axes of the control. For rotate order abc (R = Ra Rb Rc, row vectors)
+        axis c is the parent's, axis b is rotated by Rc, axis a by Rb Rc (= local a)."""
+        inst = self.app.scene.rigs[ri]
+        node = inst.rig.nodes[name]
+        parent = node.parent.out.get("worldMatrix", np.identity(4)) if node.parent is not None else np.identity(4)
+        opm = mu.as_mat(node.values.get("offsetParentMatrix"))
+        A = mu.normalize_rows((opm @ parent)[:3, :3].copy())
+        JO = mu.euler_to_mat(np.asarray(node.values.get("jointOrient", [0, 0, 0]), float))[:3, :3]             if node.type == "joint" else np.identity(3)
+        chans = self.app.channel_map(ri, name)
+        r = [self.app.scene.current_value(ri, chans[k]) if k in chans else 0.0 for k in ("rx", "ry", "rz")]
+        o = mu.ORDERS[int(node.values.get("rotateOrder", 0) or 0)]
+        idx = {"x": 0, "y": 1, "z": 2}
+        Rax = {c: mu.euler_to_mat([r[0] if c == "x" else 0, r[1] if c == "y" else 0, r[2] if c == "z" else 0], 0)[:3, :3]
+               for c in "xyz"}
+        a, b, c = o[0], o[1], o[2]
+        E = np.identity(3)
+        axes = np.zeros((3, 3))
+        axes[idx[c]] = E[idx[c]] @ JO @ A
+        axes[idx[b]] = E[idx[b]] @ Rax[c] @ JO @ A
+        axes[idx[a]] = E[idx[a]] @ Rax[b] @ Rax[c] @ JO @ A
+        return mu.normalize_rows(axes)
 
     def _gizmo_geometry(self, gf):
         c, axes, size = gf
@@ -655,7 +786,9 @@ class Viewport(QOpenGLWidget):
                 segs[i] = np.array([c, c + axes[i] * size])
         else:
             for i in range(3):
-                u = axes[(i + 1) % 3]; v = axes[(i + 2) % 3]
+                n = axes[i]
+                u = np.cross(n, [0.0, 1.0, 0.0] if abs(n[1]) < 0.9 else [1.0, 0.0, 0.0]); u /= np.linalg.norm(u)
+                v = np.cross(n, u)
                 ts = np.linspace(0, 2 * math.pi, 65)
                 segs[i] = c + size * (np.outer(np.cos(ts), u) + np.outer(np.sin(ts), v))
         return segs
@@ -752,6 +885,8 @@ class Viewport(QOpenGLWidget):
 
     # ------------------------------------------------------------------ overlay
     def _draw_overlay(self, t0):
+        if getattr(self, "hide_overlay", False):
+            return
         dt = time.perf_counter() - t0
         now = time.perf_counter()
         self.fps_hist.append(now)
@@ -929,6 +1064,14 @@ class Viewport(QOpenGLWidget):
             sign = -1.0 if np.dot(ax, view_dir) > 0 else 1.0
             ang = -ang * sign
             D = mu.axis_angle_mat(ax, ang)[:3, :3]
+            if self.space == "gimbal":
+                k = ("rx", "ry", "rz")[d["axis"]]
+                for it in d["items"]:
+                    if k in it["chans"]:
+                        scene.set_value(it["ri"], it["chans"][k], it["vals"][k] + ang)
+                self.poseEdited.emit(False)
+                self.update()
+                return
             for it in d["items"]:
                 node = it["node"]
                 ro = int(node.values.get("rotateOrder", 0) or 0)

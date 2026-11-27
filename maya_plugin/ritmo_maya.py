@@ -746,6 +746,14 @@ def import_animation(path=None, namespace=None):
     count = 0
     missing = []
     for rig in data.get("rigs", []):
+        for node, ro in rig.get("rotateOrders", {}).items():
+            short = node.split("|")[-1]
+            target = (namespace + ":" + short) if namespace else node
+            if cmds.objExists(target + ".rotateOrder"):
+                try:
+                    cmds.setAttr(target + ".rotateOrder", int(ro))
+                except Exception:
+                    missing.append(node + ".rotateOrder")
         for cid, cd in rig["curves"].items():
             node, attr = cid.rsplit(".", 1)
             short = node.split("|")[-1]
@@ -759,10 +767,12 @@ def import_animation(path=None, namespace=None):
             plug = om.MFnDependencyNode(_mobj(target)).findPlug(attr, False)
             fn = oma.MFnAnimCurve()
             fn.create(plug)
-            for t, v, it, ot, isl, osl in cd["keys"]:
+            for k in cd["keys"]:
+                t, v = k[0], k[1]
                 fn.addKey(om.MTime(t, om.MTime.uiUnit()), v,
                           oma.MFnAnimCurve.kTangentFixed, oma.MFnAnimCurve.kTangentFixed)
-            for i, (t, v, it, ot, isl, osl) in enumerate(cd["keys"]):
+            for i, k in enumerate(cd["keys"]):
+                t, v, it, ot, isl, osl = k[:6]
                 fn.setTangentsLocked(i, False)
                 # exact slopes (value per frame) expressed as x in seconds, y in internal units
                 fn.setTangent(i, sec_per_frame, isl, True, oma.MAnimCurveChange(), False)

@@ -62,6 +62,20 @@ class Timeline(QtWidgets.QWidget):
                 p.drawText(QtCore.QPointF(x + 2, h - 22), str(f))
             elif step <= 5 or f % max(1, step // 5) == 0:
                 p.drawLine(QtCore.QPointF(x, h - 10), QtCore.QPointF(x, h - 5))
+        # audio waveform
+        au = getattr(s, "audio", None)
+        if au and au.get("_peaks") is not None:
+            peaks, rate = au["_peaks"], au["_rate"]
+            p.setPen(QtGui.QColor(90, 140, 200, 170))
+            mid = h * 0.45
+            amp = h * 0.32
+            x0 = self._x(s.start); x1 = self._x(s.end)
+            for xi in range(int(max(0, x0)), int(min(self.width(), x1))):
+                f = self._f(xi)
+                i = int((f - au.get("offset", 1)) / s.fps * rate)
+                if 0 <= i < len(peaks):
+                    a = float(peaks[i]) * amp
+                    p.drawLine(QtCore.QPointF(xi, mid - a), QtCore.QPointF(xi, mid + a))
         # keys of selection
         keys = set()
         for ri, name in self.app.selection:
@@ -367,13 +381,15 @@ class GraphCanvas(QtWidgets.QWidget):
                 x, y = self.tx(k.t), self.ty(self.disp(ch, k.v))
                 selected = (ri, cid, i) in self.sel_keys
                 if selected:
-                    # tangent handles
-                    p.setPen(QtGui.QPen(QtGui.QColor(200, 200, 200), 1))
-                    hl = (self.x1 - self.x0) * 0.04
-                    for sl, sg in ((k.islope, -1), (k.oslope, 1)):
-                        t2 = k.t + sg * hl
-                        y2 = self.ty(self.disp(ch, k.v + sl * sg * hl))
-                        p.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(self.tx(t2), y2))
+                    # tangent handles (drag them to edit the slope; broken tangents are drawn in two colours)
+                    for side in ("i", "o"):
+                        hx, hy = self.handle_pos(ch, k, side)
+                        col_h = QtGui.QColor(120, 200, 255) if (k.broken and side == "o") else QtGui.QColor(210, 210, 210)
+                        p.setPen(QtGui.QPen(col_h, 1))
+                        p.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(hx, hy))
+                        p.setBrush(col_h)
+                        p.drawEllipse(QtCore.QPointF(hx, hy), 3.5, 3.5)
+                        p.setBrush(QtCore.Qt.NoBrush)
                 p.setPen(QtCore.Qt.NoPen)
                 p.setBrush(QtGui.QColor(255, 240, 80) if selected else QtGui.QColor(20, 20, 20))
                 p.drawRect(QtCore.QRectF(x - 3, y - 3, 6, 6))
@@ -382,6 +398,33 @@ class GraphCanvas(QtWidgets.QWidget):
             p.setPen(QtGui.QPen(QtGui.QColor(120, 200, 255), 1, QtCore.Qt.DashLine))
             p.drawRect(QtCore.QRectF(self.box[0], self.box[1]).normalized())
         p.end()
+
+    HANDLE_PX = 45.0
+
+    def handle_pos(self, ch, k, side):
+        """Screen position of a key's tangent handle (fixed on-screen length)."""
+        slope = k.islope if side == "i" else k.oslope
+        sg = -1.0 if side == "i" else 1.0
+        sx = self.width() / max(1e-9, self.x1 - self.x0)          # px per frame
+        sy = self.height() / max(1e-9, self.y1 - self.y0)         # px per display unit
+        dslope = slope * (57.29577951308232 if ch.kind == "angle" else 1.0)
+        vx, vy = sx, -dslope * sy
+        n = math.hypot(vx, vy) or 1.0
+        x, y = self.tx(k.t), self.ty(self.disp(ch, k.v))
+        return x + sg * vx / n * self.HANDLE_PX, y + sg * vy / n * self.HANDLE_PX
+
+    def handle_at(self, pos):
+        s = self.app.scene
+        for ri, cid, i in self.sel_keys:
+            c = s.rigs[ri].curves.get(cid)
+            if c is None or i >= len(c.keys):
+                continue
+            ch = s.rigs[ri].rig.channels[cid]
+            for side in ("i", "o"):
+                hx, hy = self.handle_pos(ch, c.keys[i], side)
+                if abs(hx - pos.x()) < 6 and abs(hy - pos.y()) < 6:
+                    return (ri, cid, i, side)
+        return None
 
     def key_at(self, pos):
         for ri, cid, c, ch, col in self.curves():
@@ -394,6 +437,12 @@ class GraphCanvas(QtWidgets.QWidget):
         self.last = e.position()
         if e.modifiers() & QtCore.Qt.AltModifier:
             return
+        if e.button() == QtCore.Qt.LeftButton:
+            h = self.handle_at(e.position())
+            if h:
+                self.app.scene.checkpoint()
+                self.drag = {"handle": h}
+                return
         if e.button() in (QtCore.Qt.LeftButton, QtCore.Qt.MiddleButton):
             hit = self.key_at(e.position()) if e.button() == QtCore.Qt.LeftButton else None
             if hit:
@@ -431,6 +480,27 @@ class GraphCanvas(QtWidgets.QWidget):
                 self.y0 = cy + (self.y0 - cy) * fy; self.y1 = cy + (self.y1 - cy) * fy
             self.update()
             return
+        if self.drag and "handle" in self.drag:
+            s = self.app.scene
+            ri, cid, i, side = self.drag["handle"]
+            c = s.rigs[ri].curves[cid]
+            ch = s.rigs[ri].rig.channels[cid]
+            k = c.keys[i]
+            dt = self.ft(pos.x()) - k.t
+            dv = self.fv(pos.y()) - self.disp(ch, k.v)
+            if side == "i":
+                dt = min(dt, -1e-3)
+            else:
+                dt = max(dt, 1e-3)
+            slope = dv / dt / (57.29577951308232 if ch.kind == "angle" else 1.0)
+            if side == "i" or not k.broken:
+                k.islope = slope; k.itype = "fixed"
+            if side == "o" or not k.broken:
+                k.oslope = slope; k.otype = "fixed"
+            s.invalidate()
+            self.app.pose_changed(False)
+            self.update()
+            return
         if self.drag:
             s = self.app.scene
             tot = pos - self.drag["start"]
@@ -462,6 +532,11 @@ class GraphCanvas(QtWidgets.QWidget):
             self.update()
 
     def mouseReleaseEvent(self, e):
+        if self.drag and "handle" in self.drag:
+            self.drag = None
+            self.app.pose_changed(True)
+            self.update()
+            return
         if self.drag:
             s = self.app.scene
             # re-sort keys if order changed, keep selection consistent
@@ -497,6 +572,10 @@ class GraphCanvas(QtWidgets.QWidget):
             self.frame_all()
         elif e.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace):
             self.delete_selected()
+        elif e.key() == QtCore.Qt.Key_B:
+            self.set_broken(True)
+        elif e.key() == QtCore.Qt.Key_U:
+            self.set_broken(False)
         else:
             super().keyPressEvent(e)
 
@@ -518,6 +597,22 @@ class GraphCanvas(QtWidgets.QWidget):
         self.sel_keys = set()
         s.invalidate()
         self.app.pose_changed(True)
+
+    def set_broken(self, broken):
+        s = self.app.scene
+        if not self.sel_keys:
+            return
+        s.checkpoint()
+        for ri, cid, i in self.sel_keys:
+            k = s.rigs[ri].curves[cid].keys[i]
+            k.broken = broken
+            if not broken:     # unify: average the two slopes
+                m = 0.5 * (k.islope + k.oslope)
+                k.islope = k.oslope = m
+                k.itype = k.otype = "fixed"
+        s.invalidate()
+        self.app.pose_changed(True)
+        self.update()
 
     def set_tangent(self, typ):
         s = self.app.scene
@@ -555,6 +650,12 @@ class GraphEditor(QtWidgets.QWidget):
             b.clicked.connect(lambda _=None, n=name: self.canvas.set_tangent(n))
             bar.addWidget(b)
         left.addLayout(bar)
+        bar2 = QtWidgets.QHBoxLayout()
+        for name, tip, fn in (("break", "Break tangents (in / out independent) - B", lambda: self.canvas.set_broken(True)),
+                              ("unify", "Unify tangents - U", lambda: self.canvas.set_broken(False))):
+            b = QtWidgets.QPushButton(name); b.setToolTip(tip); b.clicked.connect(fn)
+            bar2.addWidget(b)
+        left.addLayout(bar2)
         w = QtWidgets.QWidget(); w.setLayout(left); w.setMaximumWidth(260)
         lay.addWidget(w)
         self.canvas = GraphCanvas(self)

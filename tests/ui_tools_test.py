@@ -1,5 +1,6 @@
 """python tests/ui_tools_test.py rig.rrig.json out_dir : layers / mirror / pose library / autosave through the UI."""
 import math, os, sys, tempfile
+import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["RITMO_POSE_LIBRARY"] = tempfile.mkdtemp()
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -73,6 +74,69 @@ def run():
     w.picker.page.setCurrentIndex(1)
     check("picker face buttons", len(w.picker.buttons) > 20)
     w.picker.parentWidget().raise_()
+    # gimbal manipulator: dragging the Y ring changes only rotateY
+    w.set_selection([(0, "FKShoulder_L")])
+    for k, v in (("rotateX", 0.5), ("rotateZ", 0.7)):
+        s.set_value(0, "FKShoulder_L." + k, v)
+    w.viewport.tool = "rotate"; w.viewport.space = "gimbal"
+    w.viewport.snaps = s.evaluate()
+    before = {k: s.current_value(0, "FKShoulder_L." + k) for k in ("rotateX", "rotateY", "rotateZ")}
+    w.viewport._begin_drag(1, QtCore.QPointF(w.viewport.width() * 0.5 + 60, w.viewport.height() * 0.5))
+    w.viewport._update_drag(QtCore.QPointF(w.viewport.width() * 0.5 + 40, w.viewport.height() * 0.5 + 50))
+    after = {k: s.current_value(0, "FKShoulder_L." + k) for k in ("rotateX", "rotateY", "rotateZ")}
+    w.viewport._end_drag()
+    check("gimbal drag only changes rotateY", abs(after["rotateX"] - before["rotateX"]) < 1e-12 and
+          abs(after["rotateZ"] - before["rotateZ"]) < 1e-12 and abs(after["rotateY"] - before["rotateY"]) > 1e-4)
+    ax = w.viewport.gimbal_axes(0, "FKShoulder_L")
+    check("gimbal axes not orthogonal when rotated", abs(float(np.dot(ax[0], ax[2]))) > 1e-3)
+    w.viewport.space = "world"
+    # graph editor: drag a tangent handle
+    from PySide6.QtTest import QTest
+    cid2 = "FKElbow_L.rotateY"
+    for f, v in ((1, 0.0), (10, 0.8), (20, 0.0)):
+        s.set_frame(f); s.set_value(0, cid2, v); s.set_key(0, [cid2])
+    w.set_selection([(0, "FKElbow_L")])
+    cv = w.graph.canvas
+    cv.resize(800, 300); cv.frame_all()
+    curve = s.rigs[0].curves[cid2]
+    ki = [i for i, k in enumerate(curve.keys) if abs(k.t - 10) < 1e-6][0]
+    cv.sel_keys = {(0, cid2, ki)}
+    hx, hy = cv.handle_pos(s.rigs[0].rig.channels[cid2], curve.keys[ki], "o")
+    QTest.mousePress(cv, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, QtCore.QPoint(int(hx), int(hy)))
+    QTest.mouseMove(cv, QtCore.QPoint(int(hx) + 5, int(hy) - 40))
+    QTest.mouseRelease(cv, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, QtCore.QPoint(int(hx) + 5, int(hy) - 40))
+    k = curve.keys[ki]
+    check("tangent handle drag sets slope", abs(k.oslope) > 1e-3 and k.otype == "fixed")
+    check("unified tangents move together", abs(k.islope - k.oslope) < 1e-12)
+    cv.set_broken(True)
+    check("break tangents flag", k.broken)
+    # selection sets
+    w.set_selection([(0, "FKShoulder_L"), (0, "FKElbow_L")])
+    s.selection_sets.append({"name": "arm", "items": [list(x) for x in w.selection]})
+    w.selsets.rebuild(); w.set_selection([])
+    w.selsets._select(w.selsets.list.item(0))
+    check("selection set selects", set(w.selection) == {(0, "FKShoulder_L"), (0, "FKElbow_L")})
+    # script console
+    w.open_console(); w._console.execute("x = len(app.selection)\nprint('n', x)")
+    check("script console runs", "n 2" in w._console.out.toPlainText())
+    w._console.close()
+    # audio
+    import wave as _w, struct as _st
+    wav = os.path.join(out, "test_tone.wav")
+    with _w.open(wav, "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(22050)
+        f.writeframes(b"".join(_st.pack("<h", int(8000 * math.sin(i * 0.05) * (i % 22050) / 22050)) for i in range(22050 * 2)))
+    w.import_audio(wav)
+    check("audio loaded", s.audio is not None and len(s.audio["_peaks"]) > 100)
+    # playblast (3 frames)
+    from ritmo.ui import extras as _ex
+    pb = os.path.join(out, "pb_test")
+    folder, mp4 = _ex.playblast(w, pb, 1, 3, 320, 180)
+    check("playblast frames", len([f for f in os.listdir(pb) if f.endswith(".png")]) == 3)
+    # shortcuts manager
+    dlg = _ex.ShortcutsManager(w)
+    check("shortcuts manager lists actions", dlg.table.rowCount() > 40)
+    dlg.close()
     w.goto(20)
     QtCore.QTimer.singleShot(300, finish)
 

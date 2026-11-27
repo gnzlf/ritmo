@@ -13,8 +13,12 @@ MESH_FS = """
 #version 330
 in vec3 vN;
 in vec3 vP;
+in vec2 vUV;
 flat in float vPid;
 uniform vec4 color;
+uniform sampler2D diffTex;
+uniform int useTex;
+uniform vec2 tileOff;
 uniform vec3 eye;
 uniform int pickMode;
 uniform float hiPid;
@@ -65,7 +69,9 @@ void main(){
     return;
   }
   if(pickMode == 3){ frag = vec4(1.0); return; }
-  vec3 base = pow(color.rgb, vec3(2.2));
+  vec3 albedo = color.rgb;
+  if(useTex == 1) albedo = texture(diffTex, vUV - tileOff).rgb;
+  vec3 base = pow(albedo, vec3(2.2));
   vec3 c;
   if(lit == 1){
     float sh = useShadow == 1 ? mix(1.0, shadowAt(vP, n), smoothstep(0.0, 0.25, dot(n, keyDir))) : 1.0;
@@ -83,7 +89,7 @@ void main(){
     c = pow(c, vec3(1.0 / 2.2));
   } else {
     float d = max(dot(n, normalize(vec3(0.4, 0.8, 0.5))), 0.0) * 0.75 + 0.25 * max(dot(n, v), 0.0);
-    c = color.rgb * (0.25 + d) + vec3(pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.35);
+    c = albedo * (0.25 + d) + vec3(pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.35);
   }
   if(hiPid > 0.5 && abs(vPid - hiPid) < 0.5) c = mix(c, vec3(0.35, 0.75, 1.0), 0.35);
   frag = vec4(c, color.a);

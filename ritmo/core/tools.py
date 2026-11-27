@@ -334,3 +334,80 @@ def space_switch(scene, ri, ctrl, switch_cid, new_value, frames=None, key=True):
                 scene.set_value(ri, c, v)
     scene.invalidate()
     return plan
+
+
+# ----------------------------------------------------------------------------- rotate order switch
+ORDER_NAMES = ["xyz", "yzx", "zxy", "xzy", "yxz", "zyx"]
+
+
+def gimbal_risk(values_rad, ro):
+    """How close a rotation is to gimbal lock in a given order (|cos(middle angle)|, 0 = locked)."""
+    mid = _MID.get(int(ro), 1)
+    return abs(math.cos(values_rad[mid]))
+
+
+def best_rotate_order(scene, ri, ctrl):
+    """Order whose middle angle stays farthest from +-90 over the keyed frames (Rumba 'best rotate order')."""
+    from . import mathutil as mu
+    inst = scene.rigs[ri]
+    cids = ["%s.rotate%s" % (ctrl, a) for a in "XYZ"]
+    times = sorted({k.t for c in cids for k in (inst.layer_curves[0].get(c).keys if inst.layer_curves[0].get(c) else [])}) \
+        or [scene.frame]
+    node = inst.rig.nodes[ctrl]
+    cur = int(node.values.get("rotateOrder", 0) or 0)
+    best, score = cur, -1.0
+    for ro in range(6):
+        worst = 1.0
+        for t in times:
+            r = [inst.channel_value(c, t) for c in cids]
+            R = mu.euler_to_mat(r, cur)[:3, :3]
+            worst = min(worst, gimbal_risk(mu.rot3_to_euler(R, ro), ro))
+        if worst > score + 1e-9:
+            best, score = ro, worst
+    return best
+
+
+def rotate_order_switch(scene, ri, ctrl, new_ro):
+    """Change a control's rotate order keeping its orientation on every key (and keeping Euler continuity)."""
+    from . import mathutil as mu
+    from .animation import AnimCurve
+    inst = scene.rigs[ri]
+    rig = inst.rig
+    node = rig.nodes[ctrl]
+    old = int(node.values.get("rotateOrder", 0) or 0)
+    if old == new_ro:
+        return 0
+    cids = ["%s.rotate%s" % (ctrl, a) for a in "XYZ"]
+    base = inst.base_curves if hasattr(inst, "base_curves") else inst.layer_curves[0]
+    times = sorted({k.t for c in cids if base.get(c) for k in base[c].keys})
+    changed = 0
+    if times:
+        prev = None
+        new_vals = {}
+        for t in times:
+            r = [inst.channel_value(c, t) for c in cids]
+            e = mu.rot3_to_euler(mu.euler_to_mat(r, old)[:3, :3], new_ro)
+            e = _closest_euler(e, prev if prev is not None else r, new_ro)
+            new_vals[t] = e
+            prev = e
+        for i, c in enumerate(cids):
+            if c not in rig.channels:
+                continue
+            curve = base.get(c)
+            if curve is None:
+                curve = base[c] = AnimCurve()
+            for t, e in new_vals.items():
+                curve.set_key(t, e[i] - inst.layer_offset(c, t))
+                changed += 1
+    # static (un-keyed) rotation at the current frame
+    r = [scene.current_value(ri, c) for c in cids]
+    e = _closest_euler(mu.rot3_to_euler(mu.euler_to_mat(r, old)[:3, :3], new_ro), r, new_ro)
+    for i, c in enumerate(cids):
+        if c in rig.channels and not (base.get(c) and base[c].keys):
+            inst.static[c] = e[i] - inst.layer_offset(c, scene.frame)
+    if hasattr(rig, "set_rotate_order"):
+        rig.set_rotate_order(ctrl, new_ro)
+    inst.rotate_orders[ctrl] = int(new_ro)
+    scene.pending.clear()
+    scene.invalidate()
+    return changed

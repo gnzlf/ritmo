@@ -99,5 +99,23 @@ for ctrl, attr in (("PoleLeg_L", "followLeg"), ("FKHead_M", "Global"), ("IKSpine
     err = float(np.abs(after - before).max())
     report("space switch %s %.2f->%.2f" % (cid, old, new), err < 1e-4 and abs(sc.current_value(0, cid) - new) < 1e-9, "world err %.2e" % err)
 
+# rotate order switch keeps the orientation on every key
+ctrl = "FKShoulder_L"
+cids = ["%s.rotate%s" % (ctrl, a) for a in "XYZ"]
+for f, vals in ((1, (0.3, 1.2, -0.4)), (12, (-0.8, 0.6, 1.0))):
+    sc.frame = f
+    for c, v in zip(cids, vals):
+        sc.set_value(0, c, v)
+    sc.set_key(0, cids)
+before = {}
+for f in (1, 6, 12):
+    before[f] = sc.evaluate(f, use_pending=False)[0]["ctrl"][ctrl].copy()
+sc.frame = 1
+best = tools.best_rotate_order(sc, 0, ctrl)
+tools.rotate_order_switch(sc, 0, ctrl, 2)
+errs = [float(np.abs(sc.evaluate(f, use_pending=False)[0]["ctrl"][ctrl] - before[f]).max()) for f in (1, 12)]
+report("rotate order switch keeps keys' orientation", max(errs) < 1e-9, "err %.1e (best order %s)" % (max(errs), tools.ORDER_NAMES[best]))
+report("rotate order stored", sc.rigs[0].rotate_orders.get(ctrl) == 2)
+
 print("ALL OK" if ok else "FAILURES")
 sys.exit(0 if ok else 1)

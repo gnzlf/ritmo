@@ -1,6 +1,7 @@
 """EngineRig: exposes a compiled production rig (format v2) with the same interface the
 scene / viewport use for v1 rigs (channels, controls, snapshot)."""
 import math
+import os
 from collections import deque
 
 import numpy as np
@@ -113,7 +114,8 @@ class EngineRig:
         self.meshes = []
         for m in self.prog.meshes:
             self.meshes.append({"name": m["name"], "tris": m["tris"], "n": m["n"], "dynamic": True,
-                                "color": [0.62, 0.64, 0.68], "src": m})
+                                "color": [0.62, 0.64, 0.68], "src": m, "shading": m.get("shading"),
+                                "base_dir": os.path.dirname(os.path.abspath(path))})
         self.order = list(range(self.prog.nops))
         self.ctrl_slots = [(n.name, n.wslot) for n in self.controls if n.wslot is not None]
         self.pick_map = self._pick_map()
@@ -166,6 +168,18 @@ class EngineRig:
                     names.append(ctl)
                 idx[dom == k] = names.index(ctl)
             m["pick"] = {"names": names, "idx": idx}
+
+    def set_rotate_order(self, name, ro):
+        """Change a control's rotate order live (the transform op reads it from its value slot)."""
+        c = self.prog.compiler
+        key = (name, "rotateOrder")
+        if key in c.vslots:
+            s = c.vslots[key][0]
+            self.prog.V[s] = float(ro)
+            self.prog.V0[s] = float(ro)
+        n = self.nodes.get(name)
+        if n is not None:
+            n.values["rotateOrder"] = float(ro)
 
     # ------------------------------------------------------------------
     def evaluate(self, settle=True):

@@ -166,6 +166,16 @@ Flujo de depuración:
 | **Autosave y backup** | automático, `Ctrl+Alt+S` | Autosave cada 300 s (`RITMO_AUTOSAVE`, 0 lo desactiva) en `autosave/`, rotando 3 copias. *Save and backup* copia la versión anterior a `backup/`. El guardado es atómico. |
 | **Picker 2D** | pestaña *Picker* | Se genera solo a partir de la pose de reposo, con páginas *Body* y *Face* y colores por lado (L azul, R rojo, centro amarillo). Selección por clic, `Shift`/`Ctrl` o marco, y *Mirror sel.* para seleccionar el lado opuesto. En *Edit* se mueven los botones y el layout se guarda junto al rig (`.picker.json`). |
 | **Space switch** | *Animation → Space switch* (`Ctrl+Shift+W`) | Cambia un atributo follow/space/global manteniendo la posición en el mundo (error ~1e-14). Se aplica al frame actual o a todas las keys del rango. |
+| **Gimbal (como Maya)** | `X` alterna World → Local → Gimbal | En gimbal, cada anillo es el eje Euler real según el rotate order. Arrastrar un anillo cambia solo ese canal. |
+| **Tangentes en el graph editor** | arrastrar los manejadores, `B` break, `U` unify | Los manejadores de las keys seleccionadas se arrastran para cambiar la pendiente. Con *unify* se mueven juntos y con *break* son independientes. |
+| **Rotate order switch** | *Animation → Rotate order switch…* | Convierte todas las keys de rotación al nuevo orden con la misma orientación (error ~1e-16) y continuidad Euler. Sugiere el orden con menos gimbal lock y lo exporta a Maya. |
+| **Sets y props (FBX)** | *File → Reference set / prop (FBX)* (`Ctrl+Shift+R`) | Lector propio de FBX binario y ASCII (geometría, jerarquía con pivotes y offsets, normales, UVs, materiales por cara y texturas). Coincide con Maya en ~1e-6. Las referencias se guardan en la escena y se pueden ocultar en *File → Set references*. |
+| **Texturas del personaje** | automático al exportar el rig | El exportador guarda UVs, materiales por cara y texturas (con UDIM). El viewport las muestra con luces, sombras y AO. Hay que reexportar los rigs antiguos para verlas. |
+| **Selection sets** | pestaña *Selection Sets* | Grupos de controles con nombre que se guardan en la escena. |
+| **Script** | *Windows → Script* (`Ctrl+Shift+P`) | Consola de Python con `app`, `scene` y `tools`. `Ctrl+Enter` ejecuta y también puede ejecutar archivos. |
+| **Shortcuts Manager** | *Windows → Shortcuts Manager* | Busca y reasigna atajos (doble clic), avisa de conflictos y restaura los de fábrica. Se guarda en `~/.ritmo/shortcuts.json`. |
+| **Audio** | *File → Import audio (WAV)* | Muestra la forma de onda en el timeline y suena sincronizado con el playback. |
+| **Playblast** | *File → Playblast* (`Ctrl+Shift+B`) | Exporta la secuencia PNG del viewport. Con `ffmpeg` en el PATH genera además un MP4 con el audio. |
 | **Atajos Rumba** | | `J`/`K` frame anterior/siguiente y `U`/`I` key anterior/siguiente (además de los de Maya). |
 
 Tests: `tests/test_layers.py`, `tests/test_tools.py` y `tests/ui_tools_test.py`, este último por la UI.

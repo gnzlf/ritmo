@@ -93,6 +93,83 @@ def geo_from_mobj(obj, blob, want_topology=True):
     return None
 
 
+def _material_info(sg):
+    """(name, color, texture path) of a shading group's surface shader."""
+    mats = cmds.listConnections(sg + ".surfaceShader", s=True, d=False) or []
+    if not mats:
+        return {"name": sg, "color": [0.6, 0.6, 0.6], "texture": None}
+    m = mats[0]
+    color = [0.6, 0.6, 0.6]
+    tex = None
+    for attr in ("baseColor", "color", "diffuseColor", "base_color"):
+        if not cmds.attributeQuery(attr, node=m, exists=True):
+            continue
+        try:
+            v = cmds.getAttr(m + "." + attr)[0]
+            color = [float(v[0]), float(v[1]), float(v[2])]
+        except Exception:
+            pass
+        # follow the colour input upstream to a file texture (through ramps / layered / colorCorrect...)
+        for h in (cmds.listHistory(m + "." + attr, pruneDagObjects=True) or []):
+            if cmds.objectType(h) in ("file", "aiImage"):
+                attrn = "fileTextureName" if cmds.objectType(h) == "file" else "filename"
+                try:
+                    tex = cmds.getAttr(h + "." + attrn)
+                    if cmds.objectType(h) == "file" and cmds.getAttr(h + ".uvTilingMode") != 0:
+                        pat = cmds.getAttr(h + ".computedFileTextureNamePattern")   # e.g. name_<UDIM>.png
+                        if pat:
+                            tex = pat
+                except Exception:
+                    tex = None
+                if tex:
+                    break
+        break
+    return {"name": m, "color": color, "texture": tex}
+
+
+def mesh_shading(mesh, blob):
+    """UVs, per-triangle-corner UV ids, per-triangle material and the material table of a display mesh."""
+    try:
+        dp = om.MSelectionList().add(mesh).getDagPath(0)
+        fn = om.MFnMesh(dp)
+        us, vs = fn.getUVs()
+        if len(us) == 0:
+            return None
+        counts, verts = fn.getVertices()
+        uv_counts, uv_ids = fn.getAssignedUVs()
+        tri_counts, tri_verts = fn.getTriangles()
+        sgs, face_sg = fn.getConnectedShaders(dp.instanceNumber())
+        mats = [_material_info(om.MFnDependencyNode(sg).name()) for sg in sgs] or [{"name": "default", "color": [0.6, 0.6, 0.6], "texture": None}]
+        tri_uv = []
+        tri_mat = []
+        fo = 0; uo = 0; to = 0
+        nf = len(counts)
+        for f in range(nf):
+            c = counts[f]
+            face_v = verts[fo:fo + c]
+            has_uv = uv_counts[f] == c
+            face_uv = uv_ids[uo:uo + uv_counts[f]]
+            mi = face_sg[f] if f < len(face_sg) and face_sg[f] >= 0 else 0
+            for t in range(tri_counts[f]):
+                for k in range(3):
+                    v = tri_verts[(to + t) * 3 + k]
+                    if has_uv:
+                        try:
+                            tri_uv.append(face_uv[list(face_v).index(v)])
+                        except ValueError:
+                            tri_uv.append(0)
+                    else:
+                        tri_uv.append(0)
+                tri_mat.append(mi)
+            fo += c; uo += uv_counts[f]; to += tri_counts[f]
+        return {"uv": blob.add([x for pair in zip(us, vs) for x in pair], "f4", [len(us), 2]),
+                "triUV": blob.add(tri_uv, "i4", [len(tri_uv) // 3, 3]),
+                "triMat": blob.add(tri_mat, "i4"), "materials": mats}
+    except Exception as e:
+        print("shading export failed for", mesh, e)
+        return None
+
+
 def lattice_geo(name, blob):
     """Lattice points via API 1 (no lattice function set in API 2). name = shape path or 'node.plug'."""
     import maya.OpenMaya as om1
@@ -448,7 +525,7 @@ def export_rig(roots, path, log=print):
         g = geo_from_mobj(_mobj(m), blob, True)
         display.append({"name": m, "node": m if m in nodes else None, "transform": x if x in nodes else None,
                         "staticWorld": _matrix_list(om.MFnDagNode(_mobj(x)).getPath().inclusiveMatrix()),
-                        "geo": g})
+                        "geo": g, "shading": mesh_shading(m, blob)})
 
     base = path[:-10] if path.endswith(".rrig.json") else os.path.splitext(path)[0]
     with open(base + ".rgeo", "wb") as f:

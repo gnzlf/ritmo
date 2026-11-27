@@ -6,15 +6,19 @@ TANGENTS = ("auto", "spline", "clamped", "linear", "flat", "step", "fixed")
 
 
 class Key:
-    __slots__ = ("t", "v", "itype", "otype", "islope", "oslope")
+    __slots__ = ("t", "v", "itype", "otype", "islope", "oslope", "broken")
 
-    def __init__(self, t, v, itype="auto", otype="auto", islope=0.0, oslope=0.0):
+    def __init__(self, t, v, itype="auto", otype="auto", islope=0.0, oslope=0.0, broken=False):
         self.t = float(t); self.v = float(v)
         self.itype = itype; self.otype = otype
         self.islope = float(islope); self.oslope = float(oslope)
+        self.broken = bool(broken)       # Maya "break tangents": in / out move independently
 
     def to_list(self):
-        return [self.t, self.v, self.itype, self.otype, self.islope, self.oslope]
+        r = [self.t, self.v, self.itype, self.otype, self.islope, self.oslope]
+        if self.broken:
+            r.append(True)
+        return r
 
     @classmethod
     def from_list(cls, d):

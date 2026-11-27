@@ -10,6 +10,7 @@ from .viewport import Viewport
 from .panels import Timeline, ChannelBox, Outliner, GraphEditor
 from .anim_panels import LayerPanel, PoseLibrary
 from .picker import PickerPanel
+from . import extras
 from ..core import tools
 from .. import __version__
 from .. import updater
@@ -77,6 +78,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.picker = PickerPanel(self)
         pick_dock = self._dock("Picker", self.picker, QtCore.Qt.LeftDockWidgetArea)
         self.tabifyDockWidget(ctrl_dock, pick_dock)
+        self.selsets = extras.SelectionSets(self)
+        ss_dock = self._dock("Selection Sets", self.selsets, QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(ctrl_dock, ss_dock)
+        self.audio_player = extras.AudioPlayer()
         ctrl_dock.raise_()
         gd = self._dock("Graph Editor", self.graph, QtCore.Qt.BottomDockWidgetArea)
         gd.setMinimumHeight(220)
@@ -92,6 +97,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cache_timer = QtCore.QTimer(self)
         self.cache_timer.timeout.connect(self._cache_step)
         self.scene.listeners.append(self._on_invalidate)
+        self._default_shortcuts = {"%s/%s" % (m, a.text()): a.shortcut().toString() for m, a in extras.all_actions(self)}
+        extras.apply_saved_shortcuts(self)
         # autosave (Rumba-like: General -> Autosave). RITMO_AUTOSAVE=seconds, 0 disables.
         self._autosave_slot = 0
         self._autosave_mark = None
@@ -154,7 +161,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tool_actions["rotate"].setChecked(True)
         tb.addSeparator()
         self.space_act = QtGui.QAction("World", self, checkable=True)
-        self.space_act.setToolTip("Toggle world / local manipulator space (X)")
+        self.space_act.setToolTip("Manipulator space: World / Local / Gimbal (X)")
         self.space_act.triggered.connect(self.toggle_space)
         tb.addAction(self.space_act)
         self.autokey_act = QtGui.QAction("● Auto key", self, checkable=True, checked=True)
@@ -192,6 +199,12 @@ class MainWindow(QtWidgets.QMainWindow):
             return a
         f = mb.addMenu("&File")
         act(f, "Load rig…", self.open_rig, "Ctrl+I")
+        act(f, "Reference set / prop (FBX)…", self.reference_set, "Ctrl+Shift+R")
+        act(f, "Import audio (WAV)…", self.import_audio)
+        act(f, "Remove audio", self.remove_audio)
+        act(f, "Playblast…", self.playblast_dialog, "Ctrl+Shift+B")
+        self.sets_menu = f.addMenu("Set references")
+        self.sets_menu.aboutToShow.connect(self._fill_sets_menu)
         act(f, "Open scene…", self.open_scene, "Ctrl+O")
         act(f, "Save scene", self.save_scene, "Ctrl+S")
         act(f, "Save scene as…", lambda: self.save_scene(True), "Ctrl+Shift+S")
@@ -217,6 +230,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(an, "Flip pose (swap sides)", lambda: self.mirror_selected("flip"), "Ctrl+Shift+M")
         act(an, "Euler filter (selected controls)", self.euler_filter_selected)
         act(an, "Space switch (keep world position)…", self.space_switch_dialog, "Ctrl+Shift+W")
+        act(an, "Rotate order switch…", self.rotate_order_dialog)
         an.addSeparator()
         act(an, "New animation layer", self.layers_panel.add, "Ctrl+L")
         act(an, "Merge active layer into Base", lambda: self.layers_panel.merge("union"))
@@ -245,6 +259,9 @@ class MainWindow(QtWidgets.QMainWindow):
         act(t, "Move tool", lambda: self.set_tool("translate"), "W")
         act(t, "Rotate tool", lambda: self.set_tool("rotate"), "E")
         act(t, "Toggle world/local", self.toggle_space, "X")
+        wn = mb.addMenu("&Windows")
+        act(wn, "Script…", self.open_console, "Ctrl+Shift+P")
+        act(wn, "Shortcuts Manager…", lambda: extras.ShortcutsManager(self).exec())
         h = mb.addMenu("&Help")
         act(h, "Rig report", self.rig_report)
         act(h, "Check for updates…", lambda: self.check_updates(manual=True))
@@ -370,9 +387,73 @@ class MainWindow(QtWidgets.QMainWindow):
             self._play_t0 = time.perf_counter()
             self._play_f0 = self.scene.frame
             self.play_timer.start(1)
+            self._start_audio(self.scene.frame)
         else:
             self.play_timer.stop()
+            self.audio_player.stop()
             self._on_invalidate()
+
+    def _start_audio(self, frame):
+        au = self.scene.audio
+        if au and self.audio_player.ok:
+            self.audio_player.play_from((frame - au.get("offset", 1)) / self.scene.fps)
+
+    # ----------------------------------------------------------------- audio / playblast / script
+    def import_audio(self, path=None):
+        if not path:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Import audio", "", "WAV audio (*.wav)")
+        if not path:
+            return
+        try:
+            peaks, dur, rate = extras.load_wave_peaks(path)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Audio", "Could not read %s:\n%s" % (path, e))
+            return
+        self.scene.audio = {"path": os.path.abspath(path), "offset": self.scene.start, "_peaks": peaks, "_rate": rate}
+        self.audio_player.set_source(path)
+        end = self.scene.start + int(round(dur * self.scene.fps))
+        if end > self.scene.end:
+            self.end_spin.setValue(end)
+        self.timeline.update()
+        self.status.showMessage("Audio: %s (%.1fs)" % (os.path.basename(path), dur), 4000)
+
+    def remove_audio(self):
+        self.scene.audio = None
+        self.audio_player.stop()
+        self.timeline.update()
+
+    def _reload_audio(self):
+        au = self.scene.audio
+        if au and os.path.exists(au.get("path", "")) and au.get("_peaks") is None:
+            try:
+                au["_peaks"], _, au["_rate"] = extras.load_wave_peaks(au["path"])
+                self.audio_player.set_source(au["path"])
+            except Exception:
+                pass
+
+    def playblast_dialog(self):
+        base = os.path.splitext(self.scene.path)[0] + "_playblast" if self.scene.path else \
+            os.path.join(os.path.expanduser("~"), "Ritmo_playblast")
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Playblast folder", os.path.dirname(base))
+        if not folder:
+            return
+        s = self.scene
+        dlg = QtWidgets.QProgressDialog("Playblast…", "Cancel", 0, s.end - s.start + 1, self)
+        dlg.setWindowModality(QtCore.Qt.WindowModal); dlg.show()
+
+        def prog(i, n):
+            dlg.setValue(i); QtWidgets.QApplication.processEvents()
+            return not dlg.wasCanceled()
+        out, mp4 = extras.playblast(self, folder, s.start, s.end, progress=prog)
+        dlg.close()
+        msg = ("Playblast: %s" % mp4) if mp4 else ("Playblast frames in %s (install ffmpeg for an MP4)" % out)
+        self.status.showMessage(msg, 8000)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(mp4 or out))
+
+    def open_console(self):
+        if not hasattr(self, "_console"):
+            self._console = extras.ScriptConsole(self)
+        self._console.show(); self._console.raise_()
 
     def _tick(self):
         s = self.scene
@@ -396,7 +477,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.update()
 
     def toggle_space(self):
-        self.viewport.space = "local" if self.viewport.space == "world" else "world"
+        order = ["world", "local", "gimbal"]
+        self.viewport.space = order[(order.index(self.viewport.space) + 1) % 3]
         self.space_act.setText(self.viewport.space.capitalize())
         self.viewport.update()
 
@@ -536,6 +618,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status.showMessage("Space switch %s -> %.3f on %d frame(s)" % (cid, val.value(), len(frames or [1])), 3000)
         self.pose_changed(True)
 
+    def rotate_order_dialog(self):
+        if not self.selection:
+            self.status.showMessage("Select controls", 2000)
+            return
+        ri, ctrl = self.selection[0]
+        node = self.scene.rigs[ri].rig.nodes[ctrl]
+        cur = int(node.values.get("rotateOrder", 0) or 0)
+        best = tools.best_rotate_order(self.scene, ri, ctrl)
+        items = ["Best (least gimbal lock): %s" % tools.ORDER_NAMES[best]] + tools.ORDER_NAMES
+        it, ok = QtWidgets.QInputDialog.getItem(self, "Rotate order switch",
+                                                "%s: current order %s\nNew order:" % (ctrl, tools.ORDER_NAMES[cur]),
+                                                items, 0, False)
+        if not ok:
+            return
+        new = best if items.index(it) == 0 else items.index(it) - 1
+        self.scene.checkpoint()
+        n = 0
+        for sri, sname in self.selection:
+            n += tools.rotate_order_switch(self.scene, sri, sname, new)
+        self.status.showMessage("Rotate order -> %s (%d keys converted)" % (tools.ORDER_NAMES[new], n), 3000)
+        self.pose_changed(True)
+
     def euler_filter_selected(self):
         by = self._selected_controls()
         self.scene.checkpoint()
@@ -582,10 +686,44 @@ class MainWindow(QtWidgets.QMainWindow):
         self.outliner.rebuild()
         self.layers_panel.rebuild()
         self.picker.rebuild()
+        self.selsets.rebuild()
+        self._reload_audio()
         self.viewport.rebuild()
         self.viewport.frame_selection()
         self.refresh_panels()
         self._on_invalidate()
+
+    def reference_set(self, path=None):
+        if not path:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Reference set or prop", "", "FBX (*.fbx)")
+        if not path:
+            return
+        t0 = time.time()
+        st = self.scene.add_set(path)
+        self.viewport.rebuild()
+        n = sum(1 for g in self.viewport.mesh_gpu if g.get("set") == len(self.scene.sets) - 1)
+        self.status.showMessage("Referenced %s: %d meshes in %.1fs" % (st["name"], n, time.time() - t0), 5000)
+
+    def _fill_sets_menu(self):
+        m = self.sets_menu
+        m.clear()
+        if not self.scene.sets:
+            a = m.addAction("(no references)"); a.setEnabled(False)
+            return
+        for i, st in enumerate(self.scene.sets):
+            a = m.addAction(st["name"]); a.setCheckable(True); a.setChecked(st.get("visible", True))
+            a.toggled.connect(lambda v, i=i: self._set_visible(i, v))
+        m.addSeparator()
+        for i, st in enumerate(self.scene.sets):
+            m.addAction("Remove " + st["name"], lambda i=i: self._remove_set(i))
+
+    def _set_visible(self, i, v):
+        self.scene.sets[i]["visible"] = v
+        self.viewport.update()
+
+    def _remove_set(self, i):
+        del self.scene.sets[i]
+        self.viewport.rebuild()
 
     def open_rig(self):
         p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load rig", "", "Ritmo rig (*.rrig.json)")
@@ -701,6 +839,10 @@ def main(argv=None):
             w.open_scene(a)
         elif a.endswith(".rrig.json"):
             w.load_rig(a)
+        elif a.lower().endswith(".fbx"):
+            w.reference_set(a)
+        elif a.lower().endswith(".wav"):
+            w.import_audio(a)
     shot = os.environ.get("RITMO_SMOKE_SHOT")
     if shot:   # automated check of installed builds: screenshot + timings, then quit
         def _shot():

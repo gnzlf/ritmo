@@ -38,6 +38,16 @@ class RigProgram:
         for d in c.data["display"]:
             g = d["geo"]
             entry = {"name": d["name"], "tris": c.blob[g["tris"]].astype(np.uint32), "n": g["n"]}
+            sh = d.get("shading")
+            if sh:
+                try:
+                    entry["shading"] = {"uv": c.blob[sh["uv"]].reshape(-1, 2).astype(np.float32),
+                                        "triUV": c.blob[sh["triUV"]].reshape(-1, 3).astype(np.int64),
+                                        "triMat": c.blob[sh["triMat"]].astype(np.int64),
+                                        "materials": sh["materials"]}
+                except Exception as e:
+                    self_warn = "shading of %s: %s" % (d["name"], e)
+                    c.warnings.append(self_warn)
             key = ("disp", d["node"]) if d.get("node") else None
             if key and key in c.gslots:
                 entry["goff"] = c.gslots[key][0]

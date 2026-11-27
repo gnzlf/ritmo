@@ -1,0 +1,122 @@
+"""Textures for the viewport: UDIM-aware loading, GL upload, and seam-split render meshes."""
+import os
+import re
+
+import numpy as np
+from OpenGL import GL as gl
+from PySide6 import QtCore, QtGui
+
+MAX_SIZE = 2048
+
+
+def udim_tile(u, v):
+    return 1001 + int(np.floor(u)) + 10 * int(np.floor(v))
+
+
+def resolve_path(path, base_dirs=()):
+    """Texture path as stored, or the same file name next to the rig / scene / in a 'textures' folder."""
+    if not path:
+        return None
+    if os.path.exists(path.replace("<UDIM>", "1001")) or "<UDIM>" not in path and os.path.exists(path):
+        return path
+    name = os.path.basename(path.replace("\\", "/"))
+    for b in base_dirs:
+        for sub in ("", "textures", "sourceimages", "Textures"):
+            cand = os.path.join(b, sub, name)
+            if os.path.exists(cand.replace("<UDIM>", "1001")) or os.path.exists(cand):
+                return cand
+    return path
+
+
+class TextureCache:
+    """GL textures by file path (one per UDIM tile). Missing / unreadable files return 0."""
+
+    def __init__(self):
+        self.tex = {}
+
+    def get(self, path):
+        if not path:
+            return 0
+        if path in self.tex:
+            return self.tex[path]
+        tid = 0
+        self.tex[path] = 0          # a failing file is tried only once
+        try:
+            tid = self._load(path)
+        except Exception as e:
+            print("texture failed:", path, e)
+        self.tex[path] = tid
+        return tid
+
+    def _load(self, path):
+        tid = 0
+        if os.path.exists(path):
+            img = QtGui.QImage(path)
+            if not img.isNull():
+                if max(img.width(), img.height()) > MAX_SIZE:
+                    img = img.scaled(MAX_SIZE, MAX_SIZE, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+                img = img.convertToFormat(QtGui.QImage.Format_RGBA8888).mirrored(False, True)
+                ptr = img.constBits()
+                data = np.frombuffer(ptr, np.uint8, img.sizeInBytes()).copy()
+                tid = gl.glGenTextures(1)
+                gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
+                gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4)
+                gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, img.width(), img.height(), 0,
+                                gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, data)
+                gl.glGenerateMipmap(gl.GL_TEXTURE_2D)
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR)
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR)
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_REPEAT)
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_REPEAT)
+                try:
+                    gl.glTexParameterf(gl.GL_TEXTURE_2D, 0x84FE, 8.0)   # anisotropic filtering if available
+                except Exception:
+                    pass
+        return tid
+
+    def for_material(self, mat, tile, base_dirs=()):
+        p = resolve_path(mat.get("texture"), base_dirs)
+        if not p:
+            return 0
+        if "<UDIM>" in p:
+            p = p.replace("<UDIM>", str(tile))
+        return self.get(p)
+
+    def clear(self):
+        if self.tex:
+            ids = [t for t in self.tex.values() if t]
+            if ids:
+                gl.glDeleteTextures(len(ids), ids)
+        self.tex = {}
+
+
+def build_render_mesh(tris, tri_uv, tri_mat, uvs, n_materials, udim=True):
+    """Split vertices only where UVs differ. Returns (remap, render uvs, index array, groups) where
+    groups = [(first index, count, material, udim tile)] sorted so each group is one draw call."""
+    tris = np.asarray(tris, np.int64).reshape(-1, 3)
+    tri_uv = np.asarray(tri_uv, np.int64).reshape(-1, 3)
+    nt = len(tris)
+    if len(tri_mat) != nt:
+        tri_mat = np.zeros(nt, np.int64)
+    tri_mat = np.clip(np.asarray(tri_mat, np.int64), 0, max(n_materials - 1, 0))
+    pairs = np.stack([tris.ravel(), tri_uv.ravel()], 1)
+    uniq, inv = np.unique(pairs, axis=0, return_inverse=True)
+    remap = uniq[:, 0].astype(np.int64)
+    ruv = uvs[np.clip(uniq[:, 1], 0, len(uvs) - 1)].astype(np.float32)
+    idx = inv.reshape(-1, 3).astype(np.uint32)
+    # UDIM tile per triangle from its UV centroid
+    c = ruv[idx].mean(1)
+    tiles = (1001 + np.floor(c[:, 0]).astype(np.int64) + 10 * np.floor(c[:, 1]).astype(np.int64)) if udim \
+        else np.full(nt, 1001, np.int64)
+    key = tri_mat * 100000 + tiles
+    order = np.argsort(key, kind="stable")
+    idx = idx[order]
+    key = key[order]
+    groups = []
+    if nt:
+        starts = np.r_[0, np.nonzero(np.diff(key))[0] + 1]
+        ends = np.r_[starts[1:], nt]
+        for a, b in zip(starts, ends):
+            k = int(key[a])
+            groups.append((int(a) * 3, int(b - a) * 3, k // 100000, k % 100000))
+    return remap, ruv, np.ascontiguousarray(idx.ravel(), np.uint32), groups

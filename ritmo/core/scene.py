@@ -20,6 +20,7 @@ class RigInstance:
         self.layers_meta = None                # shared Scene.layers list (name/weight/mute/solo)
         self.active = 0
         self.static = dict(rig.rest_values)    # values of un-keyed channels (base layer)
+        self.rotate_orders = {}                # control -> rotate order changed in Ritmo
         self.visible = True
         self.engine = getattr(rig, "engine", False)
         self.pick_map = {} if self.engine else self._build_pick_map()
@@ -157,6 +158,9 @@ class Scene:
         self.path = None
         self.listeners = []
         self.layers = []           # additive animation layers: {name, weight, mute, solo}
+        self.sets = []             # referenced environments / props: {path, name, visible}
+        self.selection_sets = []   # {name, items: [[rig index, control]]}
+        self.audio = None          # {path, offset (frame where the sound starts)}
         self.active_layer = 0      # 0 = base
 
     # ------------------------------------------------------------- rigs
@@ -186,6 +190,12 @@ class Scene:
             self.end = max(self.end, int(max(anim_end)))
         self.invalidate()
         return inst
+
+    # ------------------------------------------------------------- set references
+    def add_set(self, path):
+        st = {"path": os.path.abspath(path), "name": os.path.splitext(os.path.basename(path))[0], "visible": True}
+        self.sets.append(st)
+        return st
 
     # ------------------------------------------------------------- evaluation
     def pending_for(self, ri):
@@ -451,8 +461,11 @@ class Scene:
             data["rigs"].append({"path": r.path, "namespace": r.namespace,
                                  "curves": {k: c.to_dict() for k, c in r.layer_curves[0].items()},
                                  "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in r.layer_curves[1:]],
-                                 "static": r.static})
+                                 "static": r.static, "rotateOrders": r.rotate_orders})
         data["layers"] = self.layers
+        data["sets"] = self.sets
+        data["selectionSets"] = self.selection_sets
+        data["audio"] = {k: v for k, v in self.audio.items() if not k.startswith("_")} if self.audio else None
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(data, f, indent=1)
@@ -465,6 +478,16 @@ class Scene:
             data = json.load(f)
         self.rigs = []
         self.layers[:] = data.get("layers", [])
+        self.selection_sets = data.get("selectionSets", [])
+        self.audio = data.get("audio")
+        self.sets = []
+        for st in data.get("sets", []):
+            sp = st.get("path", "")
+            if not os.path.exists(sp):
+                alt = os.path.join(os.path.dirname(os.path.abspath(path)), os.path.basename(sp))
+                if os.path.exists(alt):
+                    st = dict(st, path=alt)
+            self.sets.append(st)
         self.active_layer = 0
         base = os.path.dirname(os.path.abspath(path))
         for rd in data["rigs"]:
@@ -477,6 +500,10 @@ class Scene:
             while len(inst.layer_curves) < len(self.layers) + 1:
                 inst.layer_curves.append({})
             inst.active = 0
+            for node, ro in rd.get("rotateOrders", {}).items():
+                inst.rotate_orders[node] = int(ro)
+                if hasattr(inst.rig, "set_rotate_order"):
+                    inst.rig.set_rotate_order(node, int(ro))
             inst.static.update(rd.get("static", {}))
         self.fps = data.get("fps", 24); self.start = data.get("start", 1); self.end = data.get("end", 120)
         self.frame = data.get("frame", self.start)
@@ -502,6 +529,7 @@ class Scene:
             for cid, v in r.static.items():
                 if cid not in curves and abs(v - r.rig.rest_values.get(cid, 0.0)) > 1e-9:
                     curves[cid] = {"keys": [[self.start, v, "auto", "auto", 0.0, 0.0]]}
-            data["rigs"].append({"namespace": r.namespace, "rigName": r.rig.name, "curves": curves, "channels": chans})
+            data["rigs"].append({"namespace": r.namespace, "rigName": r.rig.name, "curves": curves, "channels": chans,
+                                 "rotateOrders": r.rotate_orders})
         with open(path, "w") as f:
             json.dump(data, f, indent=1)
