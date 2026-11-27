@@ -20,7 +20,7 @@ rápido y estable, y posar de forma inmediata.
 
 ## Instalación (Windows)
 
-Descarga `RitmoSetup-<versión>.exe` de la página de *Releases* del repositorio y ejecútalo.
+Descarga `RitmoSetup-<versión>.exe` de [Releases](https://github.com/gnzlf/ritmo/releases/latest) y ejecútalo.
 
 - Instala por usuario, sin permisos de administrador, en `%LOCALAPPDATA%\Programs\Ritmo`.
 - Crea accesos en el menú Inicio y el escritorio, asocia los archivos `.ritmo` y aparece en "Agregar o quitar programas".
