@@ -16,24 +16,7 @@ from ..core import tools
 from .. import __version__, APP_NAME, SCENE_EXT
 from .. import updater
 
-STYLE = """
-QWidget { background:#2b2d31; color:#d8d8d8; font-size:12px; }
-QMenuBar, QMenu { background:#232428; }
-QMenu::item:selected, QMenuBar::item:selected { background:#3d6fb5; }
-QToolBar { background:#232428; border:none; spacing:4px; padding:3px; }
-QToolButton { padding:4px 8px; border-radius:3px; }
-QToolButton:checked { background:#3d6fb5; }
-QToolButton:hover { background:#3a3c42; }
-QPushButton { background:#3a3c42; border:1px solid #484a50; padding:3px 8px; border-radius:3px; }
-QPushButton:hover { background:#45474e; }
-QTableWidget, QTreeWidget, QListWidget { background:#232428; alternate-background-color:#26282c; border:none; }
-QHeaderView::section { background:#2f3136; border:none; padding:3px; }
-QDockWidget::title { background:#232428; padding:4px; }
-QSpinBox, QDoubleSpinBox, QLineEdit { background:#1e1f22; border:1px solid #444; padding:2px; }
-QSlider::groove:horizontal { height:4px; background:#444; }
-QSlider::handle:horizontal { background:#3d6fb5; width:12px; margin:-5px 0; border-radius:6px; }
-QStatusBar { background:#232428; }
-"""
+from .theme import STYLE  # noqa: E402  (Maya-like look)
 
 TR = {"tx": ("translate", 0), "ty": ("translate", 1), "tz": ("translate", 2),
       "rx": ("rotate", 0), "ry": ("rotate", 1), "rz": ("rotate", 2),
@@ -184,11 +167,17 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_menus(self):
         mb = self.menuBar()
-        def act(menu, text, fn, sc=None):
+        def act(menu, text, fn, sc=None, ctx=None):
+            """ctx: a panel the shortcut belongs to (Maya: F, A, 4-7... act on the panel under the mouse /
+            with focus, so the graph editor keeps its own F, A, I)."""
             a = QtGui.QAction(text, self)
             if sc:
                 a.setShortcut(QtGui.QKeySequence(sc))
-                a.setShortcutContext(QtCore.Qt.ApplicationShortcut)
+                if ctx is not None:
+                    a.setShortcutContext(QtCore.Qt.WidgetWithChildrenShortcut)
+                    ctx.addAction(a)
+                else:
+                    a.setShortcutContext(QtCore.Qt.ApplicationShortcut)
             a.triggered.connect(fn)
             menu.addAction(a)
             return a
@@ -214,12 +203,15 @@ class MainWindow(QtWidgets.QMainWindow):
         e = mb.addMenu("&Edit")
         act(e, "Undo", self.undo, "Ctrl+Z")
         act(e, "Redo", self.redo, "Ctrl+Y")
+        act(e, "Undo (Maya: Z)", self.undo, "Z")
+        act(e, "Redo (Maya: Shift+Z)", self.redo, "Shift+Z")
         act(e, "Select all controls", self.select_all, "Ctrl+A")
         act(e, "Reset selected to rest pose", self.reset_selected, "Ctrl+R")
         k = mb.addMenu("&Key")
         act(k, "Set key on selected controls", lambda: self.key_selected(), "S")
         act(k, "Key translate", lambda: self.key_selected("t"), "Shift+W")
         act(k, "Key rotate", lambda: self.key_selected("r"), "Shift+E")
+        act(k, "Key scale", lambda: self.key_selected("s"), "Shift+R")
         act(k, "Delete keys at current frame", self.delete_key_selected, "Alt+Shift+S")
         act(k, "Copy pose", self.copy_pose, "Ctrl+C")
         act(k, "Paste pose", self.paste_pose, "Ctrl+V")
@@ -236,7 +228,18 @@ class MainWindow(QtWidgets.QMainWindow):
         an.addSeparator()
         act(an, "Save pose to library…", self.poselib.save)
         v = mb.addMenu("&View")
-        act(v, "Frame selection", self.viewport.frame_selection, "F")
+        vp_ctx = self.vpanel
+        act(v, "Frame selection", self.viewport.frame_selection, "F", vp_ctx)
+        act(v, "Frame all", self.frame_all, "A", vp_ctx)
+        v.addSeparator()
+        act(v, "Wireframe", lambda: self.display_mode("wire"), "4", vp_ctx)
+        act(v, "Smooth shaded", lambda: self.display_mode("shaded"), "5", vp_ctx)
+        act(v, "Smooth shaded + textured", lambda: self.display_mode("textured"), "6", vp_ctx)
+        act(v, "Use lights (on / off)", lambda: self.vpanel.acts["lit"].toggle(), "7", vp_ctx)
+        act(v, "Cycle background (Maya Alt+B)", self.viewport.cycle_background, "Alt+B", vp_ctx)
+        act(v, "Manipulator bigger", lambda: self.viewport.manip_size(1.25), "=", vp_ctx)
+        act(v, "Manipulator smaller", lambda: self.viewport.manip_size(0.8), "-", vp_ctx)
+        v.addSeparator()
         act(v, "Toggle ghosts", lambda: self.ghost_act.toggle(), "G")
         act(v, "Show / hide controls", self.toggle_controls, "Alt+A")
         self.cam_menu = v.addMenu("Look through")
@@ -245,6 +248,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dressing_act.setCheckable(True)
         n = mb.addMenu("&Time")
         act(n, "Play / stop", self.toggle_play, "Space")
+        act(n, "Play / stop (Maya)", self.toggle_play, "Alt+V")
+        act(n, "Go to start (Maya)", lambda: self.goto(self.scene.start), "Alt+Shift+V")
         act(n, "Next frame", lambda: self.step(1), "Alt+.")
         act(n, "Previous frame", lambda: self.step(-1), "Alt+,")
         act(n, "Next key", lambda: self.step_key(1), ".")
@@ -252,10 +257,10 @@ class MainWindow(QtWidgets.QMainWindow):
         act(n, "Go to start", lambda: self.goto(self.scene.start), "Home")
         act(n, "Go to end", lambda: self.goto(self.scene.end), "End")
         # Rumba-style frame / key stepping
-        act(n, "Previous frame (J)", lambda: self.step(-1), "J")
-        act(n, "Next frame (K)", lambda: self.step(1), "K")
-        act(n, "Previous key (U)", lambda: self.step_key(-1), "U")
-        act(n, "Next key (I)", lambda: self.step_key(1), "I")
+        act(n, "Previous frame (J)", lambda: self.step(-1), "J", self.vpanel)
+        act(n, "Next frame (K tap · K + drag scrubs, like Maya)", lambda: self.step(1))
+        act(n, "Previous key (U)", lambda: self.step_key(-1), "U", self.vpanel)
+        act(n, "Next key (I)", lambda: self.step_key(1), "I", self.vpanel)
         t = mb.addMenu("T&ools")
         act(t, "Select tool", lambda: self.set_tool("select"), "Q")
         act(t, "Move tool", lambda: self.set_tool("translate"), "W")
@@ -516,6 +521,15 @@ class MainWindow(QtWidgets.QMainWindow):
             inst.sculpt = {}
         self.scene.invalidate(); self.pose_changed(True)
 
+    def display_mode(self, mode):
+        """Maya 4 / 5 / 6: wireframe, smooth shaded, smooth shaded + textures."""
+        vp = self.viewport
+        vp.wire = mode == "wire"
+        vp.show_textures = mode == "textured"
+        vp.update()
+        self.status.showMessage({"wire": "Wireframe (4)", "shaded": "Smooth shaded (5)",
+                                 "textured": "Smooth shaded + textures (6)"}[mode], 1500)
+
     def cycle_tool(self, step):
         order = ["select", "translate", "rotate", "scale"]
         cur = self.viewport.tool if self.viewport.tool in order else "rotate"
@@ -575,7 +589,7 @@ class MainWindow(QtWidgets.QMainWindow):
             cids = self.channels_of(ri, name)
             if kind:
                 rig = self.scene.rigs[ri].rig
-                plug = {"t": "translate", "r": "rotate"}[kind]
+                plug = {"t": "translate", "r": "rotate", "s": "scale"}[kind]
                 cids = [c for c in cids if rig.channels[c].plug == plug]
             by.setdefault(ri, []).extend(cids)
         return by

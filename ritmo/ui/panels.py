@@ -41,27 +41,31 @@ class Timeline(QtWidgets.QWidget):
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
         s = self.app.scene
-        p.fillRect(self.rect(), QtGui.QColor(38, 40, 44))
+        p.fillRect(self.rect(), QtGui.QColor(68, 68, 68))           # Maya time slider grey
         h = self.height()
+        p.fillRect(QtCore.QRectF(self._x(s.start - 0.5), 0, self._x(s.end + 0.5) - self._x(s.start - 0.5), h),
+                   QtGui.QColor(82, 82, 82))
         # cache bar
         for f in range(s.start, s.end + 1):
             if f in s.cache:
                 x0 = self._x(f - 0.5); x1 = self._x(f + 0.5)
-                p.fillRect(QtCore.QRectF(x0, h - 4, x1 - x0 + 0.5, 4), QtGui.QColor(70, 150, 90))
+                p.fillRect(QtCore.QRectF(x0, h - 3, x1 - x0 + 0.5, 3), QtGui.QColor(70, 150, 90))
         span = max(1, s.end - s.start)
         step = 1
         for cand in (1, 2, 5, 10, 20, 50, 100, 200, 500):
             if (self.width() - 20) / (span / cand) > 40:
                 step = cand
                 break
-        p.setPen(QtGui.QColor(110, 110, 115))
+        p.setPen(QtGui.QColor(30, 30, 30))
         for f in range(s.start, s.end + 1):
             x = self._x(f)
             if (f - s.start) % step == 0 or f == s.end:
-                p.drawLine(QtCore.QPointF(x, h - 18), QtCore.QPointF(x, h - 5))
-                p.drawText(QtCore.QPointF(x + 2, h - 22), str(f))
+                p.drawLine(QtCore.QPointF(x, h - 14), QtCore.QPointF(x, h - 3))
+                p.setPen(QtGui.QColor(200, 200, 200))
+                p.drawText(QtCore.QPointF(x + 2, h - 16), str(f))
+                p.setPen(QtGui.QColor(30, 30, 30))
             elif step <= 5 or f % max(1, step // 5) == 0:
-                p.drawLine(QtCore.QPointF(x, h - 10), QtCore.QPointF(x, h - 5))
+                p.drawLine(QtCore.QPointF(x, h - 8), QtCore.QPointF(x, h - 3))
         # audio waveform
         au = getattr(s, "audio", None)
         if au and au.get("_peaks") is not None:
@@ -80,14 +84,17 @@ class Timeline(QtWidgets.QWidget):
         keys = set()
         for ri, name in self.app.selection:
             keys.update(s.key_times(ri, self.app.channels_of(ri, name)))
-        for t in keys:
+        fw = max(2.0, (self._x(s.start + 1) - self._x(s.start)) * 0.35)
+        for t in keys:                                              # Maya: red key ticks
             x = self._x(t)
-            p.fillRect(QtCore.QRectF(x - 1.5, 6, 3, h - 14), KEY_RED)
-        # current frame
+            p.fillRect(QtCore.QRectF(x - fw / 2, 2, fw, h - 6), QtGui.QColor(204, 40, 40))
+        # current frame: Maya's light block with the frame number
         x = self._x(s.frame)
-        p.fillRect(QtCore.QRectF(x - 1, 0, 3, h), QtGui.QColor(255, 255, 255, 140))
-        p.setPen(QtGui.QColor(255, 220, 120))
-        p.drawText(QtCore.QPointF(x + 4, 14), str(int(s.frame)))
+        bw = max(3.0, self._x(s.start + 1) - self._x(s.start))
+        p.fillRect(QtCore.QRectF(x - bw / 2, 0, bw, h), QtGui.QColor(200, 200, 200, 120))
+        p.setPen(QtGui.QColor(20, 20, 20))
+        f_ = p.font(); f_.setBold(True); p.setFont(f_)
+        p.drawText(QtCore.QPointF(x + bw / 2 + 3, 13), str(int(s.frame)))
         p.end()
 
     def mousePressEvent(self, e):
@@ -138,8 +145,10 @@ class ChannelBox(QtWidgets.QTableWidget):
                     cids.append((ri, cid, an))
         if [r[:2] for r in self.rows] != [c[:2] for c in cids]:
             self.setRowCount(len(cids))
+            self.setHorizontalHeaderLabels([sel[-1][1] if sel else "", ""])
             for i, (ri, cid, an) in enumerate(cids):
                 it = QtWidgets.QTableWidgetItem(self.app.scene.rigs[ri].rig.channels[cid].nice)
+                it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)       # Maya: names right-aligned
                 it.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
                 self.setItem(i, 0, it)
                 self.setItem(i, 1, QtWidgets.QTableWidgetItem(""))
@@ -158,15 +167,18 @@ class ChannelBox(QtWidgets.QTableWidget):
             if item.text() != txt:
                 item.setText(txt)
             c = s.rigs[ri].curves.get(cid)
+            from .theme import KEYED_ON, KEYED, CHANGED
+            fg = QtGui.QColor(220, 220, 220)
             if (ri, cid) in s.pending:
-                bg = QtGui.QColor(180, 140, 40)
+                bg = QtGui.QColor(*CHANGED); fg = QtGui.QColor(20, 20, 20)
             elif c and c.key_at(s.frame):
-                bg = QtGui.QColor(170, 50, 50)
+                bg = QtGui.QColor(*KEYED_ON); fg = QtGui.QColor(20, 20, 20)
             elif c and c.keys:
-                bg = QtGui.QColor(120, 60, 70)
+                bg = QtGui.QColor(*KEYED); fg = QtGui.QColor(20, 20, 20)
             else:
-                bg = QtGui.QColor(0, 0, 0, 0)
+                bg = QtGui.QColor(43, 43, 43)
             item.setBackground(bg)
+            item.setForeground(fg)
         self._updating = False
 
     def selected_cids(self):

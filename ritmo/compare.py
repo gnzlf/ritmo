@@ -30,6 +30,8 @@ def ritmo_playblast(win, folder, start, end, w, h, camera_name=None, clean=True)
         vp.shadows = False; vp.ssao = False          # Maya playblast: default lighting, no shadows / AO
         vp.maya_lighting = True
         vp.bg_color = (0.0, 0.0, 0.0)
+        keep_grad = vp.bg_gradient; keep_grid = vp.show_grid
+        vp.bg_gradient = False; vp.show_grid = False
     vp.hide_overlay = True
     old_min, old_max = vp.minimumSize(), vp.maximumSize()
     dpr = vp.devicePixelRatioF()
@@ -55,6 +57,8 @@ def ritmo_playblast(win, folder, start, end, w, h, camera_name=None, clean=True)
     vp.hide_overlay = keep["overlay"]
     vp.shadows = keep["shadows"]; vp.ssao = keep["ssao"]; vp.maya_lighting = keep["maya"]
     vp.bg_color = keep_bg
+    if clean:
+        vp.bg_gradient = keep_grad; vp.show_grid = keep_grid
     s.set_frame(keep_f)
     vp.update()
     return files

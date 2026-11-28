@@ -10,10 +10,10 @@ TOOLS = [("select", "Q", "Select"), ("translate", "W", "Move"), ("rotate", "E", 
          ("sculpt", "-", "Sculpt (layer)")]
 
 PANEL_STYLE = """
-QMenuBar#vpMenu { background: #3a3a3a; color: #d0d0d0; border: none; padding: 0px; spacing: 2px; font-size: 11px; }
+QMenuBar#vpMenu { background: #444444; color: #d0d0d0; border: none; padding: 0px; spacing: 2px; font-size: 11px; }
 QMenuBar#vpMenu::item { padding: 2px 8px; }
 QMenuBar#vpMenu::item:selected { background: #5285a6; color: white; }
-QWidget#vpIcons { background: #3a3a3a; border-bottom: 1px solid #2a2a2a; }
+QWidget#vpIcons { background: #444444; border-bottom: 1px solid #2a2a2a; }
 QWidget#vpTools { background: #444444; border-right: 1px solid #2a2a2a; }
 QToolButton { border: 1px solid transparent; border-radius: 2px; padding: 1px; color: #d0d0d0; background: transparent; }
 QToolButton:hover { border: 1px solid #6a6a6a; }
@@ -281,7 +281,8 @@ class ViewportPanel(QtWidgets.QWidget):
         toggle("joints", "Joints", "show_joints", "joints", show)
         toggle("mesh", "Character meshes", "show_mesh", "mesh", show)
         toggle("sets", "Sets and props", "show_sets", "sets", show)
-        toggle("floor", "Grid / floor", "floor", "floor", show)
+        toggle("grid", "Grid", "show_grid", "floor", show)
+        toggle("floor", "Floor with shadows", "floor", None, show)
         show.addSeparator()
         toggle("ghosts", "Ghosts (onion skin)", "ghosts", "ghosts", show, "G")
         toggle("trails", "Motion trails", "show_trails", "trails", show)
@@ -301,7 +302,7 @@ class ViewportPanel(QtWidgets.QWidget):
         self.cam_label.setStyleSheet("color: #e8c070; font-size: 11px;")
         il.addWidget(self.cam_label)
         il.addSpacing(10)
-        for key in ("controls", "joints", "mesh", "sets", "floor"):
+        for key in ("controls", "joints", "mesh", "sets", "grid"):
             b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts[key]); b.setFocusPolicy(QtCore.Qt.NoFocus)
             il.addWidget(b)
         il.addSpacing(10)
@@ -320,7 +321,7 @@ class ViewportPanel(QtWidgets.QWidget):
         self.sync()
 
     def _show_all(self, on):
-        for k in ("controls", "joints", "mesh", "sets", "floor"):
+        for k in ("controls", "joints", "mesh", "sets", "grid"):
             self.acts[k].setChecked(on)
 
     def marking_menu(self, gpos):
@@ -337,6 +338,6 @@ class ViewportPanel(QtWidgets.QWidget):
         for k, a in self.acts.items():
             attr = {"lit": "lit", "shadows": "shadows", "ao": "ssao", "controls": "show_curves", "joints": "show_joints",
                     "mesh": "show_mesh", "sets": "show_sets", "floor": "floor", "ghosts": "ghosts", "trails": "show_trails",
-                    "mayalight": "maya_lighting", "selvis": "select_visible"}[k]
+                    "mayalight": "maya_lighting", "selvis": "select_visible", "grid": "show_grid"}[k]
             if a.isChecked() != bool(getattr(self.vp, attr)):
                 a.blockSignals(True); a.setChecked(bool(getattr(self.vp, attr))); a.blockSignals(False)

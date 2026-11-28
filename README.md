@@ -166,6 +166,30 @@ Flujo de depuración:
 - **Graph editor**: lista de objetos y canales a la izquierda (X rojo, Y verde, Z azul), barra con *Stats* (frame / valor editables) y tangentes (Auto, Spline, Clamped, Linear, Flat, Stepped, Break, Unify). LMB selecciona o hace caja (Shift alterna, Ctrl quita), MMB arrastra las keys (Shift restringe el eje), R + MMB escala keys, I + MMB inserta una key, A encuadra todo, F la selección, Alt+MMB/Alt+RMB pan/zoom, clic derecho con menú. Atajos de Rumba: Shift+A/S/C/L/F/P para tangentes, Shift+B/U break/unify.
 - **Timeline**: Insert añade un frame en el frame actual y Shift+Insert lo quita (desplaza las keys de la selección, o de todo si no hay selección).
 
+## Para animadores que vienen de Maya
+
+**Aspecto**: tema gris de Maya (#444, campos #2b2b2b, selección azul #5285a6), fondo en degradado con grid gris y ejes negros (Alt+B cambia de fondo), eje de la vista abajo a la izquierda y nombre de la cámara abajo al centro, controles seleccionados en verde claro con el último en blanco, channel box con el nombre del objeto y los colores de Maya (rosa: key en este frame, rojo: animado, amarillo: cambiado sin key) y time slider gris con las keys en rojo.
+
+**Atajos de Maya** (además de los de Rumba):
+
+| Atajo | Acción |
+|---|---|
+| Q / W / E / R | Select / Move / Rotate / Scale |
+| S, Shift+W / Shift+E / Shift+R | Key de todo / translate / rotate / scale |
+| Alt+V, Alt+Shift+V | Play / stop, ir al inicio (Space también) |
+| , / . | Key anterior / siguiente |
+| Alt+, / Alt+. | Frame anterior / siguiente |
+| K + arrastrar | Scrub de tiempo en el viewport (K solo = frame siguiente) |
+| F / A | Encuadrar selección / todo (en el panel bajo el ratón) |
+| 4 / 5 / 6 / 7 | Wireframe / shaded / textured / luces |
+| Alt+B | Fondo: degradado, gris oscuro, gris claro, negro |
+| + / - | Manipulador más grande / más pequeño |
+| X, Ctrl+Shift+clic | Espacio World / Object / Gimbal |
+| Z / Shift+Z (y Ctrl+Z / Ctrl+Y) | Undo / redo |
+| Alt+LMB / MMB / RMB | Orbitar / pan / zoom |
+
+Los atajos de vista (F, A, 4–7, I…) son del panel que tiene el foco, como en Maya: en el graph editor, F, A e I+MMB siguen siendo los suyos.
+
 ## Capas de sculpt y de dinámica, selección y librería (Rumba)
 
 - **Sculpt layer** (pestaña *Sculpt* o herramienta pincel en la caja de herramientas): pinceles Push/Pull (Ctrl invierte), Inflate, Smooth, Grab y Erase sobre el personaje deformado, con radio en píxeles (`[` `]`), fuerza y solo sobre vértices visibles. Cada pincelada se guarda como key en el frame actual, en el espacio local de la superficie (sigue al personaje cuando se mueve); entre keys interpola. **D** borra el sculpt del frame actual. La capa se puede apagar o bajar de peso, entra en el undo y se guarda con la escena.

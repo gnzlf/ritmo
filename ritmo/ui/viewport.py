@@ -180,6 +180,7 @@ class Viewport(QOpenGLWidget):
         self.pick_targets = []    # id-1 -> (ri, node)
         self.tool = "rotate"      # select / translate / rotate / scale
         self.show_sets = True
+        self.show_grid = True
         self.brush = {"type": "push", "radius": 60.0, "strength": 0.35}   # sculpt tool
         self.stroke = None
         self.brush_pos = None
@@ -204,9 +205,14 @@ class Viewport(QOpenGLWidget):
         self.shadows = True
         self.ssao = True
         self.lit = True
-        self.floor = True
+        self.floor = False             # Maya shows a grid, not a floor (Show > Grid / floor turns it on)
+        self.bg_mode = 0               # Alt+B: 0 gradient, 1 dark grey, 2 light grey, 3 black
+        self.bg_gradient = True
+        self.wire = False              # 4 wireframe
+        self.manip_scale = 1.0         # +/- manipulator size
+        self._kscrub = None            # K + drag scrubs time (Maya)
         self.show_curves = True
-        self.bg_color = (0.16, 0.17, 0.19)
+        self.bg_color = (0.27, 0.28, 0.30)
         self.silhouette = False        # comparison masks: meshes drawn flat white
         self.set_dressing = False     # sets are locked unless set dressing is on
         self.set_sel = None           # (set index, object path) selected in set dressing
@@ -260,11 +266,52 @@ class Viewport(QOpenGLWidget):
             off += size * 4
         gl.glBindVertexArray(0)
 
+    BACKGROUNDS = [((0.44, 0.47, 0.51), (0.20, 0.21, 0.22)), (0.27, 0.27, 0.27), (0.63, 0.63, 0.63), (0.0, 0.0, 0.0)]
+
+    def cycle_background(self):
+        self.bg_mode = (self.bg_mode + 1) % len(self.BACKGROUNDS)
+        b = self.BACKGROUNDS[self.bg_mode]
+        self.bg_gradient = isinstance(b[0], tuple)
+        self.bg_color = b[1] if self.bg_gradient else b
+        self.update()
+
+    def manip_size(self, k):
+        self.manip_scale = max(0.2, min(5.0, self.manip_scale * k))
+        self.update()
+
+    def _draw_gradient(self):
+        """Maya's default gradient background (fixed pipeline quad, compatibility profile)."""
+        top, bot = self.BACKGROUNDS[0] if self.bg_mode == 0 else (self.bg_color, self.bg_color)
+        gl.glUseProgram(0)
+        gl.glBindVertexArray(0)
+        gl.glDisable(gl.GL_DEPTH_TEST)
+        gl.glMatrixMode(gl.GL_PROJECTION); gl.glPushMatrix(); gl.glLoadIdentity()
+        gl.glMatrixMode(gl.GL_MODELVIEW); gl.glPushMatrix(); gl.glLoadIdentity()
+        gl.glBegin(gl.GL_QUADS)
+        gl.glColor3f(*bot); gl.glVertex2f(-1, -1); gl.glVertex2f(1, -1)
+        gl.glColor3f(*top); gl.glVertex2f(1, 1); gl.glVertex2f(-1, 1)
+        gl.glEnd()
+        gl.glMatrixMode(gl.GL_MODELVIEW); gl.glPopMatrix()
+        gl.glMatrixMode(gl.GL_PROJECTION); gl.glPopMatrix()
+        gl.glEnable(gl.GL_DEPTH_TEST)
+
+    @property
+    def _grid_lines(self):
+        if not hasattr(self, "_grid_cache"):
+            lines = []
+            n = 10
+            for i in range(-n, n + 1):
+                c = 0.05 if i == 0 else (0.58 if i % 5 else 0.50)
+                lines += [[i, 0, -n, c, c, c], [i, 0, n, c, c, c], [-n, 0, i, c, c, c], [n, 0, i, c, c, c]]
+            self._grid_cache = np.array(lines, np.float32)
+        return self._grid_cache
+
     def _make_grid(self):
+        """Maya grid: grey lines, black axes. Unit spacing, scaled to the scene when drawn."""
         lines = []
-        n, s = 20, 2.0
+        n, s = 10, 1.0
         for i in range(-n, n + 1):
-            c = 0.32 if i else 0.45
+            c = 0.05 if i == 0 else (0.58 if i % 5 else 0.50)
             lines += [[i * s, 0, -n * s, c, c, c], [i * s, 0, n * s, c, c, c]]
             lines += [[-n * s, 0, i * s, c, c, c], [n * s, 0, i * s, c, c, c]]
         data = np.array(lines, np.float32)
@@ -679,6 +726,11 @@ class Viewport(QOpenGLWidget):
             gl.glViewport(0, 0, int(self.width() * self.devicePixelRatioF()), int(self.height() * self.devicePixelRatioF()))
             gl.glClearColor(*self.bg_color, 1.0)
         gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
+        if self.bg_gradient and not self.silhouette:
+            try:
+                self._draw_gradient()
+            except Exception:
+                self.bg_gradient = False
         if L is not None and self.floor:
             dpr = self.devicePixelRatioF()
             L.draw_floor(vp, self._uloc, center, radius, floor_y, (self.width() * dpr, self.height() * dpr),
@@ -686,14 +738,23 @@ class Viewport(QOpenGLWidget):
         # grid
         gl.glUseProgram(self.line_prog)
         self._set_mat(self.line_prog, "viewProj", vp)
+        # grid size follows the scene (cm rigs, metre rigs...): 10 cells each side, "nice" spacing
+        rad = self._scene_bounds(snaps)[1] if snaps else 20.0
+        raw = max(rad / 4.0, 1e-3)
+        mag = 10 ** math.floor(math.log10(raw))
+        cell = next(m * mag for m in (1, 2, 5, 10) if raw <= m * mag)
         self._set_mat(self.line_prog, "model", np.identity(4))
-        gl.glUniform1i(self._uloc(self.line_prog, "useVertexColor"), 1)
-        gl.glUniform4f(self._uloc(self.line_prog, "color"), 1, 1, 1, 1)
-        gl.glBindVertexArray(self.grid[0])
-        gl.glDrawArrays(gl.GL_LINES, 0, self.grid[1])
+        if getattr(self, "show_grid", True) and not self.silhouette:
+            g = self._grid_lines.copy()
+            g[:, :3] *= cell
+            self._draw_dyn(g, gl.GL_LINES, (1, 1, 1, 1), vertex_color=True)
         if snaps:
             if self.show_mesh:
+                if self.wire:
+                    gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
                 self._draw_meshes(snaps, vp)
+                if self.wire:
+                    gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
             if self.ghosts:
                 self._draw_ghosts(vp)
             gl.glUseProgram(self.line_prog)
@@ -780,7 +841,9 @@ class Viewport(QOpenGLWidget):
         hidden = np.array([not self.app.scene.rigs[ri].visible for ri, n, f, c, col in self.curve_draws])
         if sel:
             selk = np.array([(ri, n.name) in sel for ri, n, f, c, col in self.curve_draws])
-            cols[selk[self._cb_owner]] = (0.3, 1.0, 0.45)
+            cols[selk[self._cb_owner]] = (0.26, 1.0, 0.64)
+            lead = np.array([(ri, n.name) == sel[-1] for ri, n, f, c, col in self.curve_draws])
+            cols[lead[self._cb_owner]] = (1.0, 1.0, 1.0)
         M = mats[self._cb_owner]
         P = self._cb_pts
         W = np.einsum("ni,nij->nj", np.hstack([P, np.ones((len(P), 1))]), M)[:, :3]
@@ -842,7 +905,7 @@ class Viewport(QOpenGLWidget):
             M = self.set_matrix(g)
             c = (np.r_[g["pivot"], 1.0] @ M)[:3]
             axes = mu.normalize_rows(M[:3, :3].copy()) if self.space != "world" else np.identity(3)
-            return c, axes, np.linalg.norm(self.cam.eye() - c) * 0.12
+            return c, axes, np.linalg.norm(self.cam.eye() - c) * 0.12 * self.manip_scale
         if not self.app.selection:
             return None
         ri, name = self.app.selection[-1]
@@ -859,7 +922,7 @@ class Viewport(QOpenGLWidget):
             axes = mu.normalize_rows(m[:3, :3].copy())
         else:
             axes = np.identity(3)
-        size = np.linalg.norm(self.cam.eye() - c) * 0.12
+        size = np.linalg.norm(self.cam.eye() - c) * 0.12 * self.manip_scale
         return c, axes, size
 
     def gimbal_axes(self, ri, name):
@@ -1072,8 +1135,21 @@ class Viewport(QOpenGLWidget):
         txt = "frame %d   |   %d fps   |   draw %.1f ms   |   cache %d%%" % (
             scene.frame, len(self.fps_hist), dt * 1000, scene.cache_ratio() * 100)
         painter.drawText(12, 20, txt)
+        # Maya view axis (bottom-left) and camera name (bottom-centre)
+        R = self.cam.view()[:3, :3]
+        o = QtCore.QPointF(34, self.height() - 34)
+        for k, (lab, col) in enumerate((("X", QtGui.QColor(230, 70, 70)), ("Y", QtGui.QColor(90, 220, 90)),
+                                        ("Z", QtGui.QColor(90, 140, 255)))):
+            d = np.eye(3)[k] @ R
+            e = o + QtCore.QPointF(d[0] * 22, -d[1] * 22)
+            painter.setPen(QtGui.QPen(col, 2)); painter.drawLine(o, e)
+            painter.drawText(e + QtCore.QPointF(2, 4), lab)
+        cam_name = self.scene_cam.name if self.scene_cam is not None else "persp"
+        fm = painter.fontMetrics()
+        painter.setPen(QtGui.QColor(230, 230, 230))
+        painter.drawText(QtCore.QPointF((self.width() - fm.horizontalAdvance(cam_name)) / 2, self.height() - 10), cam_name)
         painter.setPen(QtGui.QColor(150, 150, 150))
-        painter.drawText(12, self.height() - 12, "%s (%s)   Alt+LMB orbit · Alt+MMB pan · Alt+RMB zoom · F frame · Ctrl+Shift+click: space" % (
+        painter.drawText(80, self.height() - 30, "%s (%s)   Alt+LMB orbit · Alt+MMB pan · Alt+RMB zoom · F frame · Ctrl+Shift+click: space" % (
             {"translate": "move", "scale": "scale", "rotate": "rotate", "select": "select"}.get(self.tool, self.tool),
             {"local": "object"}.get(self.space, self.space)))
         if self.tool == "sculpt" and self.brush_pos is not None:
@@ -1090,9 +1166,27 @@ class Viewport(QOpenGLWidget):
         painter.end()
 
     # ------------------------------------------------------------------ input
+    def keyPressEvent(self, e):
+        if e.key() == QtCore.Qt.Key_K and not e.isAutoRepeat() and not e.modifiers():
+            self._kscrub = {"x": None, "moved": False, "f0": self.app.scene.frame}
+            return
+        super().keyPressEvent(e)
+
+    def keyReleaseEvent(self, e):
+        if e.key() == QtCore.Qt.Key_K and not e.isAutoRepeat() and self._kscrub is not None:
+            if not self._kscrub["moved"]:
+                self.app.step(1)
+            self._kscrub = None
+            return
+        super().keyReleaseEvent(e)
+
     def mousePressEvent(self, e):
         self.last_mouse = e.position()
         mods = e.modifiers()
+        if self._kscrub is not None:
+            self._kscrub["x"] = e.position().x()
+            self._kscrub["f0"] = self.app.scene.frame
+            return
         if (mods & QtCore.Qt.ControlModifier) and (mods & QtCore.Qt.ShiftModifier):
             self.markingMenu.emit(e.globalPosition().toPoint())
             return
@@ -1134,6 +1228,12 @@ class Viewport(QOpenGLWidget):
             elif btn & QtCore.Qt.RightButton:
                 self.cam.dist = max(0.5, self.cam.dist * (1 - (d.x() - d.y()) * 0.005))
             self.update()
+            return
+        if self._kscrub is not None and self._kscrub["x"] is not None and btn:
+            s = self.app.scene
+            f = int(round(self._kscrub["f0"] + (pos.x() - self._kscrub["x"]) / 8.0))
+            self._kscrub["moved"] = True
+            self.app.goto(max(s.start, min(s.end, f)))
             return
         if self.tool == "sculpt":
             self.brush_pos = pos
