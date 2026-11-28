@@ -567,20 +567,33 @@ class GraphCanvas(QtWidgets.QWidget):
         p.setPen(QtGui.QPen(QtGui.QColor(220, 60, 60), 1.5))
         p.drawLine(QtCore.QPointF(self.tx(s.frame), 0), QtCore.QPointF(self.tx(s.frame), self.height()))
         # curves
+        view = (self.x0, self.x1, self.y0, self.y1, self.width(), self.height())
+        cache = getattr(self, "_pcache", None)
+        if cache is None or getattr(self, "_pcache_view", None) != view:
+            cache = self._pcache = {}           # a curve is sampled again only when it or the view changes
+            self._pcache_view = view
+        used = set()
         for ri, cid, c, ch, col in self.curves():
-            path = QtGui.QPainterPath()
-            n = max(2, self.width() // 3)
-            for i in range(n + 1):
-                t = self.x0 + (self.x1 - self.x0) * i / n
-                y = self.ty(self.disp(ch, c.evaluate(t)))
-                if i == 0:
-                    path.moveTo(self.tx(t), y)
-                else:
-                    path.lineTo(self.tx(t), y)
+            ck = (ri, cid)
+            used.add(ck)
+            ent = cache.get(ck)
+            if ent is None or ent[0] is not c or ent[1] != c.rev:
+                path = QtGui.QPainterPath()
+                n = max(2, self.width() // 3)
+                for i in range(n + 1):
+                    t = self.x0 + (self.x1 - self.x0) * i / n
+                    y = self.ty(self.disp(ch, c.evaluate(t)))
+                    if i == 0:
+                        path.moveTo(self.tx(t), y)
+                    else:
+                        path.lineTo(self.tx(t), y)
+                kxy = [(self.tx(k.t), self.ty(self.disp(ch, k.v))) for k in c.keys]
+                ent = cache[ck] = (c, c.rev, path, kxy)
+            path, kxy = ent[2], ent[3]
             p.setPen(QtGui.QPen(col, 1.5))
             p.drawPath(path)
             for i, k in enumerate(c.keys):
-                x, y = self.tx(k.t), self.ty(self.disp(ch, k.v))
+                x, y = kxy[i] if i < len(kxy) else (self.tx(k.t), self.ty(self.disp(ch, k.v)))
                 selected = (ri, cid, i) in self.sel_keys
                 if selected:
                     # tangent handles (drag them to edit the slope; broken tangents are drawn in two colours)
@@ -596,6 +609,8 @@ class GraphCanvas(QtWidgets.QWidget):
                 p.setBrush(QtGui.QColor(255, 235, 60) if selected else QtGui.QColor(15, 15, 15))
                 p.drawEllipse(QtCore.QPointF(x, y), 3.2, 3.2)
                 p.setBrush(QtCore.Qt.NoBrush)
+        for ck in [k for k in cache if k not in used]:
+            del cache[ck]
         if self.box:
             p.setPen(QtGui.QPen(QtGui.QColor(120, 200, 255), 1, QtCore.Qt.DashLine))
             p.drawRect(QtCore.QRectF(self.box[0], self.box[1]).normalized())

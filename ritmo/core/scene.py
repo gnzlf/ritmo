@@ -424,9 +424,19 @@ class Scene:
         self.frame = f
 
     # ------------------------------------------------------------- editing
+    def _rig_state(self, r):
+        """Copy of a rig's curves + statics for undo. A rig untouched since its last copy reuses it (a click in a
+        crowd shot must not copy every character's animation); _restore copies it again before using it."""
+        fp = self._fingerprint(r)
+        cached = getattr(r, "_undo_copy", None)
+        if cached is not None and cached[0] == fp:
+            return cached[1]
+        st = ([{k: c.copy() for k, c in lc.items()} for lc in r.layer_curves], dict(r.static), fp)
+        r._undo_copy = (fp, st)
+        return st
+
     def _state(self):
-        return {"rigs": [([{k: c.copy() for k, c in lc.items()} for lc in r.layer_curves], dict(r.static))
-                         for r in self.rigs],
+        return {"rigs": [self._rig_state(r) for r in self.rigs],
                 "sculpt": [{mi: {f: d.copy() for f, d in keys.items()} for mi, keys in r.sculpt.items()} for r in self.rigs],
                 "layers": copy.deepcopy(self.layers), "active": self.active_layer,
                 "sets": copy.deepcopy(self.sets)}
@@ -442,9 +452,13 @@ class Scene:
         self.layers[:] = state["layers"]
         if "sets" in state:
             self.sets[:] = state["sets"]
-        for r, (lcs, static) in zip(self.rigs, state["rigs"]):
-            r.layer_curves = lcs
-            r.static = static
+        for r, st in zip(self.rigs, state["rigs"]):
+            lcs, static = st[0], st[1]
+            if len(st) > 2 and self._fingerprint(r) == st[2]:
+                continue                     # this rig did not change since that state
+            r.layer_curves = [{k: c.copy() for k, c in lc.items()} for lc in lcs]   # stored states stay untouched
+            r.static = dict(static)
+            r._undo_copy = None
         for r, sc in zip(self.rigs, state.get("sculpt", [])):
             r.sculpt = sc
         self.set_active_layer(min(state["active"], len(self.layers)))

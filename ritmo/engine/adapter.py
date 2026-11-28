@@ -205,7 +205,13 @@ class EngineRig:
 
     def snapshot(self):
         V = self.prog.V
-        snap = {"ctrl": {name: V[s:s + 16].reshape(4, 4).copy() for name, s in self.ctrl_slots}, "mesh": [], "joints": {}}
+        if getattr(self, "_ctrl_idx", None) is None:
+            self._ctrl_names = [name for name, s in self.ctrl_slots]
+            self._ctrl_idx = (np.concatenate([np.arange(s, s + 16) for name, s in self.ctrl_slots])
+                              if self.ctrl_slots else np.zeros(0, np.int64))
+        arr = V[self._ctrl_idx].reshape(-1, 4, 4)           # every control world matrix in one array
+        snap = {"ctrl": dict(zip(self._ctrl_names, arr)), "ctrl_arr": arr, "ctrl_names": self._ctrl_names,
+                "mesh": [], "joints": {}}
         snap["nrm"] = []
         for m in self.meshes:
             p64 = np.ascontiguousarray(self.prog.mesh_points(m["src"]), np.float64)

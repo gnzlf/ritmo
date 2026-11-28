@@ -228,15 +228,57 @@ def _curve_shape_points(shape):
     return pts
 
 
+# Maya's default index colours (Drawing Overrides > Color). mayapy has no colour palette loaded, so
+# cmds.colorIndex returns nothing in batch: use the stock palette.
+MAYA_INDEX_COLORS = [
+    None, (0.0, 0.0, 0.0), (0.25, 0.25, 0.25), (0.6, 0.6, 0.6), (0.608, 0.0, 0.157), (0.0, 0.016, 0.376),
+    (0.0, 0.0, 1.0), (0.0, 0.275, 0.098), (0.149, 0.0, 0.263), (0.784, 0.0, 0.784), (0.541, 0.282, 0.2),
+    (0.247, 0.137, 0.122), (0.6, 0.149, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.255, 0.6), (1.0, 1.0, 1.0),
+    (1.0, 1.0, 0.0), (0.388, 0.863, 1.0), (0.263, 1.0, 0.639), (1.0, 0.69, 0.69), (0.894, 0.675, 0.475),
+    (1.0, 1.0, 0.388), (0.0, 0.6, 0.329), (0.631, 0.416, 0.188), (0.62, 0.631, 0.188), (0.408, 0.631, 0.188),
+    (0.188, 0.631, 0.365), (0.188, 0.631, 0.631), (0.188, 0.404, 0.631), (0.435, 0.188, 0.631), (0.631, 0.188, 0.416)]
+
+
+def _index_color(idx):
+    try:
+        c = cmds.colorIndex(idx, q=True)
+        if c:
+            return list(c)
+    except Exception:
+        pass
+    return list(MAYA_INDEX_COLORS[idx]) if 0 < idx < len(MAYA_INDEX_COLORS) else None
+
+
 def _color_of(node):
-    for n in [node] + (cmds.listRelatives(node, parent=True, fullPath=True) or []):
+    """Wireframe colour Maya draws a shape with: its drawing override, else the closest ancestor's
+    (overrides are inherited down the DAG), else its display layer's colour."""
+    chain = [node]
+    p = node
+    while True:
+        pp = cmds.listRelatives(p, parent=True, fullPath=True)
+        if not pp:
+            break
+        p = pp[0]
+        chain.append(p)
+    for n in chain:
         try:
-            if cmds.getAttr(n + ".overrideEnabled"):
-                if cmds.attributeQuery("overrideRGBColors", node=n, exists=True) and cmds.getAttr(n + ".overrideRGBColors"):
-                    return list(cmds.getAttr(n + ".overrideColorRGB")[0])
-                idx = cmds.getAttr(n + ".overrideColor")
+            if not cmds.getAttr(n + ".overrideEnabled"):
+                continue
+            if cmds.attributeQuery("overrideRGBColors", node=n, exists=True) and cmds.getAttr(n + ".overrideRGBColors"):
+                return list(cmds.getAttr(n + ".overrideColorRGB")[0])
+            idx = cmds.getAttr(n + ".overrideColor")
+            if idx > 0:
+                return _index_color(idx)
+        except Exception:
+            pass
+    for n in chain[:2]:
+        try:
+            for lay in cmds.listConnections(n + ".drawOverride", type="displayLayer") or []:
+                if cmds.getAttr(lay + ".overrideRGBColors"):
+                    return list(cmds.getAttr(lay + ".overrideColorRGB")[0])
+                idx = cmds.getAttr(lay + ".color")
                 if idx > 0:
-                    return list(cmds.colorIndex(idx, q=True))
+                    return _index_color(idx)
         except Exception:
             pass
     return None

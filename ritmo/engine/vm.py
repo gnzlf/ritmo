@@ -1976,14 +1976,14 @@ def op_texdeform(V, G, I, D, a):
                 G[go + 3 * i + c] = G[gi + 3 * i + c] + env * W[i] * (V[vs + c] * V[tx + c] + V[vo + c])
 
 
-@njit(cache=True, error_model='numpy')
+@njit(cache=True, parallel=True, error_model='numpy')
 def dm_smooth(P, rp, co, iters, step, pin, dw=0.0):
     """Delta mush smoothing: Laplacian with neighbour weights 1 / length^distanceWeight, iters x step
     (border vertices pinned when pin[i])."""
     nv = P.shape[0]
     S = P.copy(); T = np.empty_like(P)
     for it in range(iters):
-        for i in range(nv):
+        for i in prange(nv):
             k0 = rp[i]; k1 = rp[i + 1]
             if k1 <= k0 or pin[i]:
                 T[i] = S[i]
@@ -2005,13 +2005,13 @@ def dm_smooth(P, rp, co, iters, step, pin, dw=0.0):
     return S
 
 
-@njit(cache=True, error_model='numpy')
+@njit(cache=True, parallel=True, error_model='numpy')
 def dm_frames(S, rp, co):
     """Per-vertex tangent frame of the smoothed mesh: rows tangent, bitangent, normal (normal from the
     one-ring fan, tangent towards the first neighbour)."""
     nv = S.shape[0]
     F = np.zeros((nv, 3, 3))
-    for i in range(nv):
+    for i in prange(nv):
         k0 = rp[i]; k1 = rp[i + 1]
         if k1 - k0 < 2:
             F[i, 0, 0] = 1.0; F[i, 1, 1] = 1.0; F[i, 2, 2] = 1.0
@@ -2045,7 +2045,7 @@ def dm_frames(S, rp, co):
     return F
 
 
-@njit(cache=True, error_model='numpy')
+@njit(cache=True, parallel=True, error_model='numpy')
 def op_deltamush(V, G, I, D, a):
     """Maya deltaMush: smooth the deformed mesh, then add back the rest-pose detail (stored in the smoothed
     rest frames) in the deformed frames. weights / envelope blend with the input."""
@@ -2055,7 +2055,7 @@ def op_deltamush(V, G, I, D, a):
     P = np.empty((nv, 3))
     for i in range(nv):
         P[i, 0] = G[gi + 3 * i]; P[i, 1] = G[gi + 3 * i + 1]; P[i, 2] = G[gi + 3 * i + 2]
-    rp = I[rpo: rpo + nv + 1].copy(); co = I[coo: coo + ncol].copy()
+    rp = I[rpo: rpo + nv + 1]; co = I[coo: coo + ncol]
     pin = np.zeros(nv, np.bool_)
     if pino >= 0:
         for i in range(nv):
@@ -2071,7 +2071,7 @@ def op_deltamush(V, G, I, D, a):
             W[i] *= D[wo + i]
     S = dm_smooth(P, rp, co, iters, step, pin, dw)
     F = dm_frames(S, rp, co)
-    for i in range(nv):
+    for i in prange(nv):
         w = W[i] * env
         for c in range(3):
             q = S[i, c] + disp * (D[do + 3 * i] * F[i, 0, c] + D[do + 3 * i + 1] * F[i, 1, c] + D[do + 3 * i + 2] * F[i, 2, c])

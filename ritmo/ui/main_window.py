@@ -365,6 +365,14 @@ class MainWindow(QtWidgets.QMainWindow):
         if done:
             self.cache_timer.stop()
             self.viewport.update()
+            # undo copies of every rig made while idle, so the first click on a control does not stall
+            QtCore.QTimer.singleShot(0, self._prewarm_undo)
+
+    def _prewarm_undo(self):
+        if self.viewport.drag or self.playing:
+            return
+        for r in self.scene.rigs:
+            self.scene._rig_state(r)
 
     # ----------------------------------------------------------------- time
     def _range_changed(self):

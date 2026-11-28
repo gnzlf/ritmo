@@ -143,7 +143,9 @@ def compute_normals(pts, tris):
 
 
 _IDENT = np.identity(4)
+MAYA_CURVE_DEFAULT = [0.0, 0.016, 0.376]    # Maya draws curves without a colour override in dark blue
 _IDENT.setflags(write=False)
+_IDENT_ROW = np.identity(4, dtype=np.float32).reshape(1, 16)
 
 class Camera:
     def __init__(self):
@@ -402,7 +404,7 @@ class Viewport(QOpenGLWidget):
                         if len(pts) < 2:
                             continue
                         first = len(curve_data)
-                        col = shp.get("color") or [1.0, 1.0, 0.2]
+                        col = shp.get("color") or MAYA_CURVE_DEFAULT
                         for p in pts:
                             curve_data.append([p[0], p[1], p[2]] + list(col))
                         self.curve_draws.append((ri, n, first, len(pts), col))
@@ -441,7 +443,7 @@ class Viewport(QOpenGLWidget):
                     if len(pts) < 2:
                         continue
                     first = len(curve_data)
-                    col = shp.get("color") or [1.0, 1.0, 0.2]
+                    col = shp.get("color") or MAYA_CURVE_DEFAULT
                     for p in pts:
                         curve_data.append([p[0], p[1], p[2]] + list(col))
                     self.curve_draws.append((ri, n, first, len(pts), col))
@@ -637,41 +639,68 @@ class Viewport(QOpenGLWidget):
         self._pal_key, self._pal_bases = key, bases
         return bases
 
-    def _upload_palettes_now(self, snaps):
-        mats = []
-        bases = {}
+    def _palette_layout(self, snaps):
+        """Where every mesh's matrices live in the palette buffer. Built once per mesh list: set objects that
+        never move keep a constant identity row, so a frame only rewrites what changes."""
+        sets = self.app.scene.sets
+        key = (id(self.mesh_gpu), len(self.mesh_gpu), tuple(len(st.get("overrides", {})) for st in sets),
+               tuple(len(snaps[g["ri"]]["mesh"][g["mi"]]) if not g.get("static") and not g.get("dynamic") else 0
+                     for g in self.mesh_gpu if not g.get("static")))
+        lay = getattr(self, "_pal_layout", None)
+        if lay is not None and lay["key"] == key:
+            return lay
+        bases = {}; rows = []; var_static = []; rig_pal = []; dyn = []
         base = 0
         for g in self.mesh_gpu:
             if g.get("static"):
                 bases[(g["ri"], g["mi"], g.get("set"))] = base
-                mats.append(self.set_matrix(g).astype(np.float32).reshape(-1, 16))
+                ov = sets[g["set"]].get("overrides", {}).get(g["path"]) if g["set"] < len(sets) else None
+                if ov or g.get("anim") is not None:
+                    var_static.append((base, g))
+                rows.append(_IDENT_ROW)
                 base += 1
                 continue
-            pal = snaps[g["ri"]]["mesh"][g["mi"]]
-            if g.get("dynamic"):
-                pal = np.identity(4, dtype=np.float32)[None]
-                pts = snaps[g["ri"]]["mesh"][g["mi"]]
-                if g["last"] is not pts:
-                    nrm = snaps[g["ri"]]["nrm"][g["mi"]]
-                    if g.get("remap") is not None:
-                        pts = np.ascontiguousarray(pts[g["remap"]])
-                        nrm = np.ascontiguousarray(nrm[g["remap"]])
-                    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, g["dvbo"])
-                    gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, pts.nbytes, np.ascontiguousarray(pts))
-                    gl.glBufferSubData(gl.GL_ARRAY_BUFFER, pts.nbytes, nrm.nbytes, nrm)
-                    g["last"] = snaps[g["ri"]]["mesh"][g["mi"]]
             bases[(g["ri"], g["mi"], None)] = base
-            mats.append(pal.reshape(-1, 16))
-            base += len(pal)
-        if not mats:
-            return bases
-        data = np.ascontiguousarray(np.vstack(mats), np.float32)
+            if g.get("dynamic"):
+                dyn.append(g)
+                rows.append(_IDENT_ROW)
+                base += 1
+            else:
+                n = len(snaps[g["ri"]]["mesh"][g["mi"]])
+                rig_pal.append((base, n, g))
+                rows.append(np.zeros((n, 16), np.float32))
+                base += n
+        lay = {"key": key, "bases": bases, "data": np.ascontiguousarray(np.vstack(rows), np.float32) if rows else None,
+               "var_static": var_static, "rig_pal": rig_pal, "dyn": dyn}
+        self._pal_layout = lay
+        return lay
+
+    def _upload_palettes_now(self, snaps):
+        lay = self._palette_layout(snaps)
+        data = lay["data"]
+        for row, g in lay["var_static"]:
+            data[row] = self.set_matrix(g).astype(np.float32).reshape(16)
+        for row, n, g in lay["rig_pal"]:
+            data[row:row + n] = np.asarray(snaps[g["ri"]]["mesh"][g["mi"]], np.float32).reshape(-1, 16)
+        for g in lay["dyn"]:
+            pts = snaps[g["ri"]]["mesh"][g["mi"]]
+            if g["last"] is not pts:
+                nrm = snaps[g["ri"]]["nrm"][g["mi"]]
+                if g.get("remap") is not None:
+                    pts = np.ascontiguousarray(pts[g["remap"]])
+                    nrm = np.ascontiguousarray(nrm[g["remap"]])
+                buf = np.concatenate([np.asarray(pts, np.float32).reshape(-1), np.asarray(nrm, np.float32).reshape(-1)])
+                gl.glBindBuffer(gl.GL_ARRAY_BUFFER, g["dvbo"])
+                gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, buf.nbytes, buf)      # points then normals, one call
+                g["last"] = snaps[g["ri"]]["mesh"][g["mi"]]
+        if data is None:
+            return lay["bases"]
         gl.glBindBuffer(gl.GL_TEXTURE_BUFFER, self.pal_buf)
         gl.glBufferData(gl.GL_TEXTURE_BUFFER, data.nbytes, data, gl.GL_STREAM_DRAW)
         gl.glActiveTexture(gl.GL_TEXTURE0)
         gl.glBindTexture(gl.GL_TEXTURE_BUFFER, self.pal_tex)
         gl.glTexBuffer(gl.GL_TEXTURE_BUFFER, gl.GL_RGBA32F, self.pal_buf)
-        return bases
+        return lay["bases"]
 
     def _draw_meshes(self, snaps, vp, color=None, alpha=1.0, pick=False, mode=None):
         if not self.mesh_gpu:
@@ -714,15 +743,22 @@ class Viewport(QOpenGLWidget):
             gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"], g.get("set"))])
             gl.glBindVertexArray(g["vao"])
             if g.get("groups") and color is None and mode == 0:
-                for first, count, mat, tile in g["groups"]:
-                    md = g["materials"][mat] if mat < len(g["materials"]) else {}
-                    c = md.get("color") or g["color"]
-                    tid = self.textures.for_material(md, tile, g["base_dirs"]) if self.show_textures else 0
-                    # Maya VP2 shades physically based materials (standardSurface) much darker than lambert/blinn
-                    pbr = bool(md.get("pbr"))
+                dl = g.get("_dl")
+                if dl is None or dl[0] != self.show_textures:
+                    # draw list built once: (first, count, uniform state) per material group
+                    items = []
+                    for first, count, mat, tile in g["groups"]:
+                        md = g["materials"][mat] if mat < len(g["materials"]) else {}
+                        c = md.get("color") or g["color"]
+                        tid = self.textures.for_material(md, tile, g["base_dirs"]) if self.show_textures else 0
+                        # Maya VP2 shades physically based materials (standardSurface) much darker than lambert/blinn
+                        pbr = bool(md.get("pbr"))
+                        items.append((first, count, (1 if tid else 0, float(md.get("weight", 1.0) or 1.0), pbr, tid,
+                                                     tile if tid else 0, c[0], c[1], c[2])))
+                    dl = g["_dl"] = (self.show_textures, items)
+                for first, count, st in dl[1]:
                     # uniforms only when they change: hundreds of material groups per frame in a crowd shot
-                    st = (1 if tid else 0, float(md.get("weight", 1.0) or 1.0), pbr, tid, tile if tid else 0,
-                          c[0], c[1], c[2])
+                    pbr = st[2]; tid = st[3]; tile = st[4]; c = st[5:]
                     if st != cur:
                         if st[0] != cur[0]:
                             gl.glUniform1i(self._uloc(p, "useTex"), st[0])
@@ -823,10 +859,13 @@ class Viewport(QOpenGLWidget):
         self._draw_overlay(t0)
 
     def _scene_bounds(self, snaps):
-        key = (self.app.scene.frame, len(snaps), tuple(r.visible for r in self.app.scene.rigs)) if self.drag is not None \
-            else id(snaps)
-        if self._bounds[0] == key or (self.drag is not None and self._bounds[1] is not None):
+        # grid size / shadow frustum: the scene extent, refreshed at most once a second (scrubbing and
+        # dragging must not scan every mesh on every frame)
+        key = (len(snaps), tuple(r.visible for r in self.app.scene.rigs))
+        now = time.perf_counter()
+        if self._bounds[1] is not None and self._bounds[0] == key and now - getattr(self, "_bounds_t", 0.0) < 1.0:
             return self._bounds[1]
+        self._bounds_t = now
         lo = np.full(3, np.inf); hi = np.full(3, -np.inf)
         for ri, sn in enumerate(snaps):
             if not self.app.scene.rigs[ri].visible:
@@ -898,10 +937,12 @@ class Viewport(QOpenGLWidget):
                                      np.c_[self._cb_pts[pts], np.ones(len(pts))])
             self._cb_W = np.zeros((len(self._cb_pts), 3), np.float32)
             self._cb_src = {}
+            self._cb_map = {}
             self._cb_data_key = None
+            self._cb_ranges = None
         if not len(self._cb_owner):
             return
-        changed = False
+        changed = []
         ident = np.identity(4)
         for ri, (ks, names, pts, local, Ph) in self._cb_rigs.items():
             if ri >= len(snaps):
@@ -909,14 +950,38 @@ class Viewport(QOpenGLWidget):
             ctrl = snaps[ri]["ctrl"]
             if self._cb_src.get(ri) is ctrl:
                 continue
-            mats = np.stack([ctrl.get(nm, ident) for nm in names]) if names else np.zeros((0, 4, 4))
+            arr = snaps[ri].get("ctrl_arr")
+            if arr is not None:            # engine rigs: one gather instead of a dict lookup per control
+                cn = snaps[ri]["ctrl_names"]
+                mp = self._cb_map.get(ri)
+                if mp is None or mp[0] is not cn:
+                    pos = {n: i for i, n in enumerate(cn)}
+                    mp = self._cb_map[ri] = (cn, np.asarray([pos.get(nm, len(cn)) for nm in names], np.int64))
+                mats = np.concatenate([arr, ident[None]])[mp[1]]
+            else:
+                mats = np.stack([ctrl.get(nm, ident) for nm in names]) if names else np.zeros((0, 4, 4))
             self._cb_W[pts] = np.einsum("ni,nij->nj", Ph, mats[local])[:, :3]
             self._cb_src[ri] = ctrl
-            changed = True
+            changed.append(ri)
         sel = self.app.selection
         vis = tuple(r.visible for r in self.app.scene.rigs)
         key = (tuple(sel), vis)
-        if changed or key != self._cb_data_key:
+        if not hasattr(self, "cb_vao"):
+            self.cb_vao = gl.glGenVertexArrays(1)
+            self.cb_vbo = gl.glGenBuffers(1)
+        ranges = getattr(self, "_cb_ranges", None)
+        if key == self._cb_data_key and changed and ranges is not None and all(ri in ranges for ri in changed):
+            # only the rigs that moved: rewrite their slice of the control buffer
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.cb_vbo)
+            for ri in changed:
+                a0, a1 = ranges[ri]
+                if a1 <= a0:
+                    continue
+                self._cb_data[a0:a1, :3] = self._cb_W[self._cb_idx[a0:a1]]
+                part = np.ascontiguousarray(self._cb_data[a0:a1])
+                gl.glBufferSubData(gl.GL_ARRAY_BUFFER, a0 * 24, part.nbytes, part)
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
+        elif changed or key != self._cb_data_key:
             cols = self._cb_col.copy()
             if sel:
                 K = len(self.curve_draws)
@@ -934,10 +999,31 @@ class Viewport(QOpenGLWidget):
             idx = self._cb_seg[keep]
             self._cb_data = np.ascontiguousarray(np.hstack([self._cb_W[idx], cols[idx]]), np.float32)
             self._cb_data_key = key
+            self._cb_idx = idx
+            # contiguous slice of the buffer per rig (curves are listed rig by rig)
+            vri = self._cb_ri[self._cb_owner[idx]] if len(idx) else np.zeros(0, np.int64)
+            ranges = {}
+            for ri in self._cb_rigs:
+                where = np.nonzero(vri == ri)[0]
+                if len(where) and where[-1] - where[0] + 1 == len(where):
+                    ranges[ri] = (int(where[0]), int(where[-1]) + 1)
+                elif not len(where):
+                    ranges[ri] = (0, 0)
+            self._cb_ranges = ranges
+            if len(self._cb_data):
+                self._upload(self.cb_vao, self.cb_vbo, self._cb_data, [(0, 3), (1, 3)])
+        if not len(self._cb_data):
+            return
         gl.glUseProgram(self.line_prog)
         gl.glLineWidth(2.0)
         gl.glDisable(gl.GL_DEPTH_TEST)
-        self._draw_dyn(self._cb_data, gl.GL_LINES, (1, 1, 1, 1), vertex_color=True)
+        p = self.line_prog
+        self._set_mat(p, "model", _IDENT)
+        gl.glUniform1i(self._uloc(p, "useVertexColor"), 1)
+        gl.glUniform4f(self._uloc(p, "color"), 1, 1, 1, 1)
+        gl.glBindVertexArray(self.cb_vao)
+        gl.glDrawArrays(gl.GL_LINES, 0, len(self._cb_data))
+        gl.glBindVertexArray(0)
         gl.glLineWidth(1.0)
         gl.glEnable(gl.GL_DEPTH_TEST)
 
@@ -1393,7 +1479,7 @@ class Viewport(QOpenGLWidget):
         scene = self.app.scene
         f = int(round(scene.frame))
         st = self.stroke
-        snaps = scene.evaluate(f)
+        snaps = scene.snapshot(f)          # cached frame; only the rigs the brush touches are re-evaluated
         VP = self.view_proj()
         iVP = np.linalg.inv(VP)
         W, H = max(1, self.width()), max(1, self.height())
@@ -1412,7 +1498,7 @@ class Viewport(QOpenGLWidget):
         for ri, inst in enumerate(scene.rigs):
             if not inst.visible:
                 continue
-            raw = inst.rig.snapshot()["mesh"]          # deformed, without the sculpt layer (frames)
+            raw = None                                 # deformed, without the sculpt layer (frames)
             for mi, m in enumerate(inst.rig.meshes):
                 g = next((x for x in self.mesh_gpu if not x.get("static") and x.get("ri") == ri and x.get("mi") == mi), None)
                 if g is not None and not self._rig_mesh_visible(g):
@@ -1472,6 +1558,9 @@ class Viewport(QOpenGLWidget):
                 else:
                     continue
                 full = np.zeros((m["n"], 3)); full[idx] = dW
+                if raw is None:
+                    inst.apply(f, scene.pending_for(ri), True)
+                    raw = inst.rig.snapshot()["mesh"]
                 P0 = np.asarray(raw[mi], float)
                 keys[f] += to_local(topo, P0, full)
                 changed.add(ri)
@@ -1571,8 +1660,14 @@ class Viewport(QOpenGLWidget):
         self.update()
 
     def _begin_drag_controls(self, axis, pos):
-        # rig node state may belong to another frame (background caching): re-evaluate live
-        self.snaps = self.app.scene.evaluate()
+        # rig node state may belong to another frame (background caching): re-evaluate the selected rigs live,
+        # the rest of the shot comes from the cache (a crowd shot must not stall the first drag event)
+        scene = self.app.scene
+        sel_ris = sorted({ri for ri, _n in self.app.selection})
+        snaps = list(scene.snapshot(scene.frame))
+        for ri, sn in scene._eval_rigs(scene.frame, sel_ris, True, True).items():
+            snaps[ri] = sn
+        self.snaps = snaps
         gf = self.gizmo_frame()
         self.app.scene.checkpoint()
         items = []
