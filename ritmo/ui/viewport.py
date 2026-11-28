@@ -180,6 +180,10 @@ class Viewport(QOpenGLWidget):
         self.pick_targets = []    # id-1 -> (ri, node)
         self.tool = "rotate"      # select / translate / rotate / scale
         self.show_sets = True
+        self.brush = {"type": "push", "radius": 60.0, "strength": 0.35}   # sculpt tool
+        self.stroke = None
+        self.brush_pos = None
+        self.select_visible = False    # Rumba: box selection only picks controls that are not hidden by meshes
         self.maya_lighting = False     # Shading > Maya default lighting (light from the camera, like a playblast)
         self.maya_gain = 1.0
         self.space = "world"
@@ -995,6 +999,58 @@ class Viewport(QOpenGLWidget):
             return (ri, n.name), pid
         return None, 0
 
+    def mesh_depth(self):
+        """Window-space depth (0..1, row 0 = top) of the meshes only, for 'select visible'."""
+        if not self.mesh_gpu or not self.snaps:
+            return None
+        self.pick_mesh(QtCore.QPointF(0, 0))           # draws the meshes into the pick FBO (colour + depth)
+        self.makeCurrent()
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.pick_fbo[0])
+        w, h = self.pick_fbo[1]
+        d = gl.glReadPixels(0, 0, w, h, gl.GL_DEPTH_COMPONENT, gl.GL_FLOAT)
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
+        self.doneCurrent()
+        return np.frombuffer(d, np.float32).reshape(h, w)[::-1]
+
+    def _visible_controls(self, cands, rect):
+        """Controls (ri, name) with at least one curve point inside rect and in front of the meshes."""
+        depth = self.mesh_depth()
+        if depth is None:
+            return cands
+        dpr = self.devicePixelRatioF()
+        H, W = depth.shape
+        VP = self.view_proj()
+        keep = []
+        byname = {(ri, n.name): n for ri, n in self.pick_targets}
+        for key in cands:
+            n = byname.get(key)
+            m = self.snaps[key[0]]["ctrl"].get(key[1]) if n is not None else None
+            if m is None:
+                continue
+            ok = False
+            for shp in n.shapes:
+                pts = np.asarray(shp["points"], float)
+                wp = np.hstack([pts, np.ones((len(pts), 1))]) @ m
+                clip = wp @ VP
+                w_ = clip[:, 3]
+                front = w_ > 1e-6
+                ndc = clip[front, :3] / w_[front, None]
+                sx = (ndc[:, 0] * 0.5 + 0.5) * self.width()
+                sy = (1 - (ndc[:, 1] * 0.5 + 0.5)) * self.height()
+                z = ndc[:, 2] * 0.5 + 0.5
+                for x, y, zz in zip(sx, sy, z):
+                    if not rect.contains(QtCore.QPointF(x, y)):
+                        continue
+                    px, py = int(x * dpr), int(y * dpr)
+                    if 0 <= px < W and 0 <= py < H and zz <= depth[py, px] + 2e-4:
+                        ok = True
+                        break
+                if ok:
+                    break
+            if ok:
+                keep.append(key)
+        return keep
+
     # ------------------------------------------------------------------ overlay
     def _draw_overlay(self, t0):
         if self.scene_cam is not None and not getattr(self, "hide_overlay", False):
@@ -1020,6 +1076,13 @@ class Viewport(QOpenGLWidget):
         painter.drawText(12, self.height() - 12, "%s (%s)   Alt+LMB orbit · Alt+MMB pan · Alt+RMB zoom · F frame · Ctrl+Shift+click: space" % (
             {"translate": "move", "scale": "scale", "rotate": "rotate", "select": "select"}.get(self.tool, self.tool),
             {"local": "object"}.get(self.space, self.space)))
+        if self.tool == "sculpt" and self.brush_pos is not None:
+            r = self.brush["radius"]
+            col = {"push": QtGui.QColor(255, 170, 60), "inflate": QtGui.QColor(255, 120, 200), "smooth": QtGui.QColor(120, 220, 255),
+                   "grab": QtGui.QColor(140, 255, 140), "erase": QtGui.QColor(230, 230, 230)}.get(self.brush["type"], QtGui.QColor(255, 255, 255))
+            painter.setPen(QtGui.QPen(col, 1.5)); painter.setBrush(QtCore.Qt.NoBrush)
+            painter.drawEllipse(self.brush_pos, r, r)
+            painter.drawText(self.brush_pos + QtCore.QPointF(r * 0.72, -r * 0.72), "%s %.2f" % (self.brush["type"], self.brush["strength"]))
         if self.marquee:
             a, b = self.marquee
             painter.setPen(QtGui.QPen(QtGui.QColor(120, 200, 255), 1, QtCore.Qt.DashLine))
@@ -1032,6 +1095,9 @@ class Viewport(QOpenGLWidget):
         mods = e.modifiers()
         if (mods & QtCore.Qt.ControlModifier) and (mods & QtCore.Qt.ShiftModifier):
             self.markingMenu.emit(e.globalPosition().toPoint())
+            return
+        if self.tool == "sculpt" and e.button() == QtCore.Qt.LeftButton and not (mods & QtCore.Qt.AltModifier):
+            self._sculpt_begin(e.position(), bool(mods & QtCore.Qt.ControlModifier))
             return
         alt = e.modifiers() & QtCore.Qt.AltModifier
         if alt:
@@ -1069,6 +1135,13 @@ class Viewport(QOpenGLWidget):
                 self.cam.dist = max(0.5, self.cam.dist * (1 - (d.x() - d.y()) * 0.005))
             self.update()
             return
+        if self.tool == "sculpt":
+            self.brush_pos = pos
+            if self.stroke is not None and (btn & QtCore.Qt.LeftButton):
+                self._sculpt_apply(pos)
+            else:
+                self.update()
+            return
         if self.drag:
             self._update_drag(pos)
             return
@@ -1083,6 +1156,11 @@ class Viewport(QOpenGLWidget):
                 self.update()
 
     def mouseReleaseEvent(self, e):
+        if self.stroke is not None:
+            self.stroke = None
+            self.poseEdited.emit(True)
+            self.update()
+            return
         if self.drag:
             self._end_drag()
             return
@@ -1111,8 +1189,112 @@ class Viewport(QOpenGLWidget):
                     sp, ok = self.project(m[3:4, :3])
                     if ok[0] and rect.contains(QtCore.QPointF(sp[0, 0], sp[0, 1])):
                         hits.append((ri, n.name))
+                if self.select_visible:
+                    # Rumba "select visible": also catch controls whose curve (not pivot) is in the box
+                    allc = [(ri, n.name) for ri, n in self.pick_targets]
+                    hits = self._visible_controls(allc, rect)
                 self.app.select(hits, mods)
             self.update()
+
+    # ------------------------------------------------------------------ sculpt layer
+    def _sculpt_begin(self, pos, invert):
+        if not self.app.scene.rigs:
+            return
+        self.app.scene.checkpoint()
+        self.stroke = {"last": pos, "invert": invert, "depth": self.mesh_depth()}
+        self._sculpt_apply(pos)
+
+    def _sculpt_apply(self, pos):
+        from ..core.sculpt import interp, to_local
+        scene = self.app.scene
+        f = int(round(scene.frame))
+        st = self.stroke
+        snaps = scene.evaluate(f)
+        VP = self.view_proj()
+        iVP = np.linalg.inv(VP)
+        W, H = max(1, self.width()), max(1, self.height())
+        dpr = self.devicePixelRatioF()
+        depth = st["depth"]
+        R = float(self.brush["radius"])
+        typ = self.brush["type"]
+        s = float(self.brush["strength"]) * (-1.0 if st["invert"] else 1.0)
+        # brush size in world units at the target distance (for push / inflate step size)
+        tan_half = 1.0 / max(abs(float(self.cam.proj(W / H)[1, 1])), 1e-6)
+        eye = np.asarray(self.cam.eye(), float)
+        dmouse = np.array([pos.x() - st["last"].x(), pos.y() - st["last"].y()])
+        st["last"] = pos
+        px, py = pos.x(), pos.y()
+        changed = False
+        for ri, inst in enumerate(scene.rigs):
+            if not inst.visible:
+                continue
+            raw = inst.rig.snapshot()["mesh"]          # deformed, without the sculpt layer (frames)
+            for mi, m in enumerate(inst.rig.meshes):
+                g = next((x for x in self.mesh_gpu if not x.get("static") and x.get("ri") == ri and x.get("mi") == mi), None)
+                if g is not None and not self._rig_mesh_visible(g):
+                    continue
+                P = np.asarray(snaps[ri]["mesh"][mi], float)
+                if P.ndim != 2 or len(P) != m["n"]:
+                    continue
+                hom = np.c_[P, np.ones(len(P))] @ VP
+                front = hom[:, 3] > 1e-6
+                ndc = np.zeros((len(P), 3))
+                ndc[front] = hom[front, :3] / hom[front, 3:4]
+                sx = (ndc[:, 0] * 0.5 + 0.5) * W
+                sy = (1 - (ndc[:, 1] * 0.5 + 0.5)) * H
+                d2 = (sx - px) ** 2 + (sy - py) ** 2
+                sel = front & (d2 < R * R)
+                if not sel.any():
+                    continue
+                if depth is not None:
+                    ix = np.clip((sx[sel] * dpr).astype(int), 0, depth.shape[1] - 1)
+                    iy = np.clip((sy[sel] * dpr).astype(int), 0, depth.shape[0] - 1)
+                    z = ndc[sel, 2] * 0.5 + 0.5
+                    vis = z <= depth[iy, ix] + 2e-3
+                    idx = np.nonzero(sel)[0][vis]
+                else:
+                    idx = np.nonzero(sel)[0]
+                if len(idx) == 0:
+                    continue
+                w = (1.0 - d2[idx] / (R * R)) ** 2
+                world_px = 2.0 * float(np.linalg.norm(P[idx] - eye, axis=1).mean()) * tan_half / H
+                topo = inst.topo(mi)
+                keys = inst.sculpt.setdefault(mi, {})
+                if f not in keys:
+                    cur = interp(keys, f)
+                    keys[f] = cur.copy() if cur is not None else np.zeros((m["n"], 3))
+                if typ == "erase":
+                    keys[f][idx] *= (1.0 - np.clip(abs(s) * w, 0, 1))[:, None]
+                    changed = True
+                    continue
+                N = topo.normals(P)
+                if typ == "push":
+                    avg = (N[idx] * w[:, None]).sum(0); avg /= max(np.linalg.norm(avg), 1e-12)
+                    dW = np.outer(w, avg) * s * world_px * R * 0.08
+                elif typ == "inflate":
+                    dW = N[idx] * (w * s * world_px * R * 0.08)[:, None]
+                elif typ == "smooth":
+                    M = topo.ring_mean(P)
+                    dW = (M[idx] - P[idx]) * np.clip(abs(s) * w * 1.5, 0, 1)[:, None]
+                elif typ == "grab":
+                    # move along the view plane at each vertex depth, following the mouse
+                    a = np.c_[ndc[idx, 0], ndc[idx, 1], ndc[idx, 2], np.ones(len(idx))]
+                    b = a.copy()
+                    b[:, 0] += dmouse[0] / W * 2.0
+                    b[:, 1] -= dmouse[1] / H * 2.0
+                    wa = a @ iVP; wb = b @ iVP
+                    wa = wa[:, :3] / wa[:, 3:4]; wb = wb[:, :3] / wb[:, 3:4]
+                    dW = (wb - wa) * w[:, None]
+                else:
+                    continue
+                full = np.zeros((m["n"], 3)); full[idx] = dW
+                P0 = np.asarray(raw[mi], float)
+                keys[f] += to_local(topo, P0, full)
+                changed = True
+        if changed:
+            scene.invalidate([f])
+            self.poseEdited.emit(False)
+        self.update()
 
     def _persp_from_scene_cam(self):
         sc = self.scene_cam

@@ -59,26 +59,63 @@ def controls():
         for d in cmds.listConnections(crv + ".output", s=False, d=True, plugs=False, skipConversionNodes=True) or []:
             # animated transforms count as controls only inside a referenced rig: animated scene props
             # (and cameras) are exported as geometry / cameras instead
+            if cmds.objectType(d, isAType="constraint") or cmds.nodeType(d) in ("ikHandle", "ikEffector"):
+                continue          # constraints are transforms with keyed weights, not controls
             if cmds.objectType(d, isAType="transform") and cmds.referenceQuery(d, isNodeReferenced=True):
                 if not cmds.listRelatives(d, shapes=True, type=("mesh", "camera")):
                     out.add(cmds.ls(d, long=True)[0])
     return sorted(out)
 
 
+_NS_REF = None
+
+
+def _ns_ref_map():
+    """namespace -> reference node (for nodes Maya does not report as referenced but that live in a
+    reference's namespace, e.g. brought in through another file)."""
+    global _NS_REF
+    if _NS_REF is None:
+        _NS_REF = {}
+        for rn in cmds.ls(type="reference") or []:
+            try:
+                if cmds.referenceQuery(rn, isLoaded=True):
+                    _NS_REF[cmds.referenceQuery(rn, namespace=True).lstrip(":")] = rn
+            except RuntimeError:
+                pass
+    return _NS_REF
+
+
+def _owner_ref(shape):
+    """Reference a shape belongs to. Shapes deformed in the shot are local copies ('...ShapeDeformed',
+    no namespace): their transform still belongs to the reference."""
+    r = _ref_node(shape)
+    if r is None:
+        par = cmds.listRelatives(shape, parent=True, fullPath=True)
+        if par:
+            r = _ref_node(par[0])
+    return r
+
+
 def _ref_node(node):
     try:
         if cmds.referenceQuery(node, isNodeReferenced=True):
-            return cmds.referenceQuery(node, referenceNode=True, topReference=True)
+            return cmds.referenceQuery(node, referenceNode=True)     # the closest reference (nested references count)
     except RuntimeError:
         pass
+    ns = node.split("|")[-1].rpartition(":")[0]
+    m = _ns_ref_map()
+    while ns:
+        if ns in m:
+            return m[ns]
+        ns = ns.rpartition(":")[0]
     return None
 
 
 def references():
     """Loaded file references: [{path, namespace, refNode, isRig}] (rig = it contains control curves)."""
     rig_refs = set()
-    for c in cmds.ls(type="nurbsCurve") or []:
-        rn = _ref_node(c)
+    for c in cmds.ls(type="nurbsCurve", long=True) or []:
+        rn = _owner_ref(c)
         if rn:
             rig_refs.add(rn)
     out = []
@@ -153,7 +190,7 @@ def export_sets(out_dir, start, end):
             continue
         roots = set()
         for m in cmds.ls(type="mesh", long=True, noIntermediate=True) or []:
-            if _ref_node(m) != r["refNode"]:
+            if _owner_ref(m) != r["refNode"]:
                 continue
             xf = cmds.listRelatives(m, parent=True, fullPath=True)[0]
             roots.add(xf.split("|")[1] if xf.count("|") >= 1 else xf)
@@ -174,7 +211,7 @@ def export_props(path, start, end):
     rig_refs = {r["refNode"] for r in references()}
     roots = set()
     for m in cmds.ls(type="mesh", long=True, noIntermediate=True) or []:
-        if _ref_node(m) in rig_refs:
+        if _owner_ref(m) in rig_refs:
             continue
         xf = cmds.listRelatives(m, parent=True, fullPath=True)[0]
         # highest ancestor that is still outside the rigs (a prop parented to a rig control stops at the prop)
@@ -230,14 +267,17 @@ def export_animation(path):
             r["rigName"] = _split(top)[1]
         for attr in cmds.listAttr(node, keyable=True, scalar=True) or []:
             plug = node + "." + attr
-            crvs = cmds.listConnections(plug, s=True, d=False, type="animCurve", skipConversionNodes=True) or []
             cid = "%s.%s" % (name, attr)
-            if crvs and cmds.objectType(crvs[0]).startswith("animCurveT"):
-                r["curves"][cid] = anim_curve_dict(crvs[0], True)
-            elif not cmds.listConnections(plug, s=True, d=False):
-                v = _plug_value(node, attr)
-                if v is not None:
-                    r["static"][cid] = v
+            try:
+                crvs = cmds.listConnections(plug, s=True, d=False, type="animCurve", skipConversionNodes=True) or []
+                if crvs and cmds.objectType(crvs[0]).startswith("animCurveT"):
+                    r["curves"][cid] = anim_curve_dict(crvs[0], True)
+                elif not cmds.listConnections(plug, s=True, d=False):
+                    v = _plug_value(node, attr)
+                    if v is not None:
+                        r["static"][cid] = v
+            except Exception as e:        # multi / odd attributes: skip them, never lose the shot
+                print("skip", plug, e)
         if cmds.attributeQuery("rotateOrder", node=node, exists=True):
             ro = cmds.getAttr(node + ".rotateOrder")
             if ro:
@@ -323,7 +363,11 @@ def export_rig_file(rig_file, out):
     import ritmo_export
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     cmds.file(rig_file, open=True, force=True, prompt=False, ignoreVersion=True)
-    roots = [r for r in cmds.ls(assemblies=True) if r not in DEFAULT_CAMS]
+    # nodes from references inside this file (a layout referencing characters) are exported on their own
+    roots = [r for r in cmds.ls(assemblies=True) if r not in DEFAULT_CAMS
+             and not cmds.referenceQuery(r, isNodeReferenced=True)]
+    if not roots:
+        raise RuntimeError("nothing of its own to export in %s" % rig_file)
     data = ritmo_export.export_rig(roots, out)
     return {"rig": out, "name": data.get("name"), "controls": sum(1 for n in data["nodes"] if n.get("isControl"))}
 

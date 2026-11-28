@@ -166,6 +166,17 @@ Flujo de depuración:
 - **Graph editor**: lista de objetos y canales a la izquierda (X rojo, Y verde, Z azul), barra con *Stats* (frame / valor editables) y tangentes (Auto, Spline, Clamped, Linear, Flat, Stepped, Break, Unify). LMB selecciona o hace caja (Shift alterna, Ctrl quita), MMB arrastra las keys (Shift restringe el eje), R + MMB escala keys, I + MMB inserta una key, A encuadra todo, F la selección, Alt+MMB/Alt+RMB pan/zoom, clic derecho con menú. Atajos de Rumba: Shift+A/S/C/L/F/P para tangentes, Shift+B/U break/unify.
 - **Timeline**: Insert añade un frame en el frame actual y Shift+Insert lo quita (desplaza las keys de la selección, o de todo si no hay selección).
 
+## Capas de sculpt y de dinámica, selección y librería (Rumba)
+
+- **Sculpt layer** (pestaña *Sculpt* o herramienta pincel en la caja de herramientas): pinceles Push/Pull (Ctrl invierte), Inflate, Smooth, Grab y Erase sobre el personaje deformado, con radio en píxeles (`[` `]`), fuerza y solo sobre vértices visibles. Cada pincelada se guarda como key en el frame actual, en el espacio local de la superficie (sigue al personaje cuando se mueve); entre keys interpola. **D** borra el sculpt del frame actual. La capa se puede apagar o bajar de peso, entra en el undo y se guarda con la escena.
+- **Dynamics layer** (pestaña *Dynamics*): seleccionas un chain FK (cola, pelo, orejas…) y *Simulate* calcula overlap / follow-through con rigidez, amortiguación, gravedad y substeps. El resultado se hornea como keys de rotación en una **capa de animación nueva** que puedes mutear, bajar de peso o borrar.
+- **Select visible** (*View → Select visible only* o el icono de la barra): la selección por caja ignora los controles tapados por la geometría. Por defecto se selecciona "a través", como en Maya.
+- **Librería de poses**: arrastrar con el botón del medio sobre una pose la mezcla en vivo (0–100 % hacia la derecha) y la aplica al soltar.
+
+## Shots de producción
+
+Se abren shots con muchos personajes y **referencias anidadas** (por ejemplo, un layout que referencia extras): cada rig se exporta por separado una sola vez, los sets se exportan con sus deformaciones del shot y se mira por la **RENDER_CAM** si existe. Un shot de 18 rigs y 2 sets evalúa a ~114 ms por frame.
+
 ## Deformadores y velocidad
 
 Además de skinCluster, blendShape (incluidos los targets en tangent space), cluster, softMod, ffd/lattice, tweak, IK, constraints y folículos, el motor evalúa **wire** y **shrinkWrap**. Cuando un trozo del rig no tiene equivalente (por ejemplo, un parpadeo hecho con una esfera NURBS, wrap y deltaMush), el exportador lo muestrea en Maya en función de los controles que lo mueven y toolanim lo interpola.

@@ -371,3 +371,119 @@ class DisplayLayers(QtWidgets.QTreeWidget):
             if lay is not None:
                 lay["visible"] = on
         self.app.viewport.update()
+
+
+class SculptPanel(QtWidgets.QWidget):
+    """Rumba sculpt layer: brushes on the deformed character, keyed per frame.
+    LMB paints, Ctrl+LMB inverts push / inflate, D removes the sculpt key at the current frame."""
+    BRUSHES = [("push", "Push / Pull"), ("inflate", "Inflate"), ("smooth", "Smooth"), ("grab", "Grab"), ("erase", "Erase")]
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        lay = QtWidgets.QVBoxLayout(self); lay.setContentsMargins(6, 6, 6, 6)
+        b = QtWidgets.QPushButton("Sculpt tool"); b.setCheckable(True)
+        b.setToolTip("Paint corrective shapes on the character (keyed on the current frame)")
+        b.toggled.connect(lambda on: app.set_tool("sculpt" if on else "rotate"))
+        self.tool_btn = b
+        lay.addWidget(b)
+        grid = QtWidgets.QGridLayout()
+        self.group = QtWidgets.QButtonGroup(self)
+        for i, (key, label) in enumerate(self.BRUSHES):
+            rb = QtWidgets.QRadioButton(label); rb.setChecked(key == "push")
+            rb.toggled.connect(lambda on, k=key: on and self._set("type", k))
+            self.group.addButton(rb); grid.addWidget(rb, i // 2, i % 2)
+        lay.addLayout(grid)
+        form = QtWidgets.QFormLayout()
+        self.radius = QtWidgets.QSlider(QtCore.Qt.Horizontal); self.radius.setRange(5, 400); self.radius.setValue(60)
+        self.radius.valueChanged.connect(lambda v: self._set("radius", float(v)))
+        self.strength = QtWidgets.QSlider(QtCore.Qt.Horizontal); self.strength.setRange(1, 100); self.strength.setValue(35)
+        self.strength.valueChanged.connect(lambda v: self._set("strength", v / 100.0))
+        form.addRow("Radius (px)  [ ]", self.radius)
+        form.addRow("Strength", self.strength)
+        self.on = QtWidgets.QCheckBox("Sculpt layer on"); self.on.setChecked(True)
+        self.on.toggled.connect(self._layer_on)
+        self.weight = QtWidgets.QSlider(QtCore.Qt.Horizontal); self.weight.setRange(0, 100); self.weight.setValue(100)
+        self.weight.valueChanged.connect(self._layer_weight)
+        form.addRow(self.on)
+        form.addRow("Layer weight", self.weight)
+        lay.addLayout(form)
+        self.keys = QtWidgets.QLabel("Sculpt keys: -"); self.keys.setWordWrap(True)
+        lay.addWidget(self.keys)
+        row = QtWidgets.QHBoxLayout()
+        for txt, fn in (("Delete key here (D)", app.delete_sculpt_key), ("Clear sculpt", app.clear_sculpt)):
+            bb = QtWidgets.QPushButton(txt); bb.clicked.connect(fn); row.addWidget(bb)
+        lay.addLayout(row)
+        lay.addStretch(1)
+
+    def _set(self, k, v):
+        self.app.viewport.brush[k] = v
+        self.app.viewport.update()
+
+    def _layer_on(self, on):
+        for inst in self.app.scene.rigs:
+            inst.sculpt_on = on
+        self.app.scene.invalidate(); self.app.pose_changed(True)
+
+    def _layer_weight(self, v):
+        for inst in self.app.scene.rigs:
+            inst.sculpt_weight = v / 100.0
+        self.app.scene.invalidate(); self.app.pose_changed(False)
+
+    def refresh(self):
+        fs = sorted({f for inst in self.app.scene.rigs for keys in inst.sculpt.values() for f in keys})
+        self.keys.setText("Sculpt keys: " + (", ".join(str(f) for f in fs) if fs else "none"))
+        self.tool_btn.blockSignals(True)
+        self.tool_btn.setChecked(self.app.viewport.tool == "sculpt")
+        self.tool_btn.blockSignals(False)
+
+
+class DynamicsPanel(QtWidgets.QWidget):
+    """Rumba dynamics layer (chains): select an FK chain (tail, hair, ears...) and simulate overlap.
+    The result goes to a new 'Dynamics' animation layer (weight / mute / delete it in Layers)."""
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        lay = QtWidgets.QVBoxLayout(self); lay.setContentsMargins(6, 6, 6, 6)
+        info = QtWidgets.QLabel("Select the controls of a chain (root to tip) and simulate. "
+                                "The overlap is baked on a new animation layer.")
+        info.setWordWrap(True); lay.addWidget(info)
+        form = QtWidgets.QFormLayout()
+
+        def spin(v, lo, hi, step, tip):
+            s = QtWidgets.QDoubleSpinBox(); s.setRange(lo, hi); s.setSingleStep(step); s.setValue(v); s.setToolTip(tip)
+            return s
+        self.stiff = spin(0.25, 0.0, 1.0, 0.05, "How strongly the chain returns to the animated pose")
+        self.damp = spin(0.15, 0.0, 1.0, 0.05, "Energy lost every step (higher = less wobble)")
+        self.grav = spin(0.0, 0.0, 100.0, 0.5, "Gravity (scene units per frame²)")
+        self.sub = QtWidgets.QSpinBox(); self.sub.setRange(1, 32); self.sub.setValue(4)
+        form.addRow("Stiffness", self.stiff); form.addRow("Damping", self.damp)
+        form.addRow("Gravity", self.grav); form.addRow("Substeps", self.sub)
+        lay.addLayout(form)
+        b = QtWidgets.QPushButton("Simulate selected chain"); b.clicked.connect(self.simulate)
+        lay.addWidget(b)
+        lay.addStretch(1)
+
+    def simulate(self):
+        from ..core import dynamics
+        app = self.app
+        if not app.selection:
+            app.status.showMessage("Select the controls of a chain first", 3000)
+            return
+        ri = app.selection[0][0]
+        names = [n for r, n in app.selection if r == ri]
+        if len(names) < 2:
+            app.status.showMessage("A chain needs at least two controls", 3000)
+            return
+        s = app.scene
+        s.checkpoint()
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            res = dynamics.simulate(s, ri, names, s.start, s.end, self.stiff.value(), self.damp.value(),
+                                    self.grav.value(), self.sub.value(), chan_map=lambda n: app.channel_map(ri, n))
+            li = dynamics.bake_to_layer(s, ri, res, lambda n: app.channel_map(ri, n))
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        app.layers_panel.rebuild()
+        app.pose_changed(True)
+        app.status.showMessage("Dynamics baked on layer %d (%d frames, %d controls)" % (li, len(res), len(names)), 5000)

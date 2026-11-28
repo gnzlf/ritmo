@@ -6,7 +6,8 @@ import math
 from PySide6 import QtCore, QtGui, QtWidgets
 
 SPACES = [("world", "World"), ("local", "Object"), ("gimbal", "Gimbal")]
-TOOLS = [("select", "Q", "Select"), ("translate", "W", "Move"), ("rotate", "E", "Rotate"), ("scale", "R", "Scale")]
+TOOLS = [("select", "Q", "Select"), ("translate", "W", "Move"), ("rotate", "E", "Rotate"), ("scale", "R", "Scale"),
+         ("sculpt", "-", "Sculpt (layer)")]
 
 PANEL_STYLE = """
 QMenuBar#vpMenu { background: #3a3a3a; color: #d0d0d0; border: none; padding: 0px; spacing: 2px; font-size: 11px; }
@@ -105,6 +106,17 @@ def _icon(kind, size=22, color=QtGui.QColor(215, 215, 215)):
         for k, a in enumerate((70, 130, 230)):
             p.setBrush(QtGui.QColor(160, 200, 255, a)); p.setPen(QtCore.Qt.NoPen)
             p.drawEllipse(QtCore.QPointF(s * (0.3 + k * 0.2), s * 0.5), r * 0.6, r * 0.9)
+    elif kind == "sculpt":
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 170, 60), 2))
+        p.drawLine(QtCore.QPointF(s * 0.25, s * 0.8), QtCore.QPointF(s * 0.7, s * 0.3))
+        p.setBrush(QtGui.QColor(255, 170, 60)); p.drawEllipse(QtCore.QPointF(s * 0.72, s * 0.28), 3.5, 3.5)
+        p.setPen(QtGui.QPen(color, 1.2)); p.setBrush(QtCore.Qt.NoBrush)
+        p.drawArc(QtCore.QRectF(s * 0.1, s * 0.55, s * 0.5, s * 0.35), 0, 180 * 16)
+    elif kind == "selvis":
+        p.setBrush(QtCore.Qt.NoBrush); p.setPen(QtGui.QPen(color, 1.2, QtCore.Qt.DashLine))
+        p.drawRect(QtCore.QRectF(s * 0.12, s * 0.2, s * 0.76, s * 0.6))
+        p.setPen(QtGui.QPen(color, 1.5)); p.drawEllipse(QtCore.QPointF(s * 0.5, s * 0.5), r * 0.7, r * 0.45)
+        p.setBrush(color); p.drawEllipse(QtCore.QPointF(s * 0.5, s * 0.5), 2, 2)
     elif kind == "trails":
         path = QtGui.QPainterPath(QtCore.QPointF(s * 0.15, s * 0.7))
         path.cubicTo(s * 0.35, s * 0.2, s * 0.6, s * 0.9, s * 0.85, s * 0.3)
@@ -253,6 +265,8 @@ class ViewportPanel(QtWidgets.QWidget):
         self.cam_menu = view.addMenu("Look through")
         self.cam_menu.aboutToShow.connect(lambda: app._fill_cam_menu(self.cam_menu))
         view.addAction("Default perspective", lambda: app.look_through(-1))
+        view.addSeparator()
+        toggle("selvis", "Select visible only (box selection ignores hidden controls)", "select_visible", "selvis", view)
         shading = self.menu.addMenu("Shading")
         toggle("lit", "Lighting", "lit", "lit", shading)
         toggle("shadows", "Shadows", "shadows", "shadows", shading)
@@ -295,6 +309,9 @@ class ViewportPanel(QtWidgets.QWidget):
             b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts[key]); b.setFocusPolicy(QtCore.Qt.NoFocus)
             il.addWidget(b)
         il.addSpacing(10)
+        b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts["selvis"]); b.setFocusPolicy(QtCore.Qt.NoFocus)
+        il.addWidget(b)
+        il.addSpacing(10)
         for key in ("ghosts", "trails"):
             b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts[key]); b.setFocusPolicy(QtCore.Qt.NoFocus)
             il.addWidget(b)
@@ -320,6 +337,6 @@ class ViewportPanel(QtWidgets.QWidget):
         for k, a in self.acts.items():
             attr = {"lit": "lit", "shadows": "shadows", "ao": "ssao", "controls": "show_curves", "joints": "show_joints",
                     "mesh": "show_mesh", "sets": "show_sets", "floor": "floor", "ghosts": "ghosts", "trails": "show_trails",
-                    "mayalight": "maya_lighting"}[k]
+                    "mayalight": "maya_lighting", "selvis": "select_visible"}[k]
             if a.isChecked() != bool(getattr(self.vp, attr)):
                 a.blockSignals(True); a.setChecked(bool(getattr(self.vp, attr))); a.blockSignals(False)

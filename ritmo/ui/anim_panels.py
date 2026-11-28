@@ -147,6 +147,9 @@ class PoseLibrary(QtWidgets.QWidget):
         self.list.setMovement(QtWidgets.QListView.Static)
         self.list.setSpacing(4)
         self.list.itemDoubleClicked.connect(lambda it: self.apply(1.0))
+        self.list.setToolTip("Double-click: apply · middle-drag right over a pose: blend towards it (release applies)")
+        self.list.viewport().installEventFilter(self)
+        self._mdrag = None
         lay.addWidget(self.list, 1)
         row = QtWidgets.QHBoxLayout()
         self.mirror = QtWidgets.QCheckBox("Mirror")
@@ -207,6 +210,29 @@ class PoseLibrary(QtWidgets.QWidget):
         tools.save_pose(self.app.scene, ri, ctrls, name, self.folder, img)
         self.refresh()
         self.app.status.showMessage("Pose '%s' saved (%d controls)" % (name, len(ctrls)), 3000)
+
+    def eventFilter(self, obj, e):
+        """Rumba: middle-drag over a pose blends the selection towards it (0..100% over 200 px)."""
+        t = e.type()
+        if t == QtCore.QEvent.MouseButtonPress and e.button() == QtCore.Qt.MiddleButton:
+            it = self.list.itemAt(e.position().toPoint())
+            if it is not None:
+                self.list.setCurrentItem(it)
+                self._mdrag = e.position().x()
+                self._preview_base = None
+                return True
+        elif t == QtCore.QEvent.MouseMove and self._mdrag is not None:
+            amt = max(0.0, min(1.0, (e.position().x() - self._mdrag) / 200.0))
+            self.blend.setValue(int(round(amt * 100)))
+            self.apply(amt, preview=True)
+            self.app.status.showMessage("Blend to pose: %d%%" % round(amt * 100), 1000)
+            return True
+        elif t == QtCore.QEvent.MouseButtonRelease and e.button() == QtCore.Qt.MiddleButton and self._mdrag is not None:
+            amt = max(0.0, min(1.0, (e.position().x() - self._mdrag) / 200.0))
+            self._mdrag = None
+            self.apply(amt)
+            return True
+        return super().eventFilter(obj, e)
 
     def apply(self, amount, preview=False):
         it = self.list.currentItem()

@@ -86,6 +86,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.picker = PickerPanel(self)
         pick_dock = self._dock("Picker", self.picker, QtCore.Qt.LeftDockWidgetArea)
         self.tabifyDockWidget(ctrl_dock, pick_dock)
+        self.sculpt_panel = extras.SculptPanel(self)
+        sc_dock = self._dock("Sculpt", self.sculpt_panel, QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(ctrl_dock, sc_dock)
+        self.dyn_panel = extras.DynamicsPanel(self)
+        dyn_dock = self._dock("Dynamics", self.dyn_panel, QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(ctrl_dock, dyn_dock)
         self.selsets = extras.SelectionSets(self)
         ss_dock = self._dock("Selection Sets", self.selsets, QtCore.Qt.LeftDockWidgetArea)
         self.tabifyDockWidget(ctrl_dock, ss_dock)
@@ -255,6 +261,10 @@ class MainWindow(QtWidgets.QMainWindow):
         act(t, "Move tool", lambda: self.set_tool("translate"), "W")
         act(t, "Rotate tool", lambda: self.set_tool("rotate"), "E")
         act(t, "Scale tool", lambda: self.set_tool("scale"), "R")
+        act(t, "Sculpt tool", lambda: self.set_tool("sculpt"))
+        act(t, "Delete sculpt key at current frame", self.delete_sculpt_key, "D")
+        act(t, "Sculpt brush smaller", lambda: self._brush_size(0.8), "[")
+        act(t, "Sculpt brush bigger", lambda: self._brush_size(1.25), "]")
         act(t, "Next tool", lambda: self.cycle_tool(1), "T")
         act(t, "Previous tool", lambda: self.cycle_tool(-1), "Shift+T")
         t.addSeparator()
@@ -322,6 +332,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.update()
 
     def pose_changed(self, final=True):
+        if final and hasattr(self, "sculpt_panel"):
+            self.sculpt_panel.refresh()
         if final and self.autokey and self.scene.pending:
             by = {}
             for (ri, cid) in list(self.scene.pending):
@@ -472,7 +484,37 @@ class MainWindow(QtWidgets.QMainWindow):
     def set_tool(self, name):
         self.viewport.tool = name
         self.vpanel.sync()
+        if hasattr(self, "sculpt_panel"):
+            self.sculpt_panel.refresh()
         self.viewport.update()
+
+    def _brush_size(self, k):
+        b = self.viewport.brush
+        b["radius"] = max(5.0, min(400.0, b["radius"] * k))
+        self.sculpt_panel.radius.blockSignals(True); self.sculpt_panel.radius.setValue(int(b["radius"]))
+        self.sculpt_panel.radius.blockSignals(False)
+        self.viewport.update()
+
+    def delete_sculpt_key(self):
+        f = int(round(self.scene.frame))
+        if not any(f in keys for inst in self.scene.rigs for keys in inst.sculpt.values()):
+            return
+        self.scene.checkpoint()
+        for inst in self.scene.rigs:
+            for mi in list(inst.sculpt):
+                inst.sculpt[mi].pop(f, None)
+                if not inst.sculpt[mi]:
+                    del inst.sculpt[mi]
+        self.scene.invalidate(); self.pose_changed(True)
+        self.status.showMessage("Sculpt key removed at %d" % f, 2000)
+
+    def clear_sculpt(self):
+        if not any(inst.sculpt for inst in self.scene.rigs):
+            return
+        self.scene.checkpoint()
+        for inst in self.scene.rigs:
+            inst.sculpt = {}
+        self.scene.invalidate(); self.pose_changed(True)
 
     def cycle_tool(self, step):
         order = ["select", "translate", "rotate", "scale"]
@@ -894,9 +936,15 @@ class MainWindow(QtWidgets.QMainWindow):
             if hasattr(self, "layer_editor"):
                 self.layer_editor.rebuild()
         if res.get("cameras"):
+            n0 = len(self.scene.cameras)
             self.import_camera_dialog(res["cameras"])
             if self.scene.cameras:
-                self.look_through(len(self.scene.cameras) - 1)
+                # prefer the render camera, then any non-perspective shot camera
+                names = [c["name"].lower() for c in self.scene.cameras]
+                pick = next((i for i, n in enumerate(names) if "render" in n), None)
+                if pick is None:
+                    pick = next((i for i in range(n0, len(names)) if not names[i].startswith("persp")), len(names) - 1)
+                self.look_through(pick)
         self.scene.set_frame(self.scene.start)
         self.setWindowTitle(APP_NAME + " — " + os.path.basename(path))
         self.status.showMessage("%s: %d rigs, %d animated channels%s, frames %d-%d" % (

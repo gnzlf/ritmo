@@ -22,9 +22,35 @@ class RigInstance:
         self.static = dict(rig.rest_values)    # values of un-keyed channels (base layer)
         self.rotate_orders = {}                # control -> rotate order changed in toolanim
         self.mesh_vis = None                   # {"start": f, "tracks": {shape: [0/1 per frame]}} from a Maya shot
+        self.sculpt = {}                       # sculpt layer: {mesh index: {frame: (nv, 3) local deltas}}
+        self.sculpt_on = True
+        self.sculpt_weight = 1.0
+        self._topo = {}
         self.visible = True
         self.engine = getattr(rig, "engine", False)
         self.pick_map = {} if self.engine else self._build_pick_map()
+
+    def topo(self, mi):
+        if mi not in self._topo:
+            from .sculpt import MeshTopo
+            m = self.rig.meshes[mi]
+            self._topo[mi] = MeshTopo(m["tris"], m["n"])
+        return self._topo[mi]
+
+    def apply_sculpt(self, snap, frame):
+        """Add the sculpt layer to the deformed meshes of a snapshot."""
+        if not self.sculpt or not self.sculpt_on or self.sculpt_weight == 0.0:
+            return snap
+        from .sculpt import interp, to_world
+        for mi, keys in self.sculpt.items():
+            d = interp(keys, frame)
+            if d is None or mi >= len(snap["mesh"]):
+                continue
+            P = np.asarray(snap["mesh"][mi], float)
+            if P.ndim != 2 or len(P) != len(d):
+                continue
+            snap["mesh"][mi] = (P + to_world(self.topo(mi), P, d) * self.sculpt_weight).astype(snap["mesh"][mi].dtype)
+        return snap
 
     def _build_pick_map(self):
         """joint name -> control node that (closest) drives it. Used for picking on geometry."""
@@ -256,12 +282,12 @@ class Scene:
             def one(ri):
                 inst = self.rigs[ri]
                 inst.apply(frame, self.pending_for(ri) if use_pending else None, settle)
-                return inst.rig.snapshot()
+                return inst.apply_sculpt(inst.rig.snapshot(), frame)
             return list(self._pool.map(one, range(len(self.rigs))))
         snaps = []
         for ri, inst in enumerate(self.rigs):
             inst.apply(frame, self.pending_for(ri) if use_pending else None, settle)
-            snaps.append(inst.rig.snapshot())
+            snaps.append(inst.apply_sculpt(inst.rig.snapshot(), frame))
         return snaps
 
     def snapshot(self, frame, live=False):
@@ -312,6 +338,7 @@ class Scene:
     def _state(self):
         return {"rigs": [([{k: c.copy() for k, c in lc.items()} for lc in r.layer_curves], dict(r.static))
                          for r in self.rigs],
+                "sculpt": [{mi: {f: d.copy() for f, d in keys.items()} for mi, keys in r.sculpt.items()} for r in self.rigs],
                 "layers": copy.deepcopy(self.layers), "active": self.active_layer,
                 "sets": copy.deepcopy(self.sets)}
 
@@ -329,6 +356,8 @@ class Scene:
         for r, (lcs, static) in zip(self.rigs, state["rigs"]):
             r.layer_curves = lcs
             r.static = static
+        for r, sc in zip(self.rigs, state.get("sculpt", [])):
+            r.sculpt = sc
         self.set_active_layer(min(state["active"], len(self.layers)))
         self.pending.clear()
         self.invalidate()
@@ -508,7 +537,9 @@ class Scene:
             data["rigs"].append({"path": r.path, "namespace": r.namespace,
                                  "curves": {k: c.to_dict() for k, c in r.layer_curves[0].items()},
                                  "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in r.layer_curves[1:]],
-                                 "static": r.static, "rotateOrders": r.rotate_orders})
+                                 "static": r.static, "rotateOrders": r.rotate_orders,
+                                 "sculpt": __import__("ritmo.core.sculpt", fromlist=["x"]).serialize(r.sculpt),
+                                 "meshVisibility": r.mesh_vis})
         data["layers"] = self.layers
         data["sets"] = self.sets
         data["selectionSets"] = self.selection_sets
@@ -544,6 +575,11 @@ class Scene:
             if not os.path.exists(p):
                 p = os.path.join(base, os.path.basename(p))
             inst = self.add_rig(p, rd["namespace"])
+            if rd.get("sculpt"):
+                from .sculpt import deserialize
+                inst.sculpt = deserialize(rd["sculpt"], lambda mi, _i=inst: _i.rig.meshes[mi]["n"])
+            if rd.get("meshVisibility"):
+                inst.mesh_vis = rd["meshVisibility"]
             inst.layer_curves = [{k: AnimCurve.from_dict(c) for k, c in rd["curves"].items()}] + \
                 [{k: AnimCurve.from_dict(c) for k, c in lc.items()} for lc in rd.get("layerCurves", [])]
             while len(inst.layer_curves) < len(self.layers) + 1:

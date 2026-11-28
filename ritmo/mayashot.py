@@ -48,6 +48,12 @@ def _run(mayapy, args, timeout):
     script = os.path.join(_plugin_dir(), "ritmo_shot.py")
     r = subprocess.run([mayapy, script] + args, capture_output=True, text=True, timeout=timeout,
                        creationflags=0x08000000)
+    try:                       # keep Maya's output for troubleshooting
+        with open(os.path.join(cache_dir(), "last_mayapy.log"), "w", encoding="utf-8", errors="replace") as fh:
+            nl = chr(10)
+            fh.write(" ".join([mayapy, script] + list(args)) + nl + r.stdout + nl + "--- stderr ---" + nl + r.stderr)
+    except OSError:
+        pass
     for line in r.stdout.splitlines():
         if line.startswith("RITMO_SHOT "):
             return json.loads(line[len("RITMO_SHOT "):])
@@ -92,7 +98,12 @@ def open_maya_scene(scene, progress=print, mayapy=None):
         if not os.path.exists(ref["path"]):
             progress("Rig file not found: %s" % ref["path"]); continue
         progress("Exporting rig %s (only the first time)…" % os.path.basename(ref["path"]))
-        path, cached = export_rig_cached(ref["path"], mayapy=mayapy)
+        try:
+            path, cached = export_rig_cached(ref["path"], mayapy=mayapy)
+        except Exception as e:          # one bad reference must not stop the shot from opening
+            progress("Skipped %s: %s" % (ref["namespace"], str(e).splitlines()[-1][:200] if str(e) else e))
+            res.setdefault("skipped", []).append(ref["namespace"])
+            continue
         rigs.append((ref["namespace"], path))
     res["rig_files"] = rigs
     return res
