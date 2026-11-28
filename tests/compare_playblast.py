@@ -14,7 +14,8 @@ res = mayashot.export_shot(shot, os.path.join(out, "export"))
 cam = None
 if res.get("cameras"):
     import json
-    cam = json.load(open(res["cameras"]))["cameras"][0]["name"]
+    cams = [c["name"] for c in json.load(open(res["cameras"]))["cameras"]]
+    cam = next((c for c in cams if "render" in c.lower()), cams[0] if cams else None)   # the shot's render camera
 print("shot exported (%.0fs): frames %d-%d, camera %s" % (time.time() - t0, res["start"], res["end"], cam))
 
 t0 = time.time()

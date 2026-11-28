@@ -27,7 +27,7 @@ SKIP_TYPES = {"time", "shadingEngine", "objectSet", "groupId", "dagPose", "hyper
               "materialInfo", "ikRPsolver", "ikSCsolver", "ikSplineSolver", "ikSystem", "camera",
               "defaultRenderUtilityList", "network", "script", "partition", "standardSurface",
               "displayLayerManager", "renderLayerManager", "lightLinker", "aiOptions", "aiAOVDriver", "aiAOVFilter",
-              "sequenceManager", "polyExtrudeFace", "deltaMush", "proximityWrap", "annotationShape"}
+              "sequenceManager", "polyExtrudeFace", "proximityWrap", "annotationShape"}
 GEO_PASS = {"groupParts", "createColorSet"}
 DAG_XFORMS = {"transform", "joint", "ikHandle", "ikEffector", "clusterHandle", "baseLattice", "follicle", "locator"}
 TRANSFORM_ATTRS = ["translate", "rotate", "scale", "rotateOrder", "rotateAxis", "shear", "rotatePivot",
@@ -1505,6 +1505,9 @@ SPECIAL = {
     "wire": _exp_weightgeo,
     "shrinkWrap": _exp_weightgeo,
     "tweak": _exp_weightgeo,
+    "textureDeformer": _exp_weightgeo,
+    "deltaMush": _exp_weightgeo,
+    "tension": _exp_weightgeo,
     "transformGeometry": _exp_weightgeo,
     "curveFromMeshEdge": _exp_cfme,
     "pointOnCurveInfo": _exp_curvenode,

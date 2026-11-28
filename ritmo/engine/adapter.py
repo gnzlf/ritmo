@@ -186,6 +186,16 @@ class EngineRig:
     def evaluate(self, settle=True):
         self.prog.run(settle)
 
+    def set_node_plug(self, name, plug, vec):
+        """Write a value slot of any rig node (shot-driven transforms baked per frame)."""
+        key = (name, plug)
+        slots = self.prog.compiler.vslots
+        if key not in slots:
+            return False
+        s = slots[key][0]
+        self.prog.V[s:s + len(vec)] = vec
+        return True
+
     def apply_values(self, values):
         V = self.prog.V
         for cid, v in values.items():

@@ -257,6 +257,53 @@ def _mesh_vis_tracks(start, end):
     return out
 
 
+def _shot_driven(namespaces):
+    """Rig transforms the shot itself drives (constraints, pairBlends... created in the animation file, e.g. a
+    character parented to a prop or a moving platform). They are not in the rig file, so their local
+    translate / rotate / scale are baked per frame. -> {namespace: [transform, ...]}"""
+    out = {}
+    for node in cmds.ls(type="transform", long=True) or []:
+        try:
+            if not cmds.referenceQuery(node, isNodeReferenced=True):
+                continue
+        except RuntimeError:
+            continue
+        ns, name = _split(node)
+        if ns not in namespaces:
+            continue
+        srcs = cmds.listConnections(node, s=True, d=False, c=True, plugs=True, skipConversionNodes=True) or []
+        for dst, src in zip(srcs[::2], srcs[1::2]):
+            attr = dst.rpartition(".")[2]
+            if not attr.startswith(("translate", "rotate", "scale")) or attr.startswith(("rotatePivot", "scalePivot", "rotateAxis", "rotateOrder")):
+                continue
+            sn = src.split(".")[0]
+            try:
+                if cmds.referenceQuery(sn, isNodeReferenced=True) or cmds.nodeType(sn).startswith("animCurve"):
+                    continue
+            except RuntimeError:
+                pass
+            out.setdefault(ns, []).append(node)
+            break
+    return out
+
+
+def _bake_driven(driven, start, end):
+    """{namespace: {short name: {"start", "t": [[x,y,z]...], "r": radians, "s"}}} sampled on every frame."""
+    import math
+    res = {ns: {_split(n)[1]: {"start": start, "t": [], "r": [], "s": []} for n in nodes} for ns, nodes in driven.items()}
+    cur = cmds.currentTime(q=True)
+    for f in range(start, end + 1):
+        cmds.currentTime(f, update=True)
+        for ns, nodes in driven.items():
+            for n in nodes:
+                d = res[ns][_split(n)[1]]
+                d["t"].append(list(cmds.getAttr(n + ".translate")[0]))
+                d["r"].append([math.radians(x) for x in cmds.getAttr(n + ".rotate")[0]])
+                d["s"].append(list(cmds.getAttr(n + ".scale")[0]))
+    cmds.currentTime(cur, update=True)
+    return res
+
+
 def export_animation(path):
     rigs = {}
     for node in controls():
@@ -291,6 +338,14 @@ def export_animation(path):
     for ns, r in rigs.items():
         if ns in vis:
             r["meshVisibility"] = {"start": start, "tracks": vis[ns]}
+    try:
+        driven = _shot_driven(set(rigs))
+        if driven:
+            print("shot-driven rig nodes:", {k: len(v) for k, v in driven.items()})
+            for ns, d in _bake_driven(driven, start, end).items():
+                rigs[ns]["driven"] = d
+    except Exception as e:
+        print("shot-driven export failed:", e)
     data = {"format": "ritmo-anim", "version": 1, "fps": _fps(),
             "start": int(cmds.playbackOptions(q=True, minTime=True)), "end": int(cmds.playbackOptions(q=True, maxTime=True)),
             "source": os.path.basename(cmds.file(q=True, sceneName=True) or ""), "rigs": list(rigs.values())}

@@ -18,7 +18,7 @@ OPS = ["COPY", "COPYN", "TRANSFORM", "MULTDIV", "PMA", "REVERSE", "CONDITION", "
        "DECOMPOSE", "COMPOSE", "PICKMATRIX", "BLENDMATRIX", "AIMMATRIX", "QUAT2EULER", "EULER2QUAT", "BLENDWEIGHTED",
        "ANIMCURVE", "PARENTCON", "POINTCON", "ORIENTCON", "SCALECON", "AIMCON", "POLECON", "IKRP", "IKSPLINE",
        "GEOCOPY", "GEOXFORM", "SKIN", "BLENDSHAPE", "CLUSTER", "SOFTMOD", "FFD", "TWEAK", "CFME", "POCI",
-       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV"]
+       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV", "TENSION", "TEXDEFORM", "DELTAMUSH"]
 OP = {n: i for i, n in enumerate(OPS)}
 for _n, _i in OP.items():
     globals()["OP_" + _n] = _i
@@ -1893,6 +1893,191 @@ def op_spmv(G, I, D, a):
         G[go + 3 * r] = x; G[go + 3 * r + 1] = y; G[go + 3 * r + 2] = z
 
 
+@njit(cache=True, error_model='numpy')
+def op_tension(V, G, I, D, a):
+    """Maya tension: relaxes the mesh so edges get back their rest length (stretch / squash constraints),
+    smoothingIterations x smoothingStep, border vertices pinned."""
+    gi = a[0]; go = a[1]; nv = a[2]; rp = a[3]; co = a[4]; ro = a[5]; iters = a[6]
+    step = V[a[7]]; stretch = V[a[8]]; squash = V[a[9]]; env = V[a[10]]; pin = a[11]
+    P = np.empty((nv, 3)); Q = np.empty((nv, 3))
+    for i in range(nv):
+        P[i, 0] = G[gi + 3 * i]; P[i, 1] = G[gi + 3 * i + 1]; P[i, 2] = G[gi + 3 * i + 2]
+    if env != 0.0:
+        for it in range(iters):
+            for i in range(nv):
+                k0 = I[rp + i]; k1 = I[rp + i + 1]
+                Q[i, 0] = P[i, 0]; Q[i, 1] = P[i, 1]; Q[i, 2] = P[i, 2]
+                if k1 <= k0 or (pin >= 0 and I[pin + i] != 0):
+                    continue
+                dx = 0.0; dy = 0.0; dz = 0.0
+                for k in range(k0, k1):
+                    j = I[co + k]
+                    ex = P[j, 0] - P[i, 0]; ey = P[j, 1] - P[i, 1]; ez = P[j, 2] - P[i, 2]
+                    l = (ex * ex + ey * ey + ez * ez) ** 0.5
+                    if l < 1e-12:
+                        continue
+                    r = D[ro + k]
+                    f = (l - r) / l
+                    f = f * (stretch if l > r else squash)
+                    dx += f * ex; dy += f * ey; dz += f * ez
+                inv = step / (k1 - k0)
+                Q[i, 0] += dx * inv; Q[i, 1] += dy * inv; Q[i, 2] += dz * inv
+            for i in range(nv):
+                P[i, 0] = Q[i, 0]; P[i, 1] = Q[i, 1]; P[i, 2] = Q[i, 2]
+    for i in range(nv):
+        for c in range(3):
+            x0 = G[gi + 3 * i + c]
+            G[go + 3 * i + c] = x0 + env * (P[i, c] - x0)
+
+
+@njit(cache=True, error_model='numpy')
+def op_texdeform(V, G, I, D, a):
+    """Maya textureDeformer with a constant texture value: along the vertex normal (direction 0) or a
+    vector (strength * texture + offset)."""
+    gi = a[0]; go = a[1]; nv = a[2]; env = V[a[3]]; strength = V[a[4]]; offset = V[a[5]]
+    direction = int(V[a[6]]); tx = a[7]; vs = a[8]; vo = a[9]; to = a[10]; nt = a[11]
+    wo = a[12]; mo = a[13]; nmem = a[14]
+    lum = (V[tx] + V[tx + 1] + V[tx + 2]) / 3.0
+    W = np.zeros(nv)                    # weight per vertex: members only (deformer set), painted weights
+    if mo >= 0:
+        for jj in range(nmem):
+            W[I[mo + jj]] = 1.0
+    else:
+        W[:] = 1.0
+    if wo >= 0:
+        for i in range(nv):
+            W[i] *= D[wo + i]
+    if direction == 0:
+        N = np.zeros((nv, 3))
+        pvo = to + nt + 1                   # polygons: offsets[nt+1] then vertex lists (Newell face normals)
+        for f in range(nt):
+            s0 = I[to + f]; s1 = I[to + f + 1]
+            nx = 0.0; ny = 0.0; nz = 0.0
+            for k in range(s0, s1):
+                va = I[pvo + k]; vb = I[pvo + (k + 1 if k + 1 < s1 else s0)]
+                xa = G[gi + 3 * va]; ya = G[gi + 3 * va + 1]; za = G[gi + 3 * va + 2]
+                xb = G[gi + 3 * vb]; yb = G[gi + 3 * vb + 1]; zb = G[gi + 3 * vb + 2]
+                nx += (ya - yb) * (za + zb); ny += (za - zb) * (xa + xb); nz += (xa - xb) * (ya + yb)
+            fl = (nx * nx + ny * ny + nz * nz) ** 0.5
+            if fl > 1e-20:
+                nx /= fl; ny /= fl; nz /= fl
+            for k in range(s0, s1):
+                v = I[pvo + k]
+                N[v, 0] += nx; N[v, 1] += ny; N[v, 2] += nz
+        d = (strength * lum + offset) * env
+        for i in range(nv):
+            l = (N[i, 0] ** 2 + N[i, 1] ** 2 + N[i, 2] ** 2) ** 0.5
+            s = d * W[i] / l if l > 1e-12 else 0.0
+            for c in range(3):
+                G[go + 3 * i + c] = G[gi + 3 * i + c] + N[i, c] * s
+    else:
+        for i in range(nv):
+            for c in range(3):
+                G[go + 3 * i + c] = G[gi + 3 * i + c] + env * W[i] * (V[vs + c] * V[tx + c] + V[vo + c])
+
+
+@njit(cache=True, error_model='numpy')
+def dm_smooth(P, rp, co, iters, step, pin, dw=0.0):
+    """Delta mush smoothing: Laplacian with neighbour weights 1 / length^distanceWeight, iters x step
+    (border vertices pinned when pin[i])."""
+    nv = P.shape[0]
+    S = P.copy(); T = np.empty_like(P)
+    for it in range(iters):
+        for i in range(nv):
+            k0 = rp[i]; k1 = rp[i + 1]
+            if k1 <= k0 or pin[i]:
+                T[i] = S[i]
+                continue
+            mx = 0.0; my = 0.0; mz = 0.0; ws = 0.0
+            for k in range(k0, k1):
+                j = co[k]
+                w = 1.0
+                if dw != 0.0:
+                    ex = S[j, 0] - S[i, 0]; ey = S[j, 1] - S[i, 1]; ez = S[j, 2] - S[i, 2]
+                    l = (ex * ex + ey * ey + ez * ez) ** 0.5
+                    w = (l + 1e-12) ** (-dw)
+                mx += w * S[j, 0]; my += w * S[j, 1]; mz += w * S[j, 2]; ws += w
+            inv = 1.0 / ws
+            T[i, 0] = S[i, 0] + step * (mx * inv - S[i, 0])
+            T[i, 1] = S[i, 1] + step * (my * inv - S[i, 1])
+            T[i, 2] = S[i, 2] + step * (mz * inv - S[i, 2])
+        S, T = T, S
+    return S
+
+
+@njit(cache=True, error_model='numpy')
+def dm_frames(S, rp, co):
+    """Per-vertex tangent frame of the smoothed mesh: rows tangent, bitangent, normal (normal from the
+    one-ring fan, tangent towards the first neighbour)."""
+    nv = S.shape[0]
+    F = np.zeros((nv, 3, 3))
+    for i in range(nv):
+        k0 = rp[i]; k1 = rp[i + 1]
+        if k1 - k0 < 2:
+            F[i, 0, 0] = 1.0; F[i, 1, 1] = 1.0; F[i, 2, 2] = 1.0
+            continue
+        nx = 0.0; ny = 0.0; nz = 0.0
+        for k in range(k0, k1):
+            a = co[k]; b = co[k + 1] if k + 1 < k1 else co[k0]
+            ax = S[a, 0] - S[i, 0]; ay = S[a, 1] - S[i, 1]; az = S[a, 2] - S[i, 2]
+            bx = S[b, 0] - S[i, 0]; by = S[b, 1] - S[i, 1]; bz = S[b, 2] - S[i, 2]
+            cx = ay * bz - az * by; cy = az * bx - ax * bz; cz = ax * by - ay * bx
+            cl = (cx * cx + cy * cy + cz * cz) ** 0.5
+            if cl > 1e-20:
+                nx += cx / cl; ny += cy / cl; nz += cz / cl
+        ln = (nx * nx + ny * ny + nz * nz) ** 0.5
+        if ln < 1e-20:
+            F[i, 0, 0] = 1.0; F[i, 1, 1] = 1.0; F[i, 2, 2] = 1.0
+            continue
+        nx /= ln; ny /= ln; nz /= ln
+        j = co[k0]
+        tx = S[j, 0] - S[i, 0]; ty = S[j, 1] - S[i, 1]; tz = S[j, 2] - S[i, 2]
+        d = tx * nx + ty * ny + tz * nz
+        tx -= d * nx; ty -= d * ny; tz -= d * nz
+        lt = (tx * tx + ty * ty + tz * tz) ** 0.5
+        if lt < 1e-20:
+            F[i, 0, 0] = 1.0; F[i, 1, 1] = 1.0; F[i, 2, 2] = 1.0
+            continue
+        tx /= lt; ty /= lt; tz /= lt
+        F[i, 0, 0] = tx; F[i, 0, 1] = ty; F[i, 0, 2] = tz
+        F[i, 1, 0] = ny * tz - nz * ty; F[i, 1, 1] = nz * tx - nx * tz; F[i, 1, 2] = nx * ty - ny * tx
+        F[i, 2, 0] = nx; F[i, 2, 1] = ny; F[i, 2, 2] = nz
+    return F
+
+
+@njit(cache=True, error_model='numpy')
+def op_deltamush(V, G, I, D, a):
+    """Maya deltaMush: smooth the deformed mesh, then add back the rest-pose detail (stored in the smoothed
+    rest frames) in the deformed frames. weights / envelope blend with the input."""
+    gi = a[0]; go = a[1]; nv = a[2]; rpo = a[3]; coo = a[4]; ncol = a[5]; do = a[6]; iters = a[7]
+    step = V[a[8]]; env = V[a[9]]; disp = V[a[10]]; pino = a[11]; wo = a[12]; mo = a[13]; nmem = a[14]
+    dw = V[a[15]]
+    P = np.empty((nv, 3))
+    for i in range(nv):
+        P[i, 0] = G[gi + 3 * i]; P[i, 1] = G[gi + 3 * i + 1]; P[i, 2] = G[gi + 3 * i + 2]
+    rp = I[rpo: rpo + nv + 1].copy(); co = I[coo: coo + ncol].copy()
+    pin = np.zeros(nv, np.bool_)
+    if pino >= 0:
+        for i in range(nv):
+            pin[i] = I[pino + i] != 0
+    W = np.zeros(nv)
+    if mo >= 0:
+        for jj in range(nmem):
+            W[I[mo + jj]] = 1.0
+    else:
+        W[:] = 1.0
+    if wo >= 0:
+        for i in range(nv):
+            W[i] *= D[wo + i]
+    S = dm_smooth(P, rp, co, iters, step, pin, dw)
+    F = dm_frames(S, rp, co)
+    for i in range(nv):
+        w = W[i] * env
+        for c in range(3):
+            q = S[i, c] + disp * (D[do + 3 * i] * F[i, 0, c] + D[do + 3 * i + 1] * F[i, 1, c] + D[do + 3 * i + 2] * F[i, 2, c])
+            G[go + 3 * i + c] = P[i, c] + w * (q - P[i, c])
+
+
 # --------------------------------------------------------------------------- dispatcher
 @njit(cache=True, error_model='numpy', nogil=True)
 def run(P, V, G, D, I, start, end):
@@ -2039,6 +2224,12 @@ def run(P, V, G, D, I, start, end):
             op_geogrid(V, G, D, a)
         elif op == 61:
             op_spmv(G, I, D, a)
+        elif op == 62:
+            op_tension(V, G, I, D, a)
+        elif op == 63:
+            op_texdeform(V, G, I, D, a)
+        elif op == 64:
+            op_deltamush(V, G, I, D, a)
         elif op == 56:
             # V2G vslot goff : one point written from values (add=a[2])
             if a[2] == 1:

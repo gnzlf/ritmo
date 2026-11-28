@@ -27,7 +27,8 @@ def find_mayapy():
     return find_maya("mayapy.exe")
 
 
-RIG_EXPORT_VERSION = 14      # bump when the rig exporter changes, so cached rigs are exported again
+SHOT_EXPORT_VERSION = 2     # bump when the shot exporter changes
+RIG_EXPORT_VERSION = 16      # bump when the rig exporter changes, so cached rigs are exported again
 
 
 def cache_dir(*parts):
@@ -67,8 +68,25 @@ def export_shot(scene, out_dir=None, mayapy=None, timeout=1800):
     mayapy = mayapy or find_mayapy()
     if not mayapy:
         raise RuntimeError("mayapy not found")
-    out_dir = out_dir or cache_dir("shots", _key(scene))
-    return _run(mayapy, [scene, out_dir], timeout)
+    cached = out_dir is None
+    out_dir = out_dir or cache_dir("shots", _key(scene, "s%d" % SHOT_EXPORT_VERSION))
+    done = os.path.join(out_dir, "result.json")
+    if cached and os.path.exists(done):           # the scene did not change since the last time: reuse it
+        try:
+            with open(done, encoding="utf-8") as fh:
+                res = json.load(fh)
+            if os.path.exists(res.get("anim", "")):
+                return res
+        except (OSError, ValueError):
+            pass
+    res = _run(mayapy, [scene, out_dir], timeout)
+    if cached:
+        try:
+            with open(done, "w", encoding="utf-8") as fh:
+                json.dump(res, fh)
+        except OSError:
+            pass
+    return res
 
 
 def export_rig_cached(rig_file, mayapy=None, timeout=3600, force=False):
@@ -127,7 +145,7 @@ def go():
         if panel:
             cmds.modelEditor(panel, e=True, allObjects=False, polymeshes=True, displayTextures=True,
                              displayAppearance="smoothShaded", grid=False, hud=False, headsUpDisplay=False,
-                             cameras=False, selectionHiliteDisplay=False)
+                             cameras=False, selectionHiliteDisplay=False, wireframeOnShaded=False)
         cmds.setAttr("defaultResolution.width", args["w"]); cmds.setAttr("defaultResolution.height", args["h"])
         cmds.select(clear=True)
         cmds.displayPref(displayGradient=False)

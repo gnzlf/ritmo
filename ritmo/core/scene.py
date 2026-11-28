@@ -22,6 +22,7 @@ class RigInstance:
         self.static = dict(rig.rest_values)    # values of un-keyed channels (base layer)
         self.rotate_orders = {}                # control -> rotate order changed in toolanim
         self.mesh_vis = None                   # {"start": f, "tracks": {shape: [0/1 per frame]}} from a Maya shot
+        self.driven = None                     # rig nodes the Maya shot drives (constraints made in the shot), baked
         self.sculpt = {}                       # sculpt layer: {mesh index: {frame: (nv, 3) local deltas}}
         self.sculpt_on = True
         self.sculpt_weight = 1.0
@@ -51,6 +52,18 @@ class RigInstance:
                 continue
             snap["mesh"][mi] = (P + to_world(self.topo(mi), P, d) * self.sculpt_weight).astype(snap["mesh"][mi].dtype)
         return snap
+
+    def _apply_driven(self, frame):
+        import math
+        for name, d in self.driven.items():
+            n = len(d["t"])
+            if not n:
+                continue
+            x = min(max(float(frame) - d["start"], 0.0), n - 1.0)
+            i = int(math.floor(x)); j = min(i + 1, n - 1); a = x - i
+            for plug, key in (("translate", "t"), ("rotate", "r"), ("scale", "s")):
+                A, B = d[key][i], d[key][j]
+                self.rig.set_node_plug(name, plug, [A[k] + (B[k] - A[k]) * a for k in range(3)])
 
     def _build_pick_map(self):
         """joint name -> control node that (closest) drives it. Used for picking on geometry."""
@@ -160,6 +173,8 @@ class RigInstance:
             if pending:
                 vals.update(pending)
             rig.apply_values(vals)
+            if self.driven:
+                self._apply_driven(frame)
             rig.evaluate(settle)
             return
         vals = self.all_values(frame)
@@ -256,6 +271,8 @@ class Scene:
                         nch += 1
                 if rd.get("meshVisibility"):
                     inst.mesh_vis = rd["meshVisibility"]
+                if rd.get("driven"):
+                    inst.driven = rd["driven"]
                 for node, ro in rd.get("rotateOrders", {}).items():
                     if node in inst.rig.nodes and hasattr(inst.rig, "set_rotate_order"):
                         inst.rig.set_rotate_order(node, int(ro)); inst.rotate_orders[node] = int(ro)
@@ -290,15 +307,54 @@ class Scene:
             snaps.append(inst.apply_sculpt(inst.rig.snapshot(), frame))
         return snaps
 
+    # Per-rig frame cache: editing one character only re-evaluates that character; the other rigs
+    # of the shot keep their cached frames (a crowd shot stays as fluid as a single rig).
+    def _rig_cache(self, inst):
+        c = getattr(inst, "_fcache", None)
+        if c is None:
+            c = inst._fcache = {}
+        return c
+
+    def _eval_rigs(self, frame, ris, use_pending, settle):
+        def one(ri):
+            inst = self.rigs[ri]
+            inst.apply(frame, self.pending_for(ri) if use_pending else None, settle)
+            return inst.apply_sculpt(inst.rig.snapshot(), frame)
+        if len(ris) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            if not hasattr(self, "_pool"):
+                self._pool = ThreadPoolExecutor(max_workers=8)
+            return dict(zip(ris, self._pool.map(one, ris)))
+        return {ri: one(ri) for ri in ris}
+
+    def _assemble(self, frame, use_pending=False, settle=True):
+        """Snapshots of every rig at frame: rigs with pending edits live, the others from their cache."""
+        f = int(round(frame))
+        whole = f == frame
+        live = {ri for (ri, _c) in self.pending} if use_pending else set()
+        out, todo = [None] * len(self.rigs), []
+        for ri, inst in enumerate(self.rigs):
+            c = self._rig_cache(inst)
+            if ri not in live and whole and f in c:
+                out[ri] = c[f]
+            else:
+                todo.append(ri)
+        if todo:
+            for ri, sn in self._eval_rigs(frame, todo, use_pending, settle).items():
+                out[ri] = sn
+                if whole and ri not in live:
+                    self._rig_cache(self.rigs[ri])[f] = sn
+        return out
+
     def snapshot(self, frame, live=False):
         """Snapshot for display: live when there are pending edits, cached otherwise.
         live=True (dragging a manipulator): single pass through dependency cycles."""
         f = int(round(frame))
         if self.pending and abs(frame - self.frame) < 1e-6:
-            return self.evaluate(frame, settle=not live)
+            return self._assemble(frame, True, settle=not live)
         if f == frame and f in self.cache:
             return self.cache[f]
-        snaps = self.evaluate(frame, use_pending=False)
+        snaps = self._assemble(frame)
         if f == frame:
             self.cache[f] = snaps
         return snaps
@@ -310,17 +366,50 @@ class Scene:
         for f in order:
             if f in self.cache:
                 continue
-            self.cache[f] = self.evaluate(f, use_pending=False)
+            self.cache[f] = self._assemble(f)
             if time.perf_counter() - t0 > budget_s:
-                # restore live state of current frame
                 return False
         return True
+
+    def _fingerprint(self, inst):
+        """Cheap signature of everything that changes a rig's animation (curve edits bump AnimCurve.rev)."""
+        h = 0
+        for lc in inst.layer_curves:
+            for c in lc.values():
+                h += id(c) + c.rev * 1000003
+        sc = getattr(inst, "sculpt", None) or ()
+        return (h, tuple(len(lc) for lc in inst.layer_curves), hash(tuple(inst.static.values())),
+                hash(tuple(sorted(getattr(inst, "rotate_orders", {}).items()))), id(sc), len(sc),
+                getattr(inst, "sculpt_on", True), getattr(inst, "sculpt_weight", 1.0), id(getattr(inst, "mesh_vis", None)), id(getattr(inst, "driven", None)))
 
     def cache_ratio(self):
         n = self.end - self.start + 1
         return sum(1 for f in range(self.start, self.end + 1) if f in self.cache) / max(1, n)
 
-    def invalidate(self, frames=None):
+    def invalidate(self, frames=None, rigs=None):
+        """Drop cached frames. rigs: indices of the rigs that changed; by default the rigs whose animation
+        changed are detected, and when none is (an edit the signature does not see) every rig is dropped."""
+        layers_fp = repr(self.layers)
+        if rigs is None:
+            rigs = []
+            for ri, inst in enumerate(self.rigs):
+                fp = self._fingerprint(inst)
+                if getattr(inst, "_fp", None) != fp:
+                    inst._fp = fp
+                    rigs.append(ri)
+            if not rigs or layers_fp != getattr(self, "_layers_fp", None):
+                rigs = list(range(len(self.rigs)))
+        else:
+            for ri in rigs:
+                self.rigs[ri]._fp = self._fingerprint(self.rigs[ri])
+        self._layers_fp = layers_fp
+        for ri in rigs:
+            c = self._rig_cache(self.rigs[ri])
+            if frames is None:
+                c.clear()
+            else:
+                for f in frames:
+                    c.pop(f, None)
         if frames is None:
             self.cache.clear()
         else:
@@ -539,7 +628,7 @@ class Scene:
                                  "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in r.layer_curves[1:]],
                                  "static": r.static, "rotateOrders": r.rotate_orders,
                                  "sculpt": __import__("ritmo.core.sculpt", fromlist=["x"]).serialize(r.sculpt),
-                                 "meshVisibility": r.mesh_vis})
+                                 "meshVisibility": r.mesh_vis, "driven": r.driven})
         data["layers"] = self.layers
         data["sets"] = self.sets
         data["selectionSets"] = self.selection_sets
@@ -580,6 +669,8 @@ class Scene:
                 inst.sculpt = deserialize(rd["sculpt"], lambda mi, _i=inst: _i.rig.meshes[mi]["n"])
             if rd.get("meshVisibility"):
                 inst.mesh_vis = rd["meshVisibility"]
+            if rd.get("driven"):
+                inst.driven = rd["driven"]
             inst.layer_curves = [{k: AnimCurve.from_dict(c) for k, c in rd["curves"].items()}] + \
                 [{k: AnimCurve.from_dict(c) for k, c in lc.items()} for lc in rd.get("layerCurves", [])]
             while len(inst.layer_curves) < len(self.layers) + 1:

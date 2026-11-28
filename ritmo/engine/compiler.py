@@ -23,6 +23,7 @@ OUTPUTS = {
     "condition": {"outColor"}, "blendColors": {"output"}, "blendTwoAttr": {"output"}, "clamp": {"output"},
     "setRange": {"outValue"}, "remapValue": {"outValue", "outColor"}, "unitConversion": {"output"},
     "addDoubleLinear": {"output"}, "multDoubleLinear": {"output"}, "distanceBetween": {"distance"},
+    "addDL": {"output"}, "multDL": {"output"}, "distanceBetweenDL": {"distance"},
     "vectorProduct": {"output"}, "choice": {"output"}, "multMatrix": {"matrixSum"}, "wtAddMatrix": {"matrixSum"},
     "inverseMatrix": {"outputMatrix"}, "decomposeMatrix": {"outputTranslate", "outputRotate", "outputScale", "outputQuat", "outputShear"},
     "composeMatrix": {"outputMatrix"}, "pickMatrix": {"outputMatrix"}, "blendMatrix": {"outputMatrix"}, "aimMatrix": {"outputMatrix"},
@@ -176,7 +177,26 @@ class Compiler:
                     continue
                 self.comp_in[(dn, dp)].append((dc, sn, sp, sc))
             self.incoming[(dn, dp, dc)] = (sn, sp, sc)
+        # deformers toolanim does not compute pass their input through (the mesh keeps its shape instead of
+        # collapsing to the origin)
+        self.GEO_DEFORMERS = set(type(self).GEO_DEFORMERS)
+        self.pass_types = set()
+        for (dn, dp, dc) in self.incoming:
+            if dp.startswith("input[") and dp.endswith("].inputGeometry"):
+                t = self.nodes[dn]["type"]
+                if not hasattr(self, "c_" + t):
+                    self.pass_types.add(t)
+                    self.GEO_DEFORMERS.add(t)
         self._reset_state()
+
+    def cfn(self, n):
+        fn = getattr(self, "c_" + n["type"], None)
+        if fn is None and n["type"] in self.pass_types:
+            return self.c__passthrough
+        return fn
+
+    def c__passthrough(self, n):
+        self._deformer(n, lambda nm, gi, off, out, desc: self.prog.emit("GEOCOPY", [off, out, desc["n"]]))
 
     def _reset_state(self):
         self.prog = Program()
@@ -472,7 +492,8 @@ class Compiler:
         self.gslots[k] = (off, desc)
 
     # ------------------------------------------------------------------ ordering (by node parts)
-    GEO_DEFORMERS = {"skinCluster", "blendShape", "cluster", "softMod", "ffd", "tweak", "wire", "shrinkWrap"}
+    GEO_DEFORMERS = {"skinCluster", "blendShape", "cluster", "softMod", "ffd", "tweak", "wire", "shrinkWrap",
+                     "tension", "textureDeformer", "deltaMush"}
     LOCAL_PLUGS = {"translate", "rotate", "scale", "rotateOrder", "rotateAxis", "shear", "rotatePivot",
                    "rotatePivotTranslate", "scalePivot", "scalePivotTranslate", "jointOrient",
                    "segmentScaleCompensate", "inverseScale"}
@@ -554,7 +575,7 @@ class Compiler:
         """Dry compile in arbitrary order, recording which plugs each part reads."""
         self.reads = defaultdict(set)
         for n in self.nodes.values():
-            fn = getattr(self, "c_" + n["type"], None)
+            fn = self.cfn(n)
             if fn is None:
                 continue
             for part in self.parts(n):
@@ -669,8 +690,12 @@ class Compiler:
             if k in gend:
                 self.repeat_ranges.append((gend.pop(k), len(self.prog.P)))
             n = self.nodes[name]
-            fn = getattr(self, "c_" + n["type"], None)
-            if fn is None:
+            fn = self.cfn(n)
+            if fn is None or fn == self.c__passthrough:
+                if fn is not None:
+                    self.part = part
+                    self.prog.owner = name
+                    fn(n)
                 if part in (None, "local", "g0"):
                     unsupported[n["type"]] += 1
                 continue
@@ -736,11 +761,15 @@ class Compiler:
         for k in self.nodes[nm]["values"]:
             if k.startswith(base + "["):
                 keys.add(k)
-        for (dn, dp, dc) in self.incoming:
-            if dn == nm and dp.startswith(base + "["):
-                keys.add(dp)
-        for (dn, dp) in self.comp_in:
-            if dn == nm and dp.startswith(base + "["):
+        idx_in = getattr(self, "_plugs_by_node", None)
+        if idx_in is None:          # destination plugs per node (incoming / component connections), built once
+            idx_in = self._plugs_by_node = defaultdict(set)
+            for (dn, dp, dc) in self.incoming:
+                idx_in[dn].add(dp)
+            for (dn, dp) in self.comp_in:
+                idx_in[dn].add(dp)
+        for dp in idx_in.get(nm, ()):
+            if dp.startswith(base + "["):
                 keys.add(dp)
         def idx(k):
             try:
@@ -823,6 +852,16 @@ class Compiler:
         nm = n["name"]
         self.prog.emit("DISTANCE", [self.inp(nm, "point1", 3), self.inp(nm, "inMatrix1", 16), self.inp(nm, "point2", 3),
                                     self.inp(nm, "inMatrix2", 16), self.oslot(nm, "distance", 1)])
+
+    # Maya's "DL" variants (double linear, used by AdvancedSkeleton rigs) compute the same thing
+    def c_multDL(self, n):
+        self.c_multDoubleLinear(n)
+
+    def c_addDL(self, n):
+        self.c_addDoubleLinear(n)
+
+    def c_distanceBetweenDL(self, n):
+        self.c_distanceBetween(n)
 
     def c_vectorProduct(self, n):
         nm = n["name"]
@@ -1260,6 +1299,10 @@ class Compiler:
 
     def c_cluster(self, n):
         def emit(nm, gi, off, out, desc):
+            if not any(self._has(nm, p) or (nm, p, -1) in self.incoming
+                       for p in ("clusterXforms.weightedMatrix", "clusterXforms", "matrix", "weightedMatrix")):
+                self.prog.emit("GEOCOPY", [off, out, desc["n"]])     # no handle: Maya leaves the points alone
+                return
             if self.ival(nm, "relative") > 0.5:
                 M = self._mat_mult(self.inp(nm, "clusterXforms.preMatrix", 16), self.inp(nm, "clusterXforms.weightedMatrix", 16),
                                    self.inp(nm, "clusterXforms.postMatrix", 16))
@@ -1400,6 +1443,140 @@ class Compiler:
                                           self.prog.dput(self.blob[dd["vn%d" % gi]]) if isinstance(dd.get("vn%d" % gi), str) else -1,
                                           self.prog.dput(self.blob[dd["bp%d" % gi]]) if isinstance(dd.get("bp%d" % gi), str) else -1,
                                           int(self.ival(nm, "shapePreservationEnable", 0))])
+        self._deformer(n, emit)
+
+    def _edges_csr(self, desc):
+        """Symmetric vertex adjacency (polygon edges) of a mesh descriptor: rowptr, cols, border flags."""
+        pc = self.blob[desc["polyCounts"]].astype(np.int64).reshape(-1)
+        pv = self.blob[desc["polyVerts"]].astype(np.int64).reshape(-1)
+        nv = desc["n"]
+        starts = np.concatenate([[0], np.cumsum(pc)[:-1]])
+        a = pv.copy()
+        nxt = np.arange(len(pv)) + 1
+        ends = starts + pc
+        nxt[ends - 1] = starts
+        b = pv[nxt]
+        lo = np.minimum(a, b); hi = np.maximum(a, b)
+        key = lo * nv + hi
+        uk, cnt = np.unique(key, return_counts=True)
+        e0 = uk // nv; e1 = uk % nv
+        border = np.zeros(nv, np.int64)
+        border[e0[cnt == 1]] = 1; border[e1[cnt == 1]] = 1
+        r = np.concatenate([e0, e1]); c = np.concatenate([e1, e0])
+        o = np.lexsort((c, r)); r = r[o]; c = c[o]
+        rowptr = np.zeros(nv + 1, np.int64)
+        np.add.at(rowptr, r + 1, 1)
+        return np.cumsum(rowptr), c, border
+
+    def c_tension(self, n):
+        def emit(nm, gi, off, out, desc):
+            # Measured against Maya 2024 on production rigs (posed elbows / knees): its output equals its input
+            # to 1e-4, so it is passed through unless RITMO_TENSION asks for the edge-length relaxation.
+            if not os.environ.get("RITMO_TENSION") or not isinstance(desc.get("polyCounts"), str)                     or not isinstance(desc.get("points"), str):
+                self.prog.emit("GEOCOPY", [off, out, desc["n"]])
+                return
+            rowptr, cols, border = self._edges_csr(desc)
+            P0 = self.blob[desc["points"]].astype(float).reshape(-1, 3)
+            rows = np.repeat(np.arange(desc["n"]), np.diff(rowptr))
+            rest = np.linalg.norm(P0[cols] - P0[rows], axis=1)
+            pin = self.prog.iput(border) if self.ival(nm, "pinBorderVertices", 1.0) > 0.5 else -1
+            self.prog.emit("TENSION", [off, out, desc["n"], self.prog.iput(rowptr), self.prog.iput(cols), self.prog.dput(rest),
+                                       int(self.ival(nm, "smoothingIterations", 10)), self.inp(nm, "smoothingStep", 1, 0.5),
+                                       self.inp(nm, "stretchConstraint", 1, 1.0), self.inp(nm, "squashConstraint", 1, 0.0),
+                                       self.inp(nm, "envelope", 1, 1.0), pin])
+        self._deformer(n, emit)
+
+    def _ring_csr(self, desc):
+        """One-ring of every vertex ordered around it (fan order, for the delta mush frames) + border flags."""
+        pc = self.blob[desc["polyCounts"]].astype(np.int64).reshape(-1)
+        pv = self.blob[desc["polyVerts"]].astype(np.int64).reshape(-1)
+        nv = desc["n"]
+        nxt_of = [dict() for _ in range(nv)]       # vertex -> {neighbour: next neighbour around the fan}
+        s = 0
+        for c in pc:
+            f = pv[s:s + c]
+            for k in range(c):
+                v = f[k]; a = f[(k + 1) % c]; b = f[(k - 1) % c]
+                nxt_of[v][int(a)] = int(b)
+            s += c
+        rowptr = [0]; cols = []; border = np.zeros(nv, np.int64)
+        for v in range(nv):
+            m = nxt_of[v]
+            if not m:
+                rowptr.append(len(cols)); continue
+            targets = set(m.values())
+            starts = [x for x in m if x not in targets]
+            if starts:
+                border[v] = 1
+            cur = starts[0] if starts else next(iter(m))
+            ring = [cur]; seen = {cur}
+            while True:                      # walk around the fan
+                nx = m.get(cur)
+                if nx is None or nx in seen:
+                    break
+                ring.append(nx); seen.add(nx); cur = nx
+            for x in list(m.values()) + list(m):     # non-manifold leftovers
+                if x not in seen:
+                    ring.append(x); seen.add(x)
+            cols += ring
+            rowptr.append(len(cols))
+        return np.asarray(rowptr, np.int64), np.asarray(cols, np.int64), border
+
+    def c_deltaMush(self, n):
+        from .vm import dm_smooth, dm_frames
+
+        def emit(nm, gi, off, out, desc):
+            topo = desc if isinstance(desc.get("polyCounts"), str) else None
+            if topo is None:
+                for dm in self.data.get("display", []):
+                    g = dm.get("geo") or {}
+                    if g.get("n") == desc["n"] and isinstance(g.get("polyCounts"), str):
+                        topo = g
+                        break
+            if topo is None or not isinstance(desc.get("points"), str):
+                self.warnings.append("deltaMush %s: no topology, passed through" % nm)
+                self.prog.emit("GEOCOPY", [off, out, desc["n"]])
+                return
+            rowptr, cols, border = self._ring_csr(topo)
+            iters = int(self.ival(nm, "smoothingIterations", 10))
+            step = float(self.ival(nm, "smoothingStep", 0.5))
+            pin = border.astype(bool) if self.ival(nm, "pinBorderVertices", 1.0) > 0.5 else np.zeros(desc["n"], bool)
+            P0 = self.blob[desc["points"]].astype(float).reshape(-1, 3)
+            dw = float(self.ival(nm, "distanceWeight", 0.0))
+            S0 = dm_smooth(P0, rowptr, cols, iters, step, pin, dw)
+            F0 = dm_frames(S0, rowptr, cols)
+            delta = np.einsum("nij,nj->ni", F0, P0 - S0)          # rest detail in the smoothed rest frames
+            wo, mo, nm_ = self._w(n, gi)
+            self.prog.emit("DELTAMUSH", [off, out, desc["n"], self.prog.iput(rowptr), self.prog.iput(cols), len(cols),
+                                         self.prog.dput(delta.reshape(-1)), iters, self.inp(nm, "smoothingStep", 1, 0.5),
+                                         self.inp(nm, "envelope", 1, 1.0), self.inp(nm, "displacement", 1, 1.0),
+                                         self.prog.iput(pin.astype(np.int64)), wo, mo, nm_,
+                                         self.inp(nm, "distanceWeight", 1, 0.0)])
+        self._deformer(n, emit)
+
+    def c_textureDeformer(self, n):
+        def emit(nm, gi, off, out, desc):
+            # vertex normals from the polygons (Maya: average of the face normals); the deformed mesh has the
+            # topology of its display mesh
+            topo = desc if isinstance(desc.get("polyCounts"), str) else None
+            if topo is None:
+                for dm in self.data.get("display", []):
+                    g = dm.get("geo") or {}
+                    if g.get("n") == desc["n"] and isinstance(g.get("polyCounts"), str):
+                        topo = g
+                        break
+            if topo is not None:
+                pc = self.blob[topo["polyCounts"]].astype(np.int64).reshape(-1)
+                pv = self.blob[topo["polyVerts"]].astype(np.int64).reshape(-1)
+                tris = np.concatenate([np.cumsum(np.concatenate([[0], pc])), pv])   # offsets (nf+1) then vertices
+                ntri = len(pc)
+            else:
+                tris = np.zeros(1, np.int64); ntri = 0
+            wo, mo, nm_ = self._w(n, gi)
+            self.prog.emit("TEXDEFORM", [off, out, desc["n"], self.inp(nm, "envelope", 1, 1.0), self.inp(nm, "strength", 1, 1.0),
+                                         self.inp(nm, "offset", 1, 0.0), self.inp(nm, "direction", 1, 0.0),
+                                         self.inp(nm, "texture", 3), self.inp(nm, "vectorStrength", 3, [1, 1, 1]),
+                                         self.inp(nm, "vectorOffset", 3), self.prog.iput(tris), ntri, wo, mo, nm_])
         self._deformer(n, emit)
 
     def c_tweak(self, n):

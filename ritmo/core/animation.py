@@ -33,7 +33,10 @@ class AnimCurve:
         self.recompute()
 
     # ---------------------------------------------------------------- editing
+    rev = 0                    # bumped on every edit: tells the scene cache which rigs changed
+
     def _sync(self):
+        self.rev += 1
         self.keys.sort(key=lambda k: k.t)
         self._times = [k.t for k in self.keys]
 
@@ -65,6 +68,7 @@ class AnimCurve:
 
     def recompute(self):
         """Compute slopes for keys whose tangents are not fixed (Maya-like)."""
+        self.rev += 1
         ks = self.keys
         n = len(ks)
         for i, k in enumerate(ks):

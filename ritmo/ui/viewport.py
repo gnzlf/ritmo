@@ -142,6 +142,9 @@ def compute_normals(pts, tris):
     return (n / l[:, None]).astype(np.float32)
 
 
+_IDENT = np.identity(4)
+_IDENT.setflags(write=False)
+
 class Camera:
     def __init__(self):
         self.target = np.array([0.0, 8.0, 0.0])
@@ -185,7 +188,7 @@ class Viewport(QOpenGLWidget):
         self.stroke = None
         self.brush_pos = None
         self.select_visible = False    # Rumba: box selection only picks controls that are not hidden by meshes
-        self.maya_lighting = False     # Shading > Maya default lighting (light from the camera, like a playblast)
+        self.maya_lighting = True      # Shading > Maya default lighting (light from the camera, like Maya / a playblast)
         self.maya_gain = 1.0
         self.space = "world"
         self.ghosts = False
@@ -202,8 +205,8 @@ class Viewport(QOpenGLWidget):
         self.fps_hist = []
         self.snaps = None
         # lighting
-        self.shadows = True
-        self.ssao = True
+        self.shadows = False           # Maya's viewport has no shadows / AO by default (Shading menu turns them on)
+        self.ssao = False
         self.lit = True
         self.floor = False             # Maya shows a grid, not a floor (Show > Grid / floor turns it on)
         self.bg_mode = 0               # Alt+B: 0 gradient, 1 dark grey, 2 light grey, 3 black
@@ -218,6 +221,10 @@ class Viewport(QOpenGLWidget):
         self.set_sel = None           # (set index, object path) selected in set dressing
         self.set_pick = []            # pid - SET_PID -> (set index, path)
         self._bounds = (None, None)
+        self._pal_key = None
+        self._pal_bases = None
+        self._vis_key = None
+        self._vis = {}
 
     @property
     def cam(self):
@@ -320,6 +327,12 @@ class Viewport(QOpenGLWidget):
         return vao, len(data)
 
     def rebuild(self):
+        self._vis_key = None
+        self._pal_key = None
+        self._bounds = (None, None)
+        self._rebuild()
+
+    def _rebuild(self):
         """(Re)upload static geometry for all rigs."""
         if not self.ready:
             return
@@ -447,6 +460,24 @@ class Viewport(QOpenGLWidget):
         self.doneCurrent()
         self.update()
 
+    def _mesh_visibility(self):
+        """Which GPU meshes are drawn on this frame (rig / set visibility, display layers, keyed visibility)."""
+        scene = self.app.scene
+        key = (scene.frame, len(self.mesh_gpu), self.show_sets, tuple(r.visible for r in scene.rigs),
+               tuple((st.get("visible", True), repr(st.get("layers"))) for st in scene.sets))
+        if key == self._vis_key:
+            return self._vis
+        vis = []
+        sets = scene.sets
+        for g in self.mesh_gpu:
+            if g.get("static"):
+                vis.append(g["set"] < len(sets) and sets[g["set"]].get("visible", True) and self.show_sets
+                           and self._static_visible(g, sets[g["set"]]))
+            else:
+                vis.append(g["ri"] < len(scene.rigs) and scene.rigs[g["ri"]].visible and self._rig_mesh_visible(g))
+        self._vis_key, self._vis = key, vis
+        return vis
+
     def _rig_mesh_visible(self, g):
         """Rig meshes: visibility keyed in the Maya shot (per frame), else as the rig file shows them."""
         inst = self.app.scene.rigs[g["ri"]]
@@ -477,13 +508,15 @@ class Viewport(QOpenGLWidget):
         """Row-vector world delta of a set object (its override), identity if untouched."""
         sets = self.app.scene.sets
         if g["set"] >= len(sets):
-            return np.identity(4)
+            return _IDENT
         ov = sets[g["set"]].get("overrides", {}).get(g["path"])
+        anim = g.get("anim")
+        if not ov and anim is None:
+            return _IDENT
         M = np.identity(4)
         if ov:
             from ..io.sets import override_matrix
             M = override_matrix(ov, g["pivot"])
-        anim = g.get("anim")
         if anim is not None:          # animated prop (Alembic): override first, then the baked motion
             ts, D = anim
             sc = self.app.scene
@@ -597,6 +630,14 @@ class Viewport(QOpenGLWidget):
 
     # ------------------------------------------------------------------ painting
     def _upload_palettes(self, snaps):
+        key = (id(snaps), len(self.mesh_gpu))         # reset at the start of every paint
+        if self._pal_key == key and self._pal_bases is not None:
+            return self._pal_bases
+        bases = self._upload_palettes_now(snaps)
+        self._pal_key, self._pal_bases = key, bases
+        return bases
+
+    def _upload_palettes_now(self, snaps):
         mats = []
         bases = {}
         base = 0
@@ -661,13 +702,14 @@ class Viewport(QOpenGLWidget):
             hi = g_sel["pid"] if g_sel is not None else hi
         gl.glUniform1f(self._uloc(p, "hiPid"), float(hi if not pick and color is None else 0))
         gl.glUniform3f(self._uloc(p, "eye"), *self.cam.eye())
-        for g in self.mesh_gpu:
-            if g.get("static"):
-                sets = self.app.scene.sets
-                if g["set"] >= len(sets) or not sets[g["set"]].get("visible", True) or (color is not None) or not self.show_sets \
-                        or not self._static_visible(g, sets[g["set"]]):
-                    continue
-            elif not self.app.scene.rigs[g["ri"]].visible or not self._rig_mesh_visible(g):
+        vis = self._mesh_visibility()
+        gl.glUniform1i(self._uloc(p, "useTex"), 0)
+        gl.glUniform1f(self._uloc(p, "texGain"), 1.0)
+        gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain))
+        gl.glUniform1f(self._uloc(p, "mayaLift"), 0.0)
+        cur = (0, 1.0, False, 0, 0, None, None, None)     # uniform state already set (useTex, gain, pbr, tex, tile, rgb)
+        for k, g in enumerate(self.mesh_gpu):
+            if not vis[k] or (color is not None and g.get("static")):
                 continue
             gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"], g.get("set"))])
             gl.glBindVertexArray(g["vao"])
@@ -676,30 +718,41 @@ class Viewport(QOpenGLWidget):
                     md = g["materials"][mat] if mat < len(g["materials"]) else {}
                     c = md.get("color") or g["color"]
                     tid = self.textures.for_material(md, tile, g["base_dirs"]) if self.show_textures else 0
-                    gl.glUniform1i(self._uloc(p, "useTex"), 1 if tid else 0)
-                    gl.glUniform1f(self._uloc(p, "texGain"), float(md.get("weight", 1.0) or 1.0))
                     # Maya VP2 shades physically based materials (standardSurface) much darker than lambert/blinn
                     pbr = bool(md.get("pbr"))
-                    gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain * (0.36 if pbr else 1.0)))
-                    gl.glUniform1f(self._uloc(p, "mayaLift"), 0.03 if pbr else 0.0)
-                    if tid:
-                        gl.glActiveTexture(gl.GL_TEXTURE6)
-                        gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
-                        gl.glUniform1i(self._uloc(p, "diffTex"), 6)
-                        gl.glUniform2f(self._uloc(p, "tileOff"), float((tile - 1001) % 10), float((tile - 1001) // 10))
-                        gl.glActiveTexture(gl.GL_TEXTURE0)
-                    gl.glUniform4f(self._uloc(p, "color"), c[0], c[1], c[2], alpha)
+                    # uniforms only when they change: hundreds of material groups per frame in a crowd shot
+                    st = (1 if tid else 0, float(md.get("weight", 1.0) or 1.0), pbr, tid, tile if tid else 0,
+                          c[0], c[1], c[2])
+                    if st != cur:
+                        if st[0] != cur[0]:
+                            gl.glUniform1i(self._uloc(p, "useTex"), st[0])
+                        if st[1] != cur[1]:
+                            gl.glUniform1f(self._uloc(p, "texGain"), st[1])
+                        if pbr != cur[2]:
+                            gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain * (0.36 if pbr else 1.0)))
+                            gl.glUniform1f(self._uloc(p, "mayaLift"), 0.03 if pbr else 0.0)
+                        if tid and (tid != cur[3] or tile != cur[4]):
+                            gl.glActiveTexture(gl.GL_TEXTURE6)
+                            gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
+                            gl.glUniform1i(self._uloc(p, "diffTex"), 6)
+                            gl.glUniform2f(self._uloc(p, "tileOff"), float((tile - 1001) % 10), float((tile - 1001) // 10))
+                            gl.glActiveTexture(gl.GL_TEXTURE0)
+                        if st[5:] != cur[5:]:
+                            gl.glUniform4f(self._uloc(p, "color"), c[0], c[1], c[2], alpha)
+                        cur = st
                     gl.glDrawElements(gl.GL_TRIANGLES, count, gl.GL_UNSIGNED_INT, ctypes.c_void_p(first * 4))
-                gl.glUniform1i(self._uloc(p, "useTex"), 0)
                 continue
             c = color or g["color"]
-            gl.glUniform1i(self._uloc(p, "useTex"), 0)
+            if cur[0] != 0:
+                gl.glUniform1i(self._uloc(p, "useTex"), 0)
+            cur = (0, cur[1], cur[2], 0, 0, None, None, None)
             gl.glUniform4f(self._uloc(p, "color"), c[0], c[1], c[2], alpha)
             gl.glDrawElements(gl.GL_TRIANGLES, g["count"], gl.GL_UNSIGNED_INT, None)
         gl.glBindVertexArray(0)
 
     def paintGL(self):
         t0 = time.perf_counter()
+        self._pal_key = None
         gl.glViewport(0, 0, int(self.width() * self.devicePixelRatioF()), int(self.height() * self.devicePixelRatioF()))
         # QPainter (overlay) changes GL state: restore what the 3D passes need
         gl.glEnable(gl.GL_DEPTH_TEST); gl.glDepthFunc(gl.GL_LESS); gl.glDepthMask(gl.GL_TRUE)
@@ -770,8 +823,9 @@ class Viewport(QOpenGLWidget):
         self._draw_overlay(t0)
 
     def _scene_bounds(self, snaps):
-        key = id(snaps)
-        if self._bounds[0] == key:
+        key = (self.app.scene.frame, len(snaps), tuple(r.visible for r in self.app.scene.rigs)) if self.drag is not None \
+            else id(snaps)
+        if self._bounds[0] == key or (self.drag is not None and self._bounds[1] is not None):
             return self._bounds[1]
         lo = np.full(3, np.inf); hi = np.full(3, -np.inf)
         for ri, sn in enumerate(snaps):
@@ -830,30 +884,60 @@ class Viewport(QOpenGLWidget):
         if getattr(self, "_cb_n", None) != len(self.curve_draws):
             self._build_curve_batch()
             self._cb_n = len(self.curve_draws)
+            # per rig: its curves and points, so only the rigs whose pose changed are transformed again
+            K = len(self.curve_draws)
+            self._cb_ri = np.asarray([d[0] for d in self.curve_draws], np.int64) if K else np.zeros(0, np.int64)
+            self._cb_kidx = {(d[0], d[1].name): k for k, d in enumerate(self.curve_draws)}
+            self._cb_rigs = {}
+            own_ri = self._cb_ri[self._cb_owner] if len(self._cb_owner) else np.zeros(0, np.int64)
+            for ri in sorted(set(self._cb_ri.tolist())):
+                ks = np.nonzero(self._cb_ri == ri)[0]
+                pts = np.nonzero(own_ri == ri)[0]
+                local = np.searchsorted(ks, self._cb_owner[pts])
+                self._cb_rigs[ri] = (ks, [self.curve_draws[k][1].name for k in ks], pts, local,
+                                     np.c_[self._cb_pts[pts], np.ones(len(pts))])
+            self._cb_W = np.zeros((len(self._cb_pts), 3), np.float32)
+            self._cb_src = {}
+            self._cb_data_key = None
         if not len(self._cb_owner):
             return
-        mats = np.empty((len(self.curve_draws), 4, 4))
+        changed = False
+        ident = np.identity(4)
+        for ri, (ks, names, pts, local, Ph) in self._cb_rigs.items():
+            if ri >= len(snaps):
+                continue
+            ctrl = snaps[ri]["ctrl"]
+            if self._cb_src.get(ri) is ctrl:
+                continue
+            mats = np.stack([ctrl.get(nm, ident) for nm in names]) if names else np.zeros((0, 4, 4))
+            self._cb_W[pts] = np.einsum("ni,nij->nj", Ph, mats[local])[:, :3]
+            self._cb_src[ri] = ctrl
+            changed = True
         sel = self.app.selection
-        cols = self._cb_col.copy()
-        for k, (ri, n, first, count, col) in enumerate(self.curve_draws):
-            m = snaps[ri]["ctrl"].get(n.name)
-            mats[k] = m if m is not None else np.identity(4)
-        hidden = np.array([not self.app.scene.rigs[ri].visible for ri, n, f, c, col in self.curve_draws])
-        if sel:
-            selk = np.array([(ri, n.name) in sel for ri, n, f, c, col in self.curve_draws])
-            cols[selk[self._cb_owner]] = (0.26, 1.0, 0.64)
-            lead = np.array([(ri, n.name) == sel[-1] for ri, n, f, c, col in self.curve_draws])
-            cols[lead[self._cb_owner]] = (1.0, 1.0, 1.0)
-        M = mats[self._cb_owner]
-        P = self._cb_pts
-        W = np.einsum("ni,nij->nj", np.hstack([P, np.ones((len(P), 1))]), M)[:, :3]
-        keep = ~hidden[self._cb_owner[self._cb_seg]]
-        idx = self._cb_seg[keep]
-        data = np.hstack([W[idx], cols[idx]]).astype(np.float32)
+        vis = tuple(r.visible for r in self.app.scene.rigs)
+        key = (tuple(sel), vis)
+        if changed or key != self._cb_data_key:
+            cols = self._cb_col.copy()
+            if sel:
+                K = len(self.curve_draws)
+                selk = np.zeros(K, bool)
+                for it in sel:
+                    k = self._cb_kidx.get(tuple(it))
+                    if k is not None:
+                        selk[k] = True
+                cols[selk[self._cb_owner]] = (0.26, 1.0, 0.64)
+                lk = self._cb_kidx.get(tuple(sel[-1]))
+                if lk is not None:
+                    cols[self._cb_owner == lk] = (1.0, 1.0, 1.0)
+            hidden = ~np.asarray(vis, bool)[self._cb_ri] if len(vis) else np.zeros(len(self._cb_ri), bool)
+            keep = ~hidden[self._cb_owner[self._cb_seg]]
+            idx = self._cb_seg[keep]
+            self._cb_data = np.ascontiguousarray(np.hstack([self._cb_W[idx], cols[idx]]), np.float32)
+            self._cb_data_key = key
         gl.glUseProgram(self.line_prog)
         gl.glLineWidth(2.0)
         gl.glDisable(gl.GL_DEPTH_TEST)
-        self._draw_dyn(data, gl.GL_LINES, (1, 1, 1, 1), vertex_color=True)
+        self._draw_dyn(self._cb_data, gl.GL_LINES, (1, 1, 1, 1), vertex_color=True)
         gl.glLineWidth(1.0)
         gl.glEnable(gl.GL_DEPTH_TEST)
 
@@ -1324,7 +1408,7 @@ class Viewport(QOpenGLWidget):
         dmouse = np.array([pos.x() - st["last"].x(), pos.y() - st["last"].y()])
         st["last"] = pos
         px, py = pos.x(), pos.y()
-        changed = False
+        changed = set()
         for ri, inst in enumerate(scene.rigs):
             if not inst.visible:
                 continue
@@ -1365,7 +1449,7 @@ class Viewport(QOpenGLWidget):
                     keys[f] = cur.copy() if cur is not None else np.zeros((m["n"], 3))
                 if typ == "erase":
                     keys[f][idx] *= (1.0 - np.clip(abs(s) * w, 0, 1))[:, None]
-                    changed = True
+                    changed.add(ri)
                     continue
                 N = topo.normals(P)
                 if typ == "push":
@@ -1390,9 +1474,9 @@ class Viewport(QOpenGLWidget):
                 full = np.zeros((m["n"], 3)); full[idx] = dW
                 P0 = np.asarray(raw[mi], float)
                 keys[f] += to_local(topo, P0, full)
-                changed = True
+                changed.add(ri)
         if changed:
-            scene.invalidate([f])
+            scene.invalidate([f], rigs=sorted(changed))
             self.poseEdited.emit(False)
         self.update()
 

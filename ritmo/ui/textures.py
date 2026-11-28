@@ -33,6 +33,7 @@ class TextureCache:
 
     def __init__(self):
         self.tex = {}
+        self._mat = {}          # (texture, tile, base dirs) -> GL id: no file system access while drawing
 
     def get(self, path):
         if not path:
@@ -75,6 +76,13 @@ class TextureCache:
         return tid
 
     def for_material(self, mat, tile, base_dirs=()):
+        key = (mat.get("texture"), tile, tuple(base_dirs) if base_dirs else ())
+        tid = self._mat.get(key)
+        if tid is None:
+            tid = self._mat[key] = self._for_material(mat, tile, base_dirs)
+        return tid
+
+    def _for_material(self, mat, tile, base_dirs=()):
         p = resolve_path(mat.get("texture"), base_dirs)
         if not p:
             return 0
@@ -88,6 +96,7 @@ class TextureCache:
             if ids:
                 gl.glDeleteTextures(len(ids), ids)
         self.tex = {}
+        self._mat = {}
 
 
 def build_render_mesh(tris, tri_uv, tri_mat, uvs, n_materials, udim=True):

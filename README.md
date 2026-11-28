@@ -201,9 +201,11 @@ Los atajos de vista (F, A, 4–7, I…) son del panel que tiene el foco, como en
 
 Se abren shots con muchos personajes y **referencias anidadas** (por ejemplo, un layout que referencia extras): cada rig se exporta por separado una sola vez, los sets se exportan con sus deformaciones del shot y se mira por la **RENDER_CAM** si existe. Un shot de 18 rigs y 2 sets evalúa a ~114 ms por frame.
 
+**Animar escenas grandes de forma fluida.** Cada rig guarda su propia caché de frames: al mover o poner una key en un personaje solo se recalcula ese personaje, y el resto de la escena se reutiliza. En ese shot de 18 rigs, dibujar el viewport cuesta ~8–14 ms; arrastrar un control del personaje principal, ~48 ms por paso (evaluación incluida); y recalcular todo el rango después de una key, ~2 s en segundo plano (antes, 8 s). El viewport arranca como el de Maya: luz por defecto, sin sombras ni oclusión ambiental (se activan en *Shading*). Los constraints creados en el propio shot sobre nodos del rig (por ejemplo, un personaje pegado a otro objeto) se hornean frame a frame para que cada personaje quede donde lo pone Maya.
+
 ## Deformadores y velocidad
 
-Además de skinCluster, blendShape (incluidos los targets en tangent space), cluster, softMod, ffd/lattice, tweak, IK, constraints y folículos, el motor evalúa **wire** y **shrinkWrap**. Cuando un trozo del rig no tiene equivalente (por ejemplo, un parpadeo hecho con una esfera NURBS, wrap y deltaMush), el exportador lo muestrea en Maya en función de los controles que lo mueven y toolanim lo interpola.
+Además de skinCluster, blendShape (incluidos los targets en tangent space), cluster, softMod, ffd/lattice, tweak, IK, constraints y folículos, el motor evalúa **wire**, **shrinkWrap**, **textureDeformer** y **tension**. Un deformador que toolanim todavía no calcula deja pasar la malla tal cual (nunca la hace desaparecer). Cuando un trozo del rig no tiene equivalente (por ejemplo, un parpadeo hecho con una esfera NURBS, wrap y deltaMush), el exportador lo muestrea en Maya en función de los controles que lo mueven y toolanim lo interpola.
 
 Velocidad de evaluación de un shot real (154 frames, rig de producción, sin dibujar), con `python tests/speed_compare.py shot.ma [copias]`:
 
