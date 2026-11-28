@@ -102,6 +102,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cache_timer = QtCore.QTimer(self)
         self.cache_timer.timeout.connect(self._cache_step)
         self.scene.listeners.append(self._on_invalidate)
+        self.scene.snapshot_hooks.append(self.viewport.prepare_snapshot)   # GPU-ready frames while caching
         self._default_shortcuts = {"%s/%s" % (m, a.text()): a.shortcut().toString() for m, a in extras.all_actions(self)}
         extras.apply_saved_shortcuts(self)
         # autosave (Rumba-like: General -> Autosave). RITMO_AUTOSAVE=seconds, 0 disables.
@@ -118,6 +119,26 @@ class MainWindow(QtWidgets.QMainWindow):
         if sec > 0:
             self.autosave_timer.start(sec * 1000)
         mayalayout.restore(self)            # the layout the user left (panels moved, tabbed, floated)
+        from .. import api
+        api.attach(app=self)                # scripting API: `import toolanim as ta`
+        sys.modules.setdefault("toolanim", api)
+        QtCore.QTimer.singleShot(0, self._run_startup_scripts)
+
+    def _run_startup_scripts(self):
+        """%LOCALAPPDATA%/toolanim/scripts/startup/*.py run once the window is up (shelf buttons, helpers)."""
+        from .. import api
+        if os.environ.get("RITMO_NO_STARTUP_SCRIPTS") == "1":
+            return
+        try:
+            d = api.startup_dir()
+        except OSError:
+            return
+        for fn in sorted(os.listdir(d)):
+            if fn.endswith(".py"):
+                con = getattr(self, "_cmd_console", None) or extras.ScriptConsole(self)
+                self._cmd_console = con
+                with open(os.path.join(d, fn), encoding="utf-8") as fh:
+                    con.execute(fh.read(), fn)
 
     # ----------------------------------------------------------------- layout
     def _dock(self, title, w, area):
@@ -203,12 +224,18 @@ class MainWindow(QtWidgets.QMainWindow):
         act(v, "Manipulator smaller", lambda: self.viewport.manip_size(0.8), "-", vp_ctx)
         v.addSeparator()
         act(v, "Toggle ghosts", lambda: self.ghost_act.toggle(), "G")
+        act(v, "Isolate select (Maya Ctrl+1)", self.isolate_select, "Ctrl+1")
+        act(v, "Hide selected characters (Maya Ctrl+H)", self.hide_selected, "Ctrl+H")
+        act(v, "Show last hidden (Maya Ctrl+Shift+H)", self.show_last_hidden, "Ctrl+Shift+H")
         act(v, "Show / hide controls", self.toggle_controls, "Alt+A")
         self.cam_menu = v.addMenu("Look through")
         self.cam_menu.aboutToShow.connect(self._fill_cam_menu)
         self.dressing_act = act(v, "Set dressing (move objects of referenced sets)", self.toggle_set_dressing, "Ctrl+Shift+D")
         self.dressing_act.setCheckable(True)
         n = mb.addMenu("&Time")
+        act(n, "Add bookmark at current frame / playback range…", self.add_bookmark_dialog, "Ctrl+Shift+K")
+        act(n, "Clear bookmarks", self.clear_bookmarks)
+        n.addSeparator()
         act(n, "Play / stop", self.toggle_play, "Space")
         act(n, "Play / stop (Maya)", self.toggle_play, "Alt+V")
         act(n, "Go to start (Maya)", lambda: self.goto(self.scene.start), "Alt+Shift+V")
@@ -238,6 +265,12 @@ class MainWindow(QtWidgets.QMainWindow):
         act(t, "Insert time (1 frame at current frame)", lambda: self.shift_time(1), "Ins")
         act(t, "Remove time (1 frame at current frame)", lambda: self.shift_time(-1), "Shift+Ins")
         act(t, "Toggle world/local", self.toggle_space, "X")
+        t.addSeparator()
+        # Maya pickwalk: arrows walk the control hierarchy (in the viewport / outliner)
+        act(t, "Pickwalk up (parent control)", lambda: self.pickwalk("up"), "Up", self.vpanel)
+        act(t, "Pickwalk down (child control)", lambda: self.pickwalk("down"), "Down", self.vpanel)
+        act(t, "Pickwalk left (previous sibling)", lambda: self.pickwalk("left"), "Left", self.vpanel)
+        act(t, "Pickwalk right (next sibling)", lambda: self.pickwalk("right"), "Right", self.vpanel)
         wn = mb.addMenu("&Windows")
         self.windows_menu = wn
         act(wn, "Attribute Editor", self.show_attribute_editor, "Ctrl+A")
@@ -352,6 +385,100 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scene.frame = max(self.scene.start, min(self.scene.end, self.scene.frame))
         self._on_invalidate()
         self.refresh_panels()
+
+    # ----------------------------------------------------------------- Maya conveniences
+    def _control_parent(self, ri, node):
+        p = node.parent
+        while p is not None and not p.is_control:
+            p = p.parent
+        return p
+
+    def pickwalk(self, direction):
+        """Maya pickwalk on the control hierarchy: up = parent control, down = first child control,
+        left / right = previous / next control with the same parent control."""
+        if not self.selection:
+            return
+        new = []
+        for ri, name in self.selection:
+            rig = self.scene.rigs[ri].rig
+            node = rig.nodes[name]
+            target = None
+            if direction == "up":
+                target = self._control_parent(ri, node)
+            elif direction == "down":
+                frontier = list(node.children)
+                while frontier and target is None:
+                    nxt = []
+                    for c in frontier:
+                        if c.is_control:
+                            target = c
+                            break
+                        nxt += list(c.children)
+                    frontier = nxt
+            else:
+                par = self._control_parent(ri, node)
+                sib = [n for n in rig.controls if self._control_parent(ri, n) is par]
+                sib.sort(key=lambda n: n.name)
+                if len(sib) > 1:
+                    i = next(k for k, n in enumerate(sib) if n.name == name)
+                    target = sib[(i + (1 if direction == "right" else -1)) % len(sib)]
+            new.append((ri, target.name if target is not None else name))
+        self.set_selection(new)
+
+    def isolate_select(self):
+        """Maya isolate select: only the characters of the selection stay visible (again: everything back)."""
+        iso = getattr(self, "_isolate", None)
+        if iso is not None:
+            for r, v in zip(self.scene.rigs, iso["rigs"]):
+                r.visible = v
+            self.viewport.show_sets = iso["sets"]
+            self._isolate = None
+            self.status.showMessage("Isolate select off", 2000)
+        else:
+            keep = {ri for ri, _n in self.selection}
+            if not keep:
+                self.status.showMessage("Select a control of the character(s) to isolate", 2500)
+                return
+            self._isolate = {"rigs": [r.visible for r in self.scene.rigs], "sets": self.viewport.show_sets}
+            for ri, r in enumerate(self.scene.rigs):
+                r.visible = ri in keep
+            self.viewport.show_sets = False
+            self.status.showMessage("Isolate select: %d character(s) — Ctrl+1 again shows everything" % len(keep), 3000)
+        self.outliner.rebuild()
+        self.viewport.update()
+
+    def hide_selected(self):
+        """Maya Ctrl+H: hide the characters of the selection."""
+        ris = sorted({ri for ri, _n in self.selection})
+        if not ris:
+            return
+        for ri in ris:
+            self.scene.rigs[ri].visible = False
+        self._last_hidden = ris
+        self.set_selection([])
+        self.outliner.rebuild()
+        self.viewport.update()
+
+    def show_last_hidden(self):
+        """Maya Ctrl+Shift+H: show what Ctrl+H hid last."""
+        for ri in getattr(self, "_last_hidden", []):
+            if ri < len(self.scene.rigs):
+                self.scene.rigs[ri].visible = True
+        self.outliner.rebuild()
+        self.viewport.update()
+
+    def add_bookmark_dialog(self):
+        s = self.scene
+        name, ok = QtWidgets.QInputDialog.getText(self, "Time slider bookmark", "Name:", text="bookmark%d" % (len(s.bookmarks) + 1))
+        if not ok:
+            return
+        from .. import api
+        api.add_bookmark(name or "bookmark", s.frame, s.frame)
+        self.timeline.update()
+
+    def clear_bookmarks(self):
+        self.scene.bookmarks = []
+        self.timeline.update()
 
     def toggle_dock(self, title, show=None):
         from . import mayalayout

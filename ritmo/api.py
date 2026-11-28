@@ -1,0 +1,1190 @@
+"""toolanim scripting API.
+
+    import toolanim as ta            # inside toolanim: Windows > Script, the Command Line, or any .py you run
+    ta.select("hero:FKShoulder_L")
+    ta.set_attr("hero:FKShoulder_L.rotateZ", 45, key=True)
+    for f in ta.key_times():         # keys of the selected controls
+        print(f, ta.get_attr("hero:FKShoulder_L.rz", frame=f))
+
+Names work like Maya:
+  * control:   "namespace:Control"  (the namespace is the rig name in the Outliner; it may be left out when
+               only one rig has a control with that name)
+  * attribute: "namespace:Control.rotateX"; Maya short names work too (tx ty tz rx ry rz sx sy sz v).
+  * rotations are in degrees, translations in scene units, like Maya's Channel Box.
+Commands that take `targets` accept a control, an attribute, or a list of them; None means the selection.
+Every editing command is one undo step (group several with `with ta.undo_chunk():`).
+
+Outside the program (no window) the same commands work on a scene of their own:
+    from ritmo import api as ta
+    ta.load_rig("hero.rrig.json"); ta.set_key("hero:Root_M.tx", frame=10, value=5); ta.save_scene("shot.toolanim")
+
+`ta.commands()` lists every command, `ta.help("set_key")` documents one. docs/API.md is generated from this file.
+"""
+import contextlib
+import fnmatch
+import math
+import os
+
+__all__ = []
+_REGISTRY = {}          # name -> (category, function)
+_STATE = {"app": None, "scene": None, "chunk": 0}
+
+CATEGORIES = ["Scene", "Rigs and controls", "Selection", "Time", "Attributes", "Keys", "Animation layers",
+              "World space", "Tools", "Poses", "Viewport and UI", "Undo", "Help"]
+
+SHORT = {"tx": "translateX", "ty": "translateY", "tz": "translateZ", "rx": "rotateX", "ry": "rotateY",
+         "rz": "rotateZ", "sx": "scaleX", "sy": "scaleY", "sz": "scaleZ", "v": "visibility"}
+ROTATE_ORDERS = ["xyz", "yzx", "zxy", "xzy", "yxz", "zyx"]
+TANGENTS = ["auto", "spline", "clamped", "linear", "flat", "step", "fixed"]
+
+
+def command(category):
+    def deco(fn):
+        _REGISTRY[fn.__name__] = (category, fn)
+        __all__.append(fn.__name__)
+        return fn
+    return deco
+
+
+class ToolanimError(Exception):
+    """Raised for a name that does not exist, an ambiguous name, or a bad argument."""
+
+
+# ----------------------------------------------------------------------------- plumbing
+def attach(scene=None, app=None):
+    """Bind the API to a scene (and the main window when there is one). toolanim does this itself."""
+    _STATE["app"] = app
+    _STATE["scene"] = scene if scene is not None else (app.scene if app is not None else None)
+
+
+def _app():
+    return _STATE["app"]
+
+
+def _scene():
+    a = _STATE["app"]
+    if a is not None:
+        return a.scene
+    if _STATE["scene"] is None:
+        from .core.scene import Scene
+        _STATE["scene"] = Scene()
+    return _STATE["scene"]
+
+
+def _checkpoint():
+    if _STATE["chunk"] == 0:
+        _scene().checkpoint()
+
+
+def _changed(final=True):
+    a = _app()
+    if a is not None and _STATE["chunk"] == 0:
+        a.pose_changed(final)
+
+
+def _rig_index(ns):
+    for i, r in enumerate(_scene().rigs):
+        if r.namespace == ns:
+            return i
+    raise ToolanimError("no rig %r (rigs: %s)" % (ns, ", ".join(r.namespace for r in _scene().rigs) or "none"))
+
+
+def _ctrl(name):
+    """'ns:Control' -> (rig index, control)."""
+    s = _scene()
+    if isinstance(name, tuple):
+        return name
+    ns, _, c = name.rpartition(":")
+    if ns:
+        ri = _rig_index(ns)
+        if c not in s.rigs[ri].rig.nodes:
+            raise ToolanimError("%r has no control %r" % (ns, c))
+        return ri, c
+    hits = [i for i, r in enumerate(s.rigs) if c in r.rig.nodes]
+    if not hits:
+        raise ToolanimError("no control %r in the scene" % c)
+    if len(hits) > 1:
+        raise ToolanimError("%r exists in several rigs (%s): write 'rig:%s'" % (c, ", ".join(s.rigs[i].namespace for i in hits), c))
+    return hits[0], c
+
+
+def _attr(name):
+    """'ns:Control.attr' -> (rig index, channel id)."""
+    node, _, a = name.rpartition(".")
+    if not node:
+        raise ToolanimError("%r is not an attribute (write 'Control.rotateX')" % name)
+    ri, c = _ctrl(node)
+    cid = "%s.%s" % (c, SHORT.get(a, a))
+    if cid not in _scene().rigs[ri].rig.channels:
+        raise ToolanimError("%s has no animatable attribute %r" % (_full(ri, c), a))
+    return ri, cid
+
+
+def _full(ri, ctrl):
+    return "%s:%s" % (_scene().rigs[ri].namespace, ctrl)
+
+
+def _is_angle(ri, cid):
+    return getattr(_scene().rigs[ri].rig.channels[cid], "kind", "") == "angle"
+
+
+def _to_internal(ri, cid, v):
+    return math.radians(v) if _is_angle(ri, cid) else float(v)
+
+
+def _to_user(ri, cid, v):
+    return math.degrees(v) if _is_angle(ri, cid) else float(v)
+
+
+def _chans(ri, ctrl):
+    rig = _scene().rigs[ri].rig
+    return [c for c in ("%s.%s" % (ctrl, a) for a in rig.nodes[ctrl].attrs) if c in rig.channels]
+
+
+def _targets(targets):
+    """-> [(rig index, channel id)] for controls / attributes / lists; None = selected controls."""
+    if targets is None:
+        a = _app()
+        sel = a.selection if a is not None else _STATE.get("selection", [])
+        return [(ri, cid) for ri, c in sel for cid in _chans(ri, c)]
+    if isinstance(targets, str):
+        targets = [targets]
+    out = []
+    for t in targets:
+        if isinstance(t, str) and "." in t.rpartition(":")[2]:
+            out.append(_attr(t))
+        else:
+            ri, c = _ctrl(t)
+            out += [(ri, cid) for cid in _chans(ri, c)]
+    return out
+
+
+def _by_rig(pairs):
+    by = {}
+    for ri, cid in pairs:
+        by.setdefault(ri, [])
+        if cid not in by[ri]:
+            by[ri].append(cid)
+    return by
+
+
+def _frame(frame):
+    return _scene().frame if frame is None else frame
+
+
+# ============================================================================= Scene
+@command("Scene")
+def open_scene(path):
+    """Open a toolanim scene (.toolanim) or a Maya scene (.ma / .mb, needs Maya installed)."""
+    a = _app()
+    if a is not None:
+        a.open_scene(path)
+    elif path.lower().endswith((".ma", ".mb")):
+        open_maya_scene(path)
+    else:
+        _scene().load(path)
+
+
+@command("Scene")
+def save_scene(path=None):
+    """Save the scene (to `path`, or where it was last saved). Returns the path."""
+    s = _scene()
+    p = path or s.path
+    if not p:
+        raise ToolanimError("the scene was never saved: give a path")
+    s.save(p)
+    return p
+
+
+@command("Scene")
+def scene_path():
+    """Path of the current scene file, or None."""
+    return _scene().path
+
+
+@command("Scene")
+def open_maya_scene(path):
+    """Open a Maya animation scene: its referenced rigs, animation, sets, props and cameras."""
+    a = _app()
+    if a is not None:
+        return a.import_maya_shot(path)
+    from . import mayashot
+    res = mayashot.open_maya_scene(path, progress=lambda m: None)
+    s = _scene()
+    for ns, rig in res.get("rig_files", []):
+        s.add_rig(rig, ns)
+    s.import_animation(res["anim"])
+    return [ns for ns, _ in res.get("rig_files", [])]
+
+
+@command("Scene")
+def load_rig(path, namespace=None):
+    """Load a rig (.rrig.json exported from Maya). Returns its namespace."""
+    a = _app()
+    if a is not None:
+        a.load_rig(path, namespace=namespace)
+        return a.scene.rigs[-1].namespace
+    return _scene().add_rig(path, namespace).namespace
+
+
+@command("Scene")
+def reference_set(path):
+    """Reference an environment / prop (FBX, Alembic, USD)."""
+    a = _app()
+    if a is None:
+        return _scene().add_set(path)
+    a.reference_set(path)
+
+
+@command("Scene")
+def import_animation(path, rig=None):
+    """Apply a .ranim.json (from toolanim or Maya) to the rigs it names, or to `rig`. Returns (rigs, channels, missing)."""
+    _checkpoint()
+    res = _scene().import_animation(path, None if rig is None else _rig_index(rig))
+    _changed()
+    return res
+
+
+@command("Scene")
+def export_animation(path):
+    """Export the animation for Maya (.ranim.json; in Maya: ritmo_maya.import_animation())."""
+    _scene().export_animation(path)
+    return path
+
+
+# ============================================================================= Rigs and controls
+@command("Rigs and controls")
+def rigs():
+    """Namespaces of the rigs in the scene."""
+    return [r.namespace for r in _scene().rigs]
+
+
+@command("Rigs and controls")
+def controls(rig=None, pattern="*"):
+    """Controls as 'namespace:Control', of one rig or all, filtered by a wildcard ('*IK*', 'FK*_L')."""
+    out = []
+    for ri, r in enumerate(_scene().rigs):
+        if rig is not None and r.namespace != rig:
+            continue
+        out += [_full(ri, n.name) for n in r.rig.controls if fnmatch.fnmatchcase(n.name, pattern)]
+    return out
+
+
+@command("Rigs and controls")
+def exists(name):
+    """True when a control or attribute with that name exists."""
+    try:
+        (_attr if "." in name.rpartition(":")[2] else _ctrl)(name)
+        return True
+    except ToolanimError:
+        return False
+
+
+@command("Rigs and controls")
+def attributes(control):
+    """Animatable attributes of a control (long names: translateX, rotateY, ikFkBlend...)."""
+    ri, c = _ctrl(control)
+    return [cid.split(".", 1)[1] for cid in _chans(ri, c)]
+
+
+@command("Rigs and controls")
+def attribute_info(attr):
+    """{'type', 'min', 'max', 'default', 'enum', 'nice'} of an attribute (angles in degrees)."""
+    ri, cid = _attr(attr)
+    ch = _scene().rigs[ri].rig.channels[cid]
+    conv = (lambda v: None if v is None else _to_user(ri, cid, v))
+    return {"type": ch.kind, "min": conv(ch.minv), "max": conv(ch.maxv), "default": conv(ch.default),
+            "enum": list(ch.enum) if getattr(ch, "enum", None) else None, "nice": getattr(ch, "nice", cid)}
+
+
+@command("Rigs and controls")
+def parent(control):
+    """Parent node of a control (inside its rig), or None."""
+    ri, c = _ctrl(control)
+    p = _scene().rigs[ri].rig.nodes[c].parent
+    return None if p is None else _full(ri, p.name)
+
+
+@command("Rigs and controls")
+def mirror_name(control):
+    """The control on the other side ('FKArm_L' -> 'FKArm_R'), or None."""
+    from .core.tools import mirror_name as mn
+    ri, c = _ctrl(control)
+    m = mn(c)
+    return _full(ri, m) if m and m in _scene().rigs[ri].rig.nodes else None
+
+
+@command("Rigs and controls")
+def set_rig_visible(rig, visible=True):
+    """Show / hide a whole rig (Outliner eye)."""
+    _scene().rigs[_rig_index(rig)].visible = bool(visible)
+    refresh()
+
+
+# ============================================================================= Selection
+@command("Selection")
+def selected():
+    """Selected controls, the last one is the lead (like Maya)."""
+    a = _app()
+    sel = a.selection if a is not None else _STATE.get("selection", [])
+    return [_full(ri, c) for ri, c in sel]
+
+
+@command("Selection")
+def select(names, add=False):
+    """Select controls (a name or a list). add=True keeps the current selection."""
+    if isinstance(names, str):
+        names = [names]
+    new = [_ctrl(n) for n in names]
+    a = _app()
+    cur = (a.selection if a is not None else _STATE.get("selection", [])) if add else []
+    sel = list(dict.fromkeys(list(cur) + new))
+    if a is not None:
+        a.set_selection(sel)
+    else:
+        _STATE["selection"] = sel
+
+
+@command("Selection")
+def deselect(names):
+    """Remove controls from the selection."""
+    if isinstance(names, str):
+        names = [names]
+    drop = {_ctrl(n) for n in names}
+    a = _app()
+    sel = [x for x in (a.selection if a is not None else _STATE.get("selection", [])) if tuple(x) not in drop]
+    if a is not None:
+        a.set_selection(sel)
+    else:
+        _STATE["selection"] = sel
+
+
+@command("Selection")
+def clear_selection():
+    """Select nothing."""
+    a = _app()
+    if a is not None:
+        a.set_selection([])
+    else:
+        _STATE["selection"] = []
+
+
+@command("Selection")
+def select_all(rig=None):
+    """Select every control (of one rig, or of the scene)."""
+    select(controls(rig))
+
+
+# ============================================================================= Time
+@command("Time")
+def current_frame():
+    """The current frame."""
+    return _scene().frame
+
+
+@command("Time")
+def set_frame(frame):
+    """Go to a frame (like clicking the time slider)."""
+    a = _app()
+    if a is not None:
+        a.goto(int(round(frame)))
+    else:
+        _scene().set_frame(int(round(frame)))
+
+
+@command("Time")
+def playback_range():
+    """(start, end) of the playback range."""
+    s = _scene()
+    return s.start, s.end
+
+
+@command("Time")
+def set_playback_range(start, end):
+    """Set the playback range (range slider)."""
+    a = _app()
+    if a is not None:
+        a.start_spin.setValue(int(start)); a.end_spin.setValue(int(end))
+    else:
+        s = _scene(); s.start, s.end = int(start), int(end)
+
+
+@command("Time")
+def fps():
+    """Frames per second of the scene."""
+    return _scene().fps
+
+
+@command("Time")
+def set_fps(value):
+    """Set the frames per second."""
+    a = _app()
+    if a is not None:
+        a.fps_spin.setValue(float(value))
+    _scene().fps = float(value)
+
+
+@command("Time")
+def play():
+    """Start playback."""
+    a = _app()
+    if a is not None and not a.playing:
+        a.toggle_play()
+
+
+@command("Time")
+def stop():
+    """Stop playback."""
+    a = _app()
+    if a is not None and a.playing:
+        a.toggle_play()
+
+
+@command("Time")
+def is_playing():
+    """True while playing."""
+    a = _app()
+    return bool(a is not None and a.playing)
+
+
+@command("Time")
+def next_key(targets=None):
+    """Go to the next key of the targets (default: selection) and return its frame (None when there is none)."""
+    ts = [t for t in key_times(targets) if t > _scene().frame + 1e-6]
+    if ts:
+        set_frame(ts[0])
+        return ts[0]
+    return None
+
+
+@command("Time")
+def previous_key(targets=None):
+    """Go to the previous key of the targets and return its frame (None when there is none)."""
+    ts = [t for t in key_times(targets) if t < _scene().frame - 1e-6]
+    if ts:
+        set_frame(ts[-1])
+        return ts[-1]
+    return None
+
+
+# ============================================================================= Attributes
+@command("Attributes")
+def get_attr(attr, frame=None):
+    """Value of an attribute (degrees for rotations) at the current frame or `frame`."""
+    ri, cid = _attr(attr)
+    s = _scene()
+    v = s.current_value(ri, cid) if frame is None or frame == s.frame else s.rigs[ri].channel_value(cid, frame)
+    return _to_user(ri, cid, v)
+
+
+@command("Attributes")
+def set_attr(attr, value, key=None):
+    """Set an attribute at the current frame. key=True keys it, key=False never keys, None follows Auto key."""
+    ri, cid = _attr(attr)
+    s = _scene()
+    a = _app()
+    auto = (a.autokey if a is not None else False) if key is None else bool(key)
+    _checkpoint()
+    s.set_value(ri, cid, _to_internal(ri, cid, value), autokey=auto)
+    if key and (ri, cid) in s.pending:
+        s.set_key(ri, [cid])
+    _changed()
+
+
+@command("Attributes")
+def get_pose(targets=None, frame=None):
+    """{attribute: value} of controls / attributes (default: selection)."""
+    return {"%s:%s" % (_scene().rigs[ri].namespace, cid): get_attr("%s:%s" % (_scene().rigs[ri].namespace, cid), frame)
+            for ri, cid in _targets(targets)}
+
+
+@command("Attributes")
+def set_pose(pose, key=None):
+    """Apply a {attribute: value} dict (as returned by get_pose) — one undo step."""
+    with undo_chunk():
+        for k, v in pose.items():
+            set_attr(k, v, key=key)
+
+
+@command("Attributes")
+def reset(targets=None):
+    """Put controls back to their rest (bind) values."""
+    _checkpoint()
+    s = _scene()
+    for ri, cids in _by_rig(_targets(targets)).items():
+        s.reset_channels(ri, cids)
+    _changed()
+
+
+# ============================================================================= Keys
+@command("Keys")
+def set_key(targets=None, frame=None, value=None, tangent=None):
+    """Key controls / attributes (default: selection) at the current frame or `frame`.
+    value: the value to key (degrees for rotations; with several attributes, the same value for all).
+    tangent: one of auto, spline, clamped, linear, flat, step."""
+    if tangent is not None and tangent not in TANGENTS:
+        raise ToolanimError("tangent must be one of %s" % ", ".join(TANGENTS))
+    s = _scene()
+    f = _frame(frame)
+    _checkpoint()
+    for ri, cids in _by_rig(_targets(targets)).items():
+        inst = s.rigs[ri]
+        if value is not None:
+            from .core.animation import AnimCurve
+            for cid in cids:
+                c = inst.curves.get(cid)
+                if c is None:
+                    c = inst.curves[cid] = AnimCurve()
+                c.set_key(f, inst.to_layer_value(cid, f, _to_internal(ri, cid, value)), tangent)
+                s.pending.pop((ri, cid), None)
+            s.invalidate()
+        else:
+            s.set_key(ri, cids, f, tangent)
+    _changed()
+
+
+@command("Keys")
+def delete_key(targets=None, frame=None):
+    """Delete the keys at the current frame (or `frame`)."""
+    _checkpoint()
+    s = _scene()
+    for ri, cids in _by_rig(_targets(targets)).items():
+        s.delete_keys(ri, cids, _frame(frame))
+    _changed()
+
+
+@command("Keys")
+def cut_keys(targets=None, start=None, end=None):
+    """Delete every key between start and end (inclusive; default: all keys)."""
+    _checkpoint()
+    s = _scene()
+    for ri, cid in _targets(targets):
+        c = s.rigs[ri].curves.get(cid)
+        if not c:
+            continue
+        for t in [k.t for k in c.keys if (start is None or k.t >= start) and (end is None or k.t <= end)]:
+            c.remove_key(t)
+    s.invalidate()
+    _changed()
+
+
+@command("Keys")
+def key_times(targets=None):
+    """Sorted frames that have a key on any of the targets (default: selection)."""
+    s = _scene()
+    ts = set()
+    for ri, cids in _by_rig(_targets(targets)).items():
+        ts.update(s.key_times(ri, cids))
+    return sorted(ts)
+
+
+@command("Keys")
+def keyframes(attr):
+    """[(frame, value, in tangent, out tangent)] of an attribute on the active layer."""
+    ri, cid = _attr(attr)
+    c = _scene().rigs[ri].curves.get(cid)
+    if not c:
+        return []
+    return [(k.t, _to_user(ri, cid, k.v), k.itype, k.otype) for k in c.keys]
+
+
+@command("Keys")
+def set_keyframes(attr, keys, replace=True):
+    """Write keys [(frame, value), ...] (or (frame, value, tangent)) on an attribute; replace=True clears it first."""
+    from .core.animation import AnimCurve
+    ri, cid = _attr(attr)
+    s = _scene()
+    inst = s.rigs[ri]
+    _checkpoint()
+    c = inst.curves.get(cid)
+    if c is None or replace:
+        c = inst.curves[cid] = AnimCurve()
+    for k in keys:
+        c.set_key(k[0], _to_internal(ri, cid, k[1]), k[2] if len(k) > 2 else None)
+    s.invalidate()
+    _changed()
+
+
+@command("Keys")
+def is_keyed(attr):
+    """True when the attribute has keys on the active layer."""
+    ri, cid = _attr(attr)
+    c = _scene().rigs[ri].curves.get(cid)
+    return bool(c and c.keys)
+
+
+@command("Keys")
+def set_tangents(targets=None, tangent="auto", start=None, end=None):
+    """Set the tangent type of the keys between start and end (default: all)."""
+    if tangent not in TANGENTS:
+        raise ToolanimError("tangent must be one of %s" % ", ".join(TANGENTS))
+    _checkpoint()
+    s = _scene()
+    for ri, cid in _targets(targets):
+        c = s.rigs[ri].curves.get(cid)
+        if not c:
+            continue
+        for k in c.keys:
+            if (start is None or k.t >= start) and (end is None or k.t <= end):
+                k.itype = k.otype = tangent
+        c.recompute()
+    s.invalidate()
+    _changed()
+
+
+@command("Keys")
+def shift_keys(targets=None, offset=1, start=None, end=None):
+    """Move keys in time by `offset` frames (only those between start and end when given)."""
+    _checkpoint()
+    s = _scene()
+    for ri, cid in _targets(targets):
+        c = s.rigs[ri].curves.get(cid)
+        if not c:
+            continue
+        for k in c.keys:
+            if (start is None or k.t >= start) and (end is None or k.t <= end):
+                k.t += offset
+        c._sync(); c.recompute()
+    s.invalidate()
+    _changed()
+
+
+@command("Keys")
+def scale_keys(targets=None, factor=1.0, pivot=None, value_factor=1.0, value_pivot=0.0):
+    """Scale keys in time around `pivot` (default: current frame) and optionally in value."""
+    _checkpoint()
+    s = _scene()
+    p = s.frame if pivot is None else pivot
+    for ri, cid in _targets(targets):
+        c = s.rigs[ri].curves.get(cid)
+        if not c:
+            continue
+        vp = _to_internal(ri, cid, value_pivot)
+        for k in c.keys:
+            k.t = p + (k.t - p) * factor
+            k.v = vp + (k.v - vp) * value_factor
+        c._sync(); c.recompute()
+    s.invalidate()
+    _changed()
+
+
+@command("Keys")
+def bake(targets=None, start=None, end=None, step=1):
+    """Key every `step` frames between start and end (default: playback range) with the current result."""
+    s = _scene()
+    a0 = s.start if start is None else start
+    a1 = s.end if end is None else end
+    pairs = _targets(targets)
+    vals = {}
+    for f in range(int(a0), int(a1) + 1, max(1, int(step))):
+        for ri, cid in pairs:
+            vals[(ri, cid, f)] = s.rigs[ri].channel_value(cid, f)
+    _checkpoint()
+    from .core.animation import AnimCurve
+    for (ri, cid, f), v in vals.items():
+        inst = s.rigs[ri]
+        c = inst.curves.get(cid)
+        if c is None:
+            c = inst.curves[cid] = AnimCurve()
+        c.set_key(f, inst.to_layer_value(cid, f, v))
+    s.invalidate()
+    _changed()
+
+
+@command("Keys")
+def copy_keys(source, destination, offset=0):
+    """Copy every key of one attribute onto another (optionally shifted by `offset` frames)."""
+    keys = [(t + offset, v, it) for t, v, it, ot in keyframes(source)]
+    set_keyframes(destination, keys)
+
+
+# ============================================================================= Animation layers
+def _layer_index(name):
+    if name in (None, "Base", "BaseAnimation", 0):
+        return 0
+    for i, l in enumerate(_scene().layers):
+        if l["name"] == name:
+            return i + 1
+    raise ToolanimError("no animation layer %r (layers: %s)" % (name, ", ".join(layers())))
+
+
+@command("Animation layers")
+def layers():
+    """Animation layer names, 'Base' first."""
+    return ["Base"] + [l["name"] for l in _scene().layers]
+
+
+@command("Animation layers")
+def add_layer(name=None):
+    """Add an additive animation layer, make it active and return its name."""
+    s = _scene()
+    s.add_layer(name)
+    _rebuild_layers()
+    return s.layers[-1]["name"]
+
+
+@command("Animation layers")
+def delete_layer(name):
+    """Delete an animation layer."""
+    _scene().delete_layer(_layer_index(name))
+    _rebuild_layers()
+
+
+@command("Animation layers")
+def active_layer():
+    """Name of the layer keys go to."""
+    return layers()[_scene().active_layer]
+
+
+@command("Animation layers")
+def set_active_layer(name):
+    """Choose the layer keys go to."""
+    _scene().set_active_layer(_layer_index(name))
+    _rebuild_layers()
+
+
+@command("Animation layers")
+def set_layer_weight(name, weight):
+    """Weight of an animation layer (0..1)."""
+    li = _layer_index(name)
+    if li == 0:
+        raise ToolanimError("the Base layer has no weight")
+    _checkpoint()
+    _scene().layers[li - 1]["weight"] = float(weight)
+    _scene().invalidate()
+    _rebuild_layers()
+
+
+@command("Animation layers")
+def mute_layer(name, mute=True):
+    """Mute / unmute an animation layer."""
+    li = _layer_index(name)
+    if li == 0:
+        raise ToolanimError("the Base layer cannot be muted")
+    _checkpoint()
+    _scene().layers[li - 1]["mute"] = bool(mute)
+    _scene().invalidate()
+    _rebuild_layers()
+
+
+@command("Animation layers")
+def merge_layer(name, bake=False):
+    """Merge a layer into Base (bake=True keys every frame, exact)."""
+    _scene().merge_layer(_layer_index(name), "bake" if bake else "union")
+    _rebuild_layers()
+
+
+def _rebuild_layers():
+    a = _app()
+    if a is not None:
+        a.layers_panel.rebuild()
+        a.refresh_panels()
+
+
+# ============================================================================= World space
+@command("World space")
+def world_matrix(control, frame=None):
+    """4x4 world matrix of a control (rows; translation in the last row, like Maya's xform -q -m)."""
+    ri, c = _ctrl(control)
+    s = _scene()
+    snaps = s.snapshot(_frame(frame))
+    m = snaps[ri]["ctrl"].get(c)
+    if m is None:
+        raise ToolanimError("%s has no world matrix" % control)
+    return [[float(x) for x in row] for row in m]
+
+
+@command("World space")
+def world_position(control, frame=None):
+    """(x, y, z) world position of a control."""
+    return tuple(world_matrix(control, frame)[3][:3])
+
+
+@command("World space")
+def distance(a, b, frame=None):
+    """World distance between two controls."""
+    pa, pb = world_position(a, frame), world_position(b, frame)
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(pa, pb)))
+
+
+@command("World space")
+def trajectory(control, start=None, end=None):
+    """[(frame, (x, y, z))] world positions over a range (default: playback range)."""
+    s = _scene()
+    a0 = s.start if start is None else start
+    a1 = s.end if end is None else end
+    return [(f, world_position(control, f)) for f in range(int(a0), int(a1) + 1)]
+
+
+# ============================================================================= Tools
+@command("Tools")
+def mirror(targets=None, mode="mirror"):
+    """Mirror the pose of controls to the other side (mode='mirror') or swap both sides (mode='flip')."""
+    from .core import tools
+    a = _app()
+    sel = [_ctrl(t) for t in ([targets] if isinstance(targets, str) else targets)] if targets else \
+        (a.selection if a is not None else _STATE.get("selection", []))
+    by = {}
+    for ri, c in sel:
+        by.setdefault(ri, []).append(c)
+    _checkpoint()
+    n = 0
+    a_key = a.autokey if a is not None else False
+    for ri, cs in by.items():
+        for cid, v in tools.mirror_pose(_scene(), ri, cs, mode).items():
+            _scene().set_value(ri, cid, v, autokey=a_key)
+            n += 1
+    _changed()
+    return n
+
+
+@command("Tools")
+def euler_filter(targets=None):
+    """Fix rotation flips (±180°/360° jumps) on the keys of the controls."""
+    from .core import tools
+    _checkpoint()
+    for ri, cids in _by_rig(_targets(targets)).items():
+        ctrls = sorted({cid.split(".")[0] for cid in cids})
+        tools.euler_filter(_scene(), ri, ctrls)
+    _changed()
+
+
+@command("Tools")
+def tween(amount=0.5, targets=None):
+    """Breakdown between the previous and next key (0 = previous, 1 = next) at the current frame."""
+    _checkpoint()
+    s = _scene()
+    for ri, cids in _by_rig(_targets(targets)).items():
+        s.tween(ri, cids, float(amount))
+    _changed()
+
+
+@command("Tools")
+def space_switch(attr, value, frames=None, key=True):
+    """Change a space / follow attribute keeping the control where it is in the world."""
+    from .core import tools
+    ri, cid = _attr(attr)
+    _checkpoint()
+    tools.space_switch(_scene(), ri, cid.split(".")[0], cid, float(value), frames=frames, key=key)
+    _changed()
+
+
+@command("Tools")
+def rotate_order(control):
+    """Rotate order of a control ('xyz', 'zxy'...)."""
+    ri, c = _ctrl(control)
+    return ROTATE_ORDERS[int(_scene().rigs[ri].rig.nodes[c].values.get("rotateOrder", 0) or 0)]
+
+
+@command("Tools")
+def set_rotate_order(control, order):
+    """Change a control's rotate order converting its keys so the pose does not change."""
+    from .core import tools
+    ri, c = _ctrl(control)
+    if order not in ROTATE_ORDERS:
+        raise ToolanimError("order must be one of %s" % ", ".join(ROTATE_ORDERS))
+    _checkpoint()
+    tools.rotate_order_switch(_scene(), ri, c, ROTATE_ORDERS.index(order))
+    _changed()
+
+
+@command("Tools")
+def insert_time(frames=1, at=None):
+    """Insert (positive) or remove (negative) frames at a frame, shifting every later key of every rig."""
+    a = _app()
+    s = _scene()
+    f0 = s.frame if at is None else at
+    _checkpoint()
+    for inst in s.rigs:
+        for lc in inst.layer_curves:
+            for c in lc.values():
+                for k in c.keys:
+                    if k.t >= f0:
+                        k.t += frames
+                c._sync(); c.recompute()
+    s.invalidate()
+    if a is not None:
+        a.end_spin.setValue(s.end + frames)
+    _changed()
+
+
+# ============================================================================= Poses
+@command("Poses")
+def list_poses(folder=None):
+    """Poses of the pose library (paths)."""
+    from .core import tools
+    return [p["path"] for p in tools.list_poses(folder)]
+
+
+@command("Poses")
+def save_pose(name, targets=None, folder=None):
+    """Save the pose of controls (default: selection) to the pose library. Returns the file."""
+    from .core import tools
+    a = _app()
+    sel = [_ctrl(t) for t in ([targets] if isinstance(targets, str) else targets)] if targets else \
+        (a.selection if a is not None else _STATE.get("selection", []))
+    if not sel:
+        raise ToolanimError("select controls or pass targets")
+    ri = sel[0][0]
+    return tools.save_pose(_scene(), ri, [c for r, c in sel if r == ri], name, folder)
+
+
+@command("Poses")
+def apply_pose(path, amount=1.0, mirror=False, rig=None, key=None):
+    """Apply a pose file to a rig (default: the rig of the selection) — amount blends it, mirror flips sides."""
+    from .core import tools
+    s = _scene()
+    if rig is not None:
+        ri = _rig_index(rig)
+    else:
+        a = _app()
+        sel = a.selection if a is not None else _STATE.get("selection", [])
+        ri = sel[0][0] if sel else 0
+    vals = tools.pose_values(s, ri, path, amount=amount, mirror=mirror)
+    ns = s.rigs[ri].namespace
+    with undo_chunk():
+        for cid, v in vals.items():
+            set_attr("%s:%s" % (ns, cid), _to_user(ri, cid, v), key=key)
+    _changed()
+
+
+# ============================================================================= Viewport and UI
+@command("Viewport and UI")
+def refresh():
+    """Redraw every panel (after many low-level changes)."""
+    a = _app()
+    if a is not None:
+        a.refresh_panels()
+
+
+@command("Viewport and UI")
+def message(text, seconds=4):
+    """Show a message in the help line (and print it)."""
+    print(text)
+    a = _app()
+    if a is not None:
+        a.status.showMessage(str(text), int(seconds * 1000))
+
+
+@command("Viewport and UI")
+def set_tool(name):
+    """Active manipulator: select, translate, rotate, scale or sculpt (Q W E R)."""
+    a = _app()
+    if a is not None:
+        a.set_tool(name)
+
+
+@command("Viewport and UI")
+def cameras():
+    """Cameras of the scene (names), the first is the perspective view."""
+    return ["persp"] + [c.get("name", "camera%d" % i) for i, c in enumerate(_scene().cameras)]
+
+
+@command("Viewport and UI")
+def look_through(camera):
+    """Look through a camera by name ('persp' for the free view)."""
+    a = _app()
+    if a is None:
+        return
+    names = cameras()
+    if camera not in names:
+        raise ToolanimError("no camera %r (cameras: %s)" % (camera, ", ".join(names)))
+    a.look_through(names.index(camera) - 1)
+
+
+@command("Viewport and UI")
+def playblast(folder, start=None, end=None, width=1280, height=720):
+    """Render the viewport to images (and an MP4 when ffmpeg is installed). Returns (image folder, mp4 or None)."""
+    a = _app()
+    if a is None:
+        raise ToolanimError("playblast needs the toolanim window")
+    from .ui import extras
+    s = _scene()
+    return extras.playblast(a, folder, s.start if start is None else start, s.end if end is None else end, width, height)
+
+
+@command("Viewport and UI")
+def show_panel(name, visible=True):
+    """Show / hide a panel: 'Outliner', 'Channel Box', 'Attribute Editor', 'Graph Editor', 'Pose Library'..."""
+    a = _app()
+    if a is not None:
+        a.toggle_dock(name, bool(visible))
+
+
+@command("Viewport and UI")
+def add_shelf_button(label, code, tooltip="", shelf="Custom"):
+    """Add a button to a shelf tab (created if needed) that runs Python `code` (a string or a function)."""
+    a = _app()
+    if a is None:
+        raise ToolanimError("shelf buttons need the toolanim window")
+    from .ui import mayalayout
+    return mayalayout.add_shelf_button(a, shelf, label, code, tooltip)
+
+
+@command("Viewport and UI")
+def isolate_select():
+    """Toggle isolate select: only the characters of the selection visible (Maya Ctrl+1)."""
+    a = _app()
+    if a is not None:
+        a.isolate_select()
+
+
+@command("Selection")
+def pickwalk(direction="up"):
+    """Walk the control hierarchy like Maya's arrow keys: 'up', 'down', 'left' or 'right'."""
+    a = _app()
+    if a is not None:
+        a.pickwalk(direction)
+        return selected()
+    raise ToolanimError("pickwalk needs the toolanim window")
+
+
+@command("Time")
+def bookmarks():
+    """Time slider bookmarks: [{'name', 'start', 'end', 'color'}]."""
+    return [dict(b) for b in _scene().bookmarks]
+
+
+@command("Time")
+def add_bookmark(name, start=None, end=None, color=(90, 140, 220)):
+    """Add a time slider bookmark (a coloured, named range) — default: the current frame."""
+    s = _scene()
+    st = s.frame if start is None else start
+    s.bookmarks.append({"name": str(name), "start": int(st), "end": int(st if end is None else end),
+                        "color": [int(c) for c in color]})
+    refresh()
+
+
+@command("Time")
+def remove_bookmark(name):
+    """Remove the bookmarks with this name."""
+    s = _scene()
+    s.bookmarks = [b for b in s.bookmarks if b["name"] != name]
+    refresh()
+
+
+# ============================================================================= Undo
+@command("Undo")
+def undo():
+    """Undo the last edit."""
+    a = _app()
+    if a is not None:
+        a.undo()
+    else:
+        _scene().undo()
+
+
+@command("Undo")
+def redo():
+    """Redo."""
+    a = _app()
+    if a is not None:
+        a.redo()
+    else:
+        _scene().redo()
+
+
+@command("Undo")
+@contextlib.contextmanager
+def undo_chunk():
+    """`with ta.undo_chunk():` — every edit inside is one undo step and the panels refresh once at the end."""
+    if _STATE["chunk"] == 0:
+        _scene().checkpoint()
+    _STATE["chunk"] += 1
+    try:
+        yield
+    finally:
+        _STATE["chunk"] -= 1
+        if _STATE["chunk"] == 0:
+            _changed()
+
+
+def examples_dir():
+    """Folder of the example scripts (examples/scripts in the repository / next to the installed program)."""
+    import sys
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "..", "examples", "scripts"),
+                 os.path.join(getattr(sys, "_MEIPASS", here), "examples", "scripts")):
+        if os.path.isdir(cand):
+            return os.path.abspath(cand)
+    return None
+
+
+def startup_dir():
+    """Scripts in this folder run when toolanim opens (%LOCALAPPDATA%/toolanim/scripts/startup)."""
+    from .app_paths import data_dir
+    d = os.path.join(data_dir(), "scripts", "startup")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+# ============================================================================= Help
+@command("Help")
+def commands(category=None):
+    """Names of every command (of one category)."""
+    return [n for n, (c, f) in sorted(_REGISTRY.items(), key=lambda x: (CATEGORIES.index(x[1][0]), x[0]))
+            if category is None or c == category]
+
+
+@command("Help")
+def help(name=None):
+    """Print the documentation of a command, or the list of commands by category."""
+    import inspect
+    if name is None:
+        for cat in CATEGORIES:
+            print("%s: %s" % (cat, ", ".join(commands(cat))))
+        return
+    if name not in _REGISTRY:
+        raise ToolanimError("no command %r" % name)
+    cat, fn = _REGISTRY[name]
+    print("ta.%s%s   [%s]\n    %s" % (name, _signature(fn), cat, (inspect.getdoc(fn) or "").replace("\n", "\n    ")))
+
+
+def _signature(fn):
+    import inspect
+    try:
+        return str(inspect.signature(getattr(fn, "__wrapped__", fn)))
+    except (TypeError, ValueError):
+        return "()"
+
+
+def reference_markdown():
+    """The API reference (docs/API.md) generated from the commands' docstrings."""
+    import inspect
+    from . import __version__
+    lines = ["# toolanim scripting API", "",
+             "Generated from `ritmo/api.py` (toolanim %s). Inside toolanim: *Windows > Script*, the *Command Line*, "
+             "or any `.py` run from the script editor; `ta` and `toolanim` are already imported." % __version__, "",
+             "```python", "import toolanim as ta", "ta.help()                 # every command by category",
+             "ta.help(\"set_key\")        # one command", "```", ""]
+    lines += [l for l in (inspect.getdoc(__import__(__name__, fromlist=["x"])) or "").splitlines()[1:]]
+    lines += ["", "## Contents", ""]
+    for cat in CATEGORIES:
+        lines.append("- [%s](#%s)" % (cat, cat.lower().replace(" ", "-")))
+    for cat in CATEGORIES:
+        lines += ["", "## %s" % cat, ""]
+        for n in commands(cat):
+            fn = _REGISTRY[n][1]
+            lines += ["### `ta.%s%s`" % (n, _signature(fn)), "", inspect.getdoc(fn) or "", ""]
+    lines += ["## Errors", "", "Commands raise `ta.ToolanimError` with a readable message for a name that does not exist, "
+              "an ambiguous name (write `rig:Control`) or a bad argument.", ""]
+    return "\n".join(lines)
+
+
+def reference_json():
+    """Machine-readable list of commands (for editors and assistants): name, category, signature, doc."""
+    import inspect
+    return [{"name": n, "category": _REGISTRY[n][0], "signature": "ta.%s%s" % (n, _signature(_REGISTRY[n][1])),
+             "doc": inspect.getdoc(_REGISTRY[n][1]) or ""} for n in commands()]
+
+
+if __name__ == "__main__":          # python -m ritmo.api docs/   -> writes API.md and api.json
+    import json
+    import sys
+    out = sys.argv[1] if len(sys.argv) > 1 else "docs"
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "API.md"), "w", encoding="utf-8") as fh:
+        fh.write(reference_markdown())
+    with open(os.path.join(out, "api.json"), "w", encoding="utf-8") as fh:
+        json.dump(reference_json(), fh, indent=1)
+    print("wrote", out)

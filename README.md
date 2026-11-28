@@ -157,7 +157,38 @@ Flujo de depuración:
 - **Botones:** *Lit*, *Shadows*, *AO* y *Floor*. `Alt+A` oculta los controles.
 - El coste es de ~1–3 ms por frame en una RTX 3070.
 
+## Scripts: la librería `toolanim`
+
+toolanim se programa en Python con `import toolanim as ta`, igual que Maya con `maya.cmds`:
+
+- Nombres al estilo Maya: `"rig:Control.rotateX"`, también `tx` o `ry`.
+- Rotaciones en grados.
+- Cada comando es un paso de undo.
+
+Hay más de 90 comandos para escena, controles, selección, tiempo, atributos, keys, capas, espacio de mundo, herramientas, poses, viewport y shelf.
+
+```python
+import toolanim as ta
+ta.select("hero:FKShoulder_L")
+ta.set_key("hero:FKShoulder_L.rz", frame=12, value=45)
+ta.shift_keys(offset=2)                 # las keys de la selección, 2 frames más tarde
+ta.add_shelf_button("Off+2", "ta.shift_keys(offset=2)")
+```
+
+- [docs/SCRIPTING.md](docs/SCRIPTING.md): guía y tabla de equivalencias `maya.cmds` → `toolanim`.
+- [docs/API.md](docs/API.md): referencia de cada comando, generada desde `ritmo/api.py`.
+- [docs/api.json](docs/api.json): la misma referencia, para editores y asistentes.
+- [examples/scripts](examples/scripts): ejemplos.
+
+Los scripts se ejecutan desde *Windows → Script* (con un menú *Examples*), desde la *Command Line* o desde botones de shelf. Los de `%LOCALAPPDATA%\toolanim\scripts\startup` se ejecutan al abrir el programa.
+
 ## Interfaz (estilo Maya / Rumba)
+
+**Comodidades de Maya:**
+- *Pickwalk* con las flechas (padre, hijo, hermanos).
+- *Isolate select* (`Ctrl+1`).
+- *Ocultar personajes* (`Ctrl+H`) y *mostrar lo último oculto* (`Ctrl+Shift+H`).
+- *Bookmarks* en el time slider (`Ctrl+Shift+K`), que se guardan con la escena.
 
 **Distribución como Maya.**
 - **Arriba:** menús, *Status Line* (menu set, abrir/guardar, undo/redo, tween) y *Shelf* con pestañas *Animation* y *toolanim*.
@@ -214,7 +245,7 @@ Los atajos de vista (F, A, 4–7, I…) son del panel que tiene el foco, como en
 
 Se abren shots con muchos personajes y **referencias anidadas** (por ejemplo, un layout que referencia extras): cada rig se exporta por separado una sola vez, los sets se exportan con sus deformaciones del shot y se mira por la **RENDER_CAM** si existe. Un shot de 18 rigs y 2 sets evalúa a ~114 ms por frame.
 
-**Animar escenas grandes de forma fluida.** Cada rig guarda su propia caché de frames: al mover o poner una key en un personaje solo se recalcula ese personaje, y el resto de la escena se reutiliza. En ese shot de 18 rigs, dibujar el viewport cuesta ~8–14 ms; arrastrar un control del personaje principal, ~48 ms por paso (evaluación incluida); y recalcular todo el rango después de una key, ~2 s en segundo plano (antes, 8 s). El viewport arranca como el de Maya: luz por defecto, sin sombras ni oclusión ambiental (se activan en *Shading*). Los controles se dibujan con su color de Maya (drawing override de la shape o de un grupo padre, o color de la display layer); sin override salen en el azul oscuro de Maya. Al hacer clic en un control solo se recalcula su rig, y el graph editor solo vuelve a muestrear las curvas que cambian. Los constraints creados en el propio shot sobre nodos del rig (por ejemplo, un personaje pegado a otro objeto) se hornean frame a frame para que cada personaje quede donde lo pone Maya.
+**Animar escenas grandes de forma fluida.** Cada rig guarda su propia caché de frames: al mover o poner una key en un personaje solo se recalcula ese personaje, y el resto de la escena se reutiliza. En ese shot de 18 rigs, dibujar el viewport cuesta ~8–14 ms; arrastrar un control del personaje principal, ~48 ms por paso (evaluación incluida); y recalcular todo el rango después de una key, ~2 s en segundo plano (antes, 8 s). El viewport arranca como el de Maya: luz por defecto, sin sombras ni oclusión ambiental (se activan en *Shading*). Los objetos de los sets se agrupan en pocos buffers por material: el escenario se dibuja con unas pocas decenas de llamadas en vez de una por objeto. Además, la caché de frames deja preparados los vértices para la GPU, así que recorrer el timeline solo los sube. Los controles se dibujan con su color de Maya (drawing override de la shape o de un grupo padre, o color de la display layer); sin override salen en el azul oscuro de Maya. Al hacer clic en un control solo se recalcula su rig, y el graph editor solo vuelve a muestrear las curvas que cambian. Los constraints creados en el propio shot sobre nodos del rig (por ejemplo, un personaje pegado a otro objeto) se hornean frame a frame para que cada personaje quede donde lo pone Maya.
 
 ## Deformadores y velocidad
 

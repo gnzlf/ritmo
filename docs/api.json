@@ -1,0 +1,536 @@
+[
+ {
+  "name": "export_animation",
+  "category": "Scene",
+  "signature": "ta.export_animation(path)",
+  "doc": "Export the animation for Maya (.ranim.json; in Maya: ritmo_maya.import_animation())."
+ },
+ {
+  "name": "import_animation",
+  "category": "Scene",
+  "signature": "ta.import_animation(path, rig=None)",
+  "doc": "Apply a .ranim.json (from toolanim or Maya) to the rigs it names, or to `rig`. Returns (rigs, channels, missing)."
+ },
+ {
+  "name": "load_rig",
+  "category": "Scene",
+  "signature": "ta.load_rig(path, namespace=None)",
+  "doc": "Load a rig (.rrig.json exported from Maya). Returns its namespace."
+ },
+ {
+  "name": "open_maya_scene",
+  "category": "Scene",
+  "signature": "ta.open_maya_scene(path)",
+  "doc": "Open a Maya animation scene: its referenced rigs, animation, sets, props and cameras."
+ },
+ {
+  "name": "open_scene",
+  "category": "Scene",
+  "signature": "ta.open_scene(path)",
+  "doc": "Open a toolanim scene (.toolanim) or a Maya scene (.ma / .mb, needs Maya installed)."
+ },
+ {
+  "name": "reference_set",
+  "category": "Scene",
+  "signature": "ta.reference_set(path)",
+  "doc": "Reference an environment / prop (FBX, Alembic, USD)."
+ },
+ {
+  "name": "save_scene",
+  "category": "Scene",
+  "signature": "ta.save_scene(path=None)",
+  "doc": "Save the scene (to `path`, or where it was last saved). Returns the path."
+ },
+ {
+  "name": "scene_path",
+  "category": "Scene",
+  "signature": "ta.scene_path()",
+  "doc": "Path of the current scene file, or None."
+ },
+ {
+  "name": "attribute_info",
+  "category": "Rigs and controls",
+  "signature": "ta.attribute_info(attr)",
+  "doc": "{'type', 'min', 'max', 'default', 'enum', 'nice'} of an attribute (angles in degrees)."
+ },
+ {
+  "name": "attributes",
+  "category": "Rigs and controls",
+  "signature": "ta.attributes(control)",
+  "doc": "Animatable attributes of a control (long names: translateX, rotateY, ikFkBlend...)."
+ },
+ {
+  "name": "controls",
+  "category": "Rigs and controls",
+  "signature": "ta.controls(rig=None, pattern='*')",
+  "doc": "Controls as 'namespace:Control', of one rig or all, filtered by a wildcard ('*IK*', 'FK*_L')."
+ },
+ {
+  "name": "exists",
+  "category": "Rigs and controls",
+  "signature": "ta.exists(name)",
+  "doc": "True when a control or attribute with that name exists."
+ },
+ {
+  "name": "mirror_name",
+  "category": "Rigs and controls",
+  "signature": "ta.mirror_name(control)",
+  "doc": "The control on the other side ('FKArm_L' -> 'FKArm_R'), or None."
+ },
+ {
+  "name": "parent",
+  "category": "Rigs and controls",
+  "signature": "ta.parent(control)",
+  "doc": "Parent node of a control (inside its rig), or None."
+ },
+ {
+  "name": "rigs",
+  "category": "Rigs and controls",
+  "signature": "ta.rigs()",
+  "doc": "Namespaces of the rigs in the scene."
+ },
+ {
+  "name": "set_rig_visible",
+  "category": "Rigs and controls",
+  "signature": "ta.set_rig_visible(rig, visible=True)",
+  "doc": "Show / hide a whole rig (Outliner eye)."
+ },
+ {
+  "name": "clear_selection",
+  "category": "Selection",
+  "signature": "ta.clear_selection()",
+  "doc": "Select nothing."
+ },
+ {
+  "name": "deselect",
+  "category": "Selection",
+  "signature": "ta.deselect(names)",
+  "doc": "Remove controls from the selection."
+ },
+ {
+  "name": "pickwalk",
+  "category": "Selection",
+  "signature": "ta.pickwalk(direction='up')",
+  "doc": "Walk the control hierarchy like Maya's arrow keys: 'up', 'down', 'left' or 'right'."
+ },
+ {
+  "name": "select",
+  "category": "Selection",
+  "signature": "ta.select(names, add=False)",
+  "doc": "Select controls (a name or a list). add=True keeps the current selection."
+ },
+ {
+  "name": "select_all",
+  "category": "Selection",
+  "signature": "ta.select_all(rig=None)",
+  "doc": "Select every control (of one rig, or of the scene)."
+ },
+ {
+  "name": "selected",
+  "category": "Selection",
+  "signature": "ta.selected()",
+  "doc": "Selected controls, the last one is the lead (like Maya)."
+ },
+ {
+  "name": "add_bookmark",
+  "category": "Time",
+  "signature": "ta.add_bookmark(name, start=None, end=None, color=(90, 140, 220))",
+  "doc": "Add a time slider bookmark (a coloured, named range) \u2014 default: the current frame."
+ },
+ {
+  "name": "bookmarks",
+  "category": "Time",
+  "signature": "ta.bookmarks()",
+  "doc": "Time slider bookmarks: [{'name', 'start', 'end', 'color'}]."
+ },
+ {
+  "name": "current_frame",
+  "category": "Time",
+  "signature": "ta.current_frame()",
+  "doc": "The current frame."
+ },
+ {
+  "name": "fps",
+  "category": "Time",
+  "signature": "ta.fps()",
+  "doc": "Frames per second of the scene."
+ },
+ {
+  "name": "is_playing",
+  "category": "Time",
+  "signature": "ta.is_playing()",
+  "doc": "True while playing."
+ },
+ {
+  "name": "next_key",
+  "category": "Time",
+  "signature": "ta.next_key(targets=None)",
+  "doc": "Go to the next key of the targets (default: selection) and return its frame (None when there is none)."
+ },
+ {
+  "name": "play",
+  "category": "Time",
+  "signature": "ta.play()",
+  "doc": "Start playback."
+ },
+ {
+  "name": "playback_range",
+  "category": "Time",
+  "signature": "ta.playback_range()",
+  "doc": "(start, end) of the playback range."
+ },
+ {
+  "name": "previous_key",
+  "category": "Time",
+  "signature": "ta.previous_key(targets=None)",
+  "doc": "Go to the previous key of the targets and return its frame (None when there is none)."
+ },
+ {
+  "name": "remove_bookmark",
+  "category": "Time",
+  "signature": "ta.remove_bookmark(name)",
+  "doc": "Remove the bookmarks with this name."
+ },
+ {
+  "name": "set_fps",
+  "category": "Time",
+  "signature": "ta.set_fps(value)",
+  "doc": "Set the frames per second."
+ },
+ {
+  "name": "set_frame",
+  "category": "Time",
+  "signature": "ta.set_frame(frame)",
+  "doc": "Go to a frame (like clicking the time slider)."
+ },
+ {
+  "name": "set_playback_range",
+  "category": "Time",
+  "signature": "ta.set_playback_range(start, end)",
+  "doc": "Set the playback range (range slider)."
+ },
+ {
+  "name": "stop",
+  "category": "Time",
+  "signature": "ta.stop()",
+  "doc": "Stop playback."
+ },
+ {
+  "name": "get_attr",
+  "category": "Attributes",
+  "signature": "ta.get_attr(attr, frame=None)",
+  "doc": "Value of an attribute (degrees for rotations) at the current frame or `frame`."
+ },
+ {
+  "name": "get_pose",
+  "category": "Attributes",
+  "signature": "ta.get_pose(targets=None, frame=None)",
+  "doc": "{attribute: value} of controls / attributes (default: selection)."
+ },
+ {
+  "name": "reset",
+  "category": "Attributes",
+  "signature": "ta.reset(targets=None)",
+  "doc": "Put controls back to their rest (bind) values."
+ },
+ {
+  "name": "set_attr",
+  "category": "Attributes",
+  "signature": "ta.set_attr(attr, value, key=None)",
+  "doc": "Set an attribute at the current frame. key=True keys it, key=False never keys, None follows Auto key."
+ },
+ {
+  "name": "set_pose",
+  "category": "Attributes",
+  "signature": "ta.set_pose(pose, key=None)",
+  "doc": "Apply a {attribute: value} dict (as returned by get_pose) \u2014 one undo step."
+ },
+ {
+  "name": "bake",
+  "category": "Keys",
+  "signature": "ta.bake(targets=None, start=None, end=None, step=1)",
+  "doc": "Key every `step` frames between start and end (default: playback range) with the current result."
+ },
+ {
+  "name": "copy_keys",
+  "category": "Keys",
+  "signature": "ta.copy_keys(source, destination, offset=0)",
+  "doc": "Copy every key of one attribute onto another (optionally shifted by `offset` frames)."
+ },
+ {
+  "name": "cut_keys",
+  "category": "Keys",
+  "signature": "ta.cut_keys(targets=None, start=None, end=None)",
+  "doc": "Delete every key between start and end (inclusive; default: all keys)."
+ },
+ {
+  "name": "delete_key",
+  "category": "Keys",
+  "signature": "ta.delete_key(targets=None, frame=None)",
+  "doc": "Delete the keys at the current frame (or `frame`)."
+ },
+ {
+  "name": "is_keyed",
+  "category": "Keys",
+  "signature": "ta.is_keyed(attr)",
+  "doc": "True when the attribute has keys on the active layer."
+ },
+ {
+  "name": "key_times",
+  "category": "Keys",
+  "signature": "ta.key_times(targets=None)",
+  "doc": "Sorted frames that have a key on any of the targets (default: selection)."
+ },
+ {
+  "name": "keyframes",
+  "category": "Keys",
+  "signature": "ta.keyframes(attr)",
+  "doc": "[(frame, value, in tangent, out tangent)] of an attribute on the active layer."
+ },
+ {
+  "name": "scale_keys",
+  "category": "Keys",
+  "signature": "ta.scale_keys(targets=None, factor=1.0, pivot=None, value_factor=1.0, value_pivot=0.0)",
+  "doc": "Scale keys in time around `pivot` (default: current frame) and optionally in value."
+ },
+ {
+  "name": "set_key",
+  "category": "Keys",
+  "signature": "ta.set_key(targets=None, frame=None, value=None, tangent=None)",
+  "doc": "Key controls / attributes (default: selection) at the current frame or `frame`.\nvalue: the value to key (degrees for rotations; with several attributes, the same value for all).\ntangent: one of auto, spline, clamped, linear, flat, step."
+ },
+ {
+  "name": "set_keyframes",
+  "category": "Keys",
+  "signature": "ta.set_keyframes(attr, keys, replace=True)",
+  "doc": "Write keys [(frame, value), ...] (or (frame, value, tangent)) on an attribute; replace=True clears it first."
+ },
+ {
+  "name": "set_tangents",
+  "category": "Keys",
+  "signature": "ta.set_tangents(targets=None, tangent='auto', start=None, end=None)",
+  "doc": "Set the tangent type of the keys between start and end (default: all)."
+ },
+ {
+  "name": "shift_keys",
+  "category": "Keys",
+  "signature": "ta.shift_keys(targets=None, offset=1, start=None, end=None)",
+  "doc": "Move keys in time by `offset` frames (only those between start and end when given)."
+ },
+ {
+  "name": "active_layer",
+  "category": "Animation layers",
+  "signature": "ta.active_layer()",
+  "doc": "Name of the layer keys go to."
+ },
+ {
+  "name": "add_layer",
+  "category": "Animation layers",
+  "signature": "ta.add_layer(name=None)",
+  "doc": "Add an additive animation layer, make it active and return its name."
+ },
+ {
+  "name": "delete_layer",
+  "category": "Animation layers",
+  "signature": "ta.delete_layer(name)",
+  "doc": "Delete an animation layer."
+ },
+ {
+  "name": "layers",
+  "category": "Animation layers",
+  "signature": "ta.layers()",
+  "doc": "Animation layer names, 'Base' first."
+ },
+ {
+  "name": "merge_layer",
+  "category": "Animation layers",
+  "signature": "ta.merge_layer(name, bake=False)",
+  "doc": "Merge a layer into Base (bake=True keys every frame, exact)."
+ },
+ {
+  "name": "mute_layer",
+  "category": "Animation layers",
+  "signature": "ta.mute_layer(name, mute=True)",
+  "doc": "Mute / unmute an animation layer."
+ },
+ {
+  "name": "set_active_layer",
+  "category": "Animation layers",
+  "signature": "ta.set_active_layer(name)",
+  "doc": "Choose the layer keys go to."
+ },
+ {
+  "name": "set_layer_weight",
+  "category": "Animation layers",
+  "signature": "ta.set_layer_weight(name, weight)",
+  "doc": "Weight of an animation layer (0..1)."
+ },
+ {
+  "name": "distance",
+  "category": "World space",
+  "signature": "ta.distance(a, b, frame=None)",
+  "doc": "World distance between two controls."
+ },
+ {
+  "name": "trajectory",
+  "category": "World space",
+  "signature": "ta.trajectory(control, start=None, end=None)",
+  "doc": "[(frame, (x, y, z))] world positions over a range (default: playback range)."
+ },
+ {
+  "name": "world_matrix",
+  "category": "World space",
+  "signature": "ta.world_matrix(control, frame=None)",
+  "doc": "4x4 world matrix of a control (rows; translation in the last row, like Maya's xform -q -m)."
+ },
+ {
+  "name": "world_position",
+  "category": "World space",
+  "signature": "ta.world_position(control, frame=None)",
+  "doc": "(x, y, z) world position of a control."
+ },
+ {
+  "name": "euler_filter",
+  "category": "Tools",
+  "signature": "ta.euler_filter(targets=None)",
+  "doc": "Fix rotation flips (\u00b1180\u00b0/360\u00b0 jumps) on the keys of the controls."
+ },
+ {
+  "name": "insert_time",
+  "category": "Tools",
+  "signature": "ta.insert_time(frames=1, at=None)",
+  "doc": "Insert (positive) or remove (negative) frames at a frame, shifting every later key of every rig."
+ },
+ {
+  "name": "mirror",
+  "category": "Tools",
+  "signature": "ta.mirror(targets=None, mode='mirror')",
+  "doc": "Mirror the pose of controls to the other side (mode='mirror') or swap both sides (mode='flip')."
+ },
+ {
+  "name": "rotate_order",
+  "category": "Tools",
+  "signature": "ta.rotate_order(control)",
+  "doc": "Rotate order of a control ('xyz', 'zxy'...)."
+ },
+ {
+  "name": "set_rotate_order",
+  "category": "Tools",
+  "signature": "ta.set_rotate_order(control, order)",
+  "doc": "Change a control's rotate order converting its keys so the pose does not change."
+ },
+ {
+  "name": "space_switch",
+  "category": "Tools",
+  "signature": "ta.space_switch(attr, value, frames=None, key=True)",
+  "doc": "Change a space / follow attribute keeping the control where it is in the world."
+ },
+ {
+  "name": "tween",
+  "category": "Tools",
+  "signature": "ta.tween(amount=0.5, targets=None)",
+  "doc": "Breakdown between the previous and next key (0 = previous, 1 = next) at the current frame."
+ },
+ {
+  "name": "apply_pose",
+  "category": "Poses",
+  "signature": "ta.apply_pose(path, amount=1.0, mirror=False, rig=None, key=None)",
+  "doc": "Apply a pose file to a rig (default: the rig of the selection) \u2014 amount blends it, mirror flips sides."
+ },
+ {
+  "name": "list_poses",
+  "category": "Poses",
+  "signature": "ta.list_poses(folder=None)",
+  "doc": "Poses of the pose library (paths)."
+ },
+ {
+  "name": "save_pose",
+  "category": "Poses",
+  "signature": "ta.save_pose(name, targets=None, folder=None)",
+  "doc": "Save the pose of controls (default: selection) to the pose library. Returns the file."
+ },
+ {
+  "name": "add_shelf_button",
+  "category": "Viewport and UI",
+  "signature": "ta.add_shelf_button(label, code, tooltip='', shelf='Custom')",
+  "doc": "Add a button to a shelf tab (created if needed) that runs Python `code` (a string or a function)."
+ },
+ {
+  "name": "cameras",
+  "category": "Viewport and UI",
+  "signature": "ta.cameras()",
+  "doc": "Cameras of the scene (names), the first is the perspective view."
+ },
+ {
+  "name": "isolate_select",
+  "category": "Viewport and UI",
+  "signature": "ta.isolate_select()",
+  "doc": "Toggle isolate select: only the characters of the selection visible (Maya Ctrl+1)."
+ },
+ {
+  "name": "look_through",
+  "category": "Viewport and UI",
+  "signature": "ta.look_through(camera)",
+  "doc": "Look through a camera by name ('persp' for the free view)."
+ },
+ {
+  "name": "message",
+  "category": "Viewport and UI",
+  "signature": "ta.message(text, seconds=4)",
+  "doc": "Show a message in the help line (and print it)."
+ },
+ {
+  "name": "playblast",
+  "category": "Viewport and UI",
+  "signature": "ta.playblast(folder, start=None, end=None, width=1280, height=720)",
+  "doc": "Render the viewport to images (and an MP4 when ffmpeg is installed). Returns (image folder, mp4 or None)."
+ },
+ {
+  "name": "refresh",
+  "category": "Viewport and UI",
+  "signature": "ta.refresh()",
+  "doc": "Redraw every panel (after many low-level changes)."
+ },
+ {
+  "name": "set_tool",
+  "category": "Viewport and UI",
+  "signature": "ta.set_tool(name)",
+  "doc": "Active manipulator: select, translate, rotate, scale or sculpt (Q W E R)."
+ },
+ {
+  "name": "show_panel",
+  "category": "Viewport and UI",
+  "signature": "ta.show_panel(name, visible=True)",
+  "doc": "Show / hide a panel: 'Outliner', 'Channel Box', 'Attribute Editor', 'Graph Editor', 'Pose Library'..."
+ },
+ {
+  "name": "redo",
+  "category": "Undo",
+  "signature": "ta.redo()",
+  "doc": "Redo."
+ },
+ {
+  "name": "undo",
+  "category": "Undo",
+  "signature": "ta.undo()",
+  "doc": "Undo the last edit."
+ },
+ {
+  "name": "undo_chunk",
+  "category": "Undo",
+  "signature": "ta.undo_chunk()",
+  "doc": "`with ta.undo_chunk():` \u2014 every edit inside is one undo step and the panels refresh once at the end."
+ },
+ {
+  "name": "commands",
+  "category": "Help",
+  "signature": "ta.commands(category=None)",
+  "doc": "Names of every command (of one category)."
+ },
+ {
+  "name": "help",
+  "category": "Help",
+  "signature": "ta.help(name=None)",
+  "doc": "Print the documentation of a command, or the list of commands by category."
+ }
+]

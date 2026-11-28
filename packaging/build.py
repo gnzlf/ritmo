@@ -92,7 +92,8 @@ def main():
     os.makedirs(BUILD, exist_ok=True)
     icon = os.path.join(BUILD, "ritmo.ico")
     make_icon(icon)
-    datas = [(os.path.join(ROOT, "maya_plugin"), "maya_plugin"), (icon.replace(".ico", ".png"), ".")]
+    datas = [(os.path.join(ROOT, "maya_plugin"), "maya_plugin"), (icon.replace(".ico", ".png"), "."),
+             (os.path.join(ROOT, "examples"), "examples"), (os.path.join(ROOT, "docs"), "docs")]
     if os.path.isdir(os.path.join(ROOT, "samples")):
         datas.append((os.path.join(ROOT, "samples"), "samples"))
     spec = os.path.join(BUILD, "toolanim.spec")

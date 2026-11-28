@@ -1,0 +1,446 @@
+# toolanim scripting API
+
+Generated from `ritmo/api.py` (toolanim 0.9.4). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+
+```python
+import toolanim as ta
+ta.help()                 # every command by category
+ta.help("set_key")        # one command
+```
+
+
+    import toolanim as ta            # inside toolanim: Windows > Script, the Command Line, or any .py you run
+    ta.select("hero:FKShoulder_L")
+    ta.set_attr("hero:FKShoulder_L.rotateZ", 45, key=True)
+    for f in ta.key_times():         # keys of the selected controls
+        print(f, ta.get_attr("hero:FKShoulder_L.rz", frame=f))
+
+Names work like Maya:
+  * control:   "namespace:Control"  (the namespace is the rig name in the Outliner; it may be left out when
+               only one rig has a control with that name)
+  * attribute: "namespace:Control.rotateX"; Maya short names work too (tx ty tz rx ry rz sx sy sz v).
+  * rotations are in degrees, translations in scene units, like Maya's Channel Box.
+Commands that take `targets` accept a control, an attribute, or a list of them; None means the selection.
+Every editing command is one undo step (group several with `with ta.undo_chunk():`).
+
+Outside the program (no window) the same commands work on a scene of their own:
+    from ritmo import api as ta
+    ta.load_rig("hero.rrig.json"); ta.set_key("hero:Root_M.tx", frame=10, value=5); ta.save_scene("shot.toolanim")
+
+`ta.commands()` lists every command, `ta.help("set_key")` documents one. docs/API.md is generated from this file.
+
+## Contents
+
+- [Scene](#scene)
+- [Rigs and controls](#rigs-and-controls)
+- [Selection](#selection)
+- [Time](#time)
+- [Attributes](#attributes)
+- [Keys](#keys)
+- [Animation layers](#animation-layers)
+- [World space](#world-space)
+- [Tools](#tools)
+- [Poses](#poses)
+- [Viewport and UI](#viewport-and-ui)
+- [Undo](#undo)
+- [Help](#help)
+
+## Scene
+
+### `ta.export_animation(path)`
+
+Export the animation for Maya (.ranim.json; in Maya: ritmo_maya.import_animation()).
+
+### `ta.import_animation(path, rig=None)`
+
+Apply a .ranim.json (from toolanim or Maya) to the rigs it names, or to `rig`. Returns (rigs, channels, missing).
+
+### `ta.load_rig(path, namespace=None)`
+
+Load a rig (.rrig.json exported from Maya). Returns its namespace.
+
+### `ta.open_maya_scene(path)`
+
+Open a Maya animation scene: its referenced rigs, animation, sets, props and cameras.
+
+### `ta.open_scene(path)`
+
+Open a toolanim scene (.toolanim) or a Maya scene (.ma / .mb, needs Maya installed).
+
+### `ta.reference_set(path)`
+
+Reference an environment / prop (FBX, Alembic, USD).
+
+### `ta.save_scene(path=None)`
+
+Save the scene (to `path`, or where it was last saved). Returns the path.
+
+### `ta.scene_path()`
+
+Path of the current scene file, or None.
+
+
+## Rigs and controls
+
+### `ta.attribute_info(attr)`
+
+{'type', 'min', 'max', 'default', 'enum', 'nice'} of an attribute (angles in degrees).
+
+### `ta.attributes(control)`
+
+Animatable attributes of a control (long names: translateX, rotateY, ikFkBlend...).
+
+### `ta.controls(rig=None, pattern='*')`
+
+Controls as 'namespace:Control', of one rig or all, filtered by a wildcard ('*IK*', 'FK*_L').
+
+### `ta.exists(name)`
+
+True when a control or attribute with that name exists.
+
+### `ta.mirror_name(control)`
+
+The control on the other side ('FKArm_L' -> 'FKArm_R'), or None.
+
+### `ta.parent(control)`
+
+Parent node of a control (inside its rig), or None.
+
+### `ta.rigs()`
+
+Namespaces of the rigs in the scene.
+
+### `ta.set_rig_visible(rig, visible=True)`
+
+Show / hide a whole rig (Outliner eye).
+
+
+## Selection
+
+### `ta.clear_selection()`
+
+Select nothing.
+
+### `ta.deselect(names)`
+
+Remove controls from the selection.
+
+### `ta.pickwalk(direction='up')`
+
+Walk the control hierarchy like Maya's arrow keys: 'up', 'down', 'left' or 'right'.
+
+### `ta.select(names, add=False)`
+
+Select controls (a name or a list). add=True keeps the current selection.
+
+### `ta.select_all(rig=None)`
+
+Select every control (of one rig, or of the scene).
+
+### `ta.selected()`
+
+Selected controls, the last one is the lead (like Maya).
+
+
+## Time
+
+### `ta.add_bookmark(name, start=None, end=None, color=(90, 140, 220))`
+
+Add a time slider bookmark (a coloured, named range) — default: the current frame.
+
+### `ta.bookmarks()`
+
+Time slider bookmarks: [{'name', 'start', 'end', 'color'}].
+
+### `ta.current_frame()`
+
+The current frame.
+
+### `ta.fps()`
+
+Frames per second of the scene.
+
+### `ta.is_playing()`
+
+True while playing.
+
+### `ta.next_key(targets=None)`
+
+Go to the next key of the targets (default: selection) and return its frame (None when there is none).
+
+### `ta.play()`
+
+Start playback.
+
+### `ta.playback_range()`
+
+(start, end) of the playback range.
+
+### `ta.previous_key(targets=None)`
+
+Go to the previous key of the targets and return its frame (None when there is none).
+
+### `ta.remove_bookmark(name)`
+
+Remove the bookmarks with this name.
+
+### `ta.set_fps(value)`
+
+Set the frames per second.
+
+### `ta.set_frame(frame)`
+
+Go to a frame (like clicking the time slider).
+
+### `ta.set_playback_range(start, end)`
+
+Set the playback range (range slider).
+
+### `ta.stop()`
+
+Stop playback.
+
+
+## Attributes
+
+### `ta.get_attr(attr, frame=None)`
+
+Value of an attribute (degrees for rotations) at the current frame or `frame`.
+
+### `ta.get_pose(targets=None, frame=None)`
+
+{attribute: value} of controls / attributes (default: selection).
+
+### `ta.reset(targets=None)`
+
+Put controls back to their rest (bind) values.
+
+### `ta.set_attr(attr, value, key=None)`
+
+Set an attribute at the current frame. key=True keys it, key=False never keys, None follows Auto key.
+
+### `ta.set_pose(pose, key=None)`
+
+Apply a {attribute: value} dict (as returned by get_pose) — one undo step.
+
+
+## Keys
+
+### `ta.bake(targets=None, start=None, end=None, step=1)`
+
+Key every `step` frames between start and end (default: playback range) with the current result.
+
+### `ta.copy_keys(source, destination, offset=0)`
+
+Copy every key of one attribute onto another (optionally shifted by `offset` frames).
+
+### `ta.cut_keys(targets=None, start=None, end=None)`
+
+Delete every key between start and end (inclusive; default: all keys).
+
+### `ta.delete_key(targets=None, frame=None)`
+
+Delete the keys at the current frame (or `frame`).
+
+### `ta.is_keyed(attr)`
+
+True when the attribute has keys on the active layer.
+
+### `ta.key_times(targets=None)`
+
+Sorted frames that have a key on any of the targets (default: selection).
+
+### `ta.keyframes(attr)`
+
+[(frame, value, in tangent, out tangent)] of an attribute on the active layer.
+
+### `ta.scale_keys(targets=None, factor=1.0, pivot=None, value_factor=1.0, value_pivot=0.0)`
+
+Scale keys in time around `pivot` (default: current frame) and optionally in value.
+
+### `ta.set_key(targets=None, frame=None, value=None, tangent=None)`
+
+Key controls / attributes (default: selection) at the current frame or `frame`.
+value: the value to key (degrees for rotations; with several attributes, the same value for all).
+tangent: one of auto, spline, clamped, linear, flat, step.
+
+### `ta.set_keyframes(attr, keys, replace=True)`
+
+Write keys [(frame, value), ...] (or (frame, value, tangent)) on an attribute; replace=True clears it first.
+
+### `ta.set_tangents(targets=None, tangent='auto', start=None, end=None)`
+
+Set the tangent type of the keys between start and end (default: all).
+
+### `ta.shift_keys(targets=None, offset=1, start=None, end=None)`
+
+Move keys in time by `offset` frames (only those between start and end when given).
+
+
+## Animation layers
+
+### `ta.active_layer()`
+
+Name of the layer keys go to.
+
+### `ta.add_layer(name=None)`
+
+Add an additive animation layer, make it active and return its name.
+
+### `ta.delete_layer(name)`
+
+Delete an animation layer.
+
+### `ta.layers()`
+
+Animation layer names, 'Base' first.
+
+### `ta.merge_layer(name, bake=False)`
+
+Merge a layer into Base (bake=True keys every frame, exact).
+
+### `ta.mute_layer(name, mute=True)`
+
+Mute / unmute an animation layer.
+
+### `ta.set_active_layer(name)`
+
+Choose the layer keys go to.
+
+### `ta.set_layer_weight(name, weight)`
+
+Weight of an animation layer (0..1).
+
+
+## World space
+
+### `ta.distance(a, b, frame=None)`
+
+World distance between two controls.
+
+### `ta.trajectory(control, start=None, end=None)`
+
+[(frame, (x, y, z))] world positions over a range (default: playback range).
+
+### `ta.world_matrix(control, frame=None)`
+
+4x4 world matrix of a control (rows; translation in the last row, like Maya's xform -q -m).
+
+### `ta.world_position(control, frame=None)`
+
+(x, y, z) world position of a control.
+
+
+## Tools
+
+### `ta.euler_filter(targets=None)`
+
+Fix rotation flips (±180°/360° jumps) on the keys of the controls.
+
+### `ta.insert_time(frames=1, at=None)`
+
+Insert (positive) or remove (negative) frames at a frame, shifting every later key of every rig.
+
+### `ta.mirror(targets=None, mode='mirror')`
+
+Mirror the pose of controls to the other side (mode='mirror') or swap both sides (mode='flip').
+
+### `ta.rotate_order(control)`
+
+Rotate order of a control ('xyz', 'zxy'...).
+
+### `ta.set_rotate_order(control, order)`
+
+Change a control's rotate order converting its keys so the pose does not change.
+
+### `ta.space_switch(attr, value, frames=None, key=True)`
+
+Change a space / follow attribute keeping the control where it is in the world.
+
+### `ta.tween(amount=0.5, targets=None)`
+
+Breakdown between the previous and next key (0 = previous, 1 = next) at the current frame.
+
+
+## Poses
+
+### `ta.apply_pose(path, amount=1.0, mirror=False, rig=None, key=None)`
+
+Apply a pose file to a rig (default: the rig of the selection) — amount blends it, mirror flips sides.
+
+### `ta.list_poses(folder=None)`
+
+Poses of the pose library (paths).
+
+### `ta.save_pose(name, targets=None, folder=None)`
+
+Save the pose of controls (default: selection) to the pose library. Returns the file.
+
+
+## Viewport and UI
+
+### `ta.add_shelf_button(label, code, tooltip='', shelf='Custom')`
+
+Add a button to a shelf tab (created if needed) that runs Python `code` (a string or a function).
+
+### `ta.cameras()`
+
+Cameras of the scene (names), the first is the perspective view.
+
+### `ta.isolate_select()`
+
+Toggle isolate select: only the characters of the selection visible (Maya Ctrl+1).
+
+### `ta.look_through(camera)`
+
+Look through a camera by name ('persp' for the free view).
+
+### `ta.message(text, seconds=4)`
+
+Show a message in the help line (and print it).
+
+### `ta.playblast(folder, start=None, end=None, width=1280, height=720)`
+
+Render the viewport to images (and an MP4 when ffmpeg is installed). Returns (image folder, mp4 or None).
+
+### `ta.refresh()`
+
+Redraw every panel (after many low-level changes).
+
+### `ta.set_tool(name)`
+
+Active manipulator: select, translate, rotate, scale or sculpt (Q W E R).
+
+### `ta.show_panel(name, visible=True)`
+
+Show / hide a panel: 'Outliner', 'Channel Box', 'Attribute Editor', 'Graph Editor', 'Pose Library'...
+
+
+## Undo
+
+### `ta.redo()`
+
+Redo.
+
+### `ta.undo()`
+
+Undo the last edit.
+
+### `ta.undo_chunk()`
+
+`with ta.undo_chunk():` — every edit inside is one undo step and the panels refresh once at the end.
+
+
+## Help
+
+### `ta.commands(category=None)`
+
+Names of every command (of one category).
+
+### `ta.help(name=None)`
+
+Print the documentation of a command, or the list of commands by category.
+
+## Errors
+
+Commands raise `ta.ToolanimError` with a readable message for a name that does not exist, an ambiguous name (write `rig:Control`) or a bad argument.

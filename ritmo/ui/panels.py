@@ -80,6 +80,15 @@ class Timeline(QtWidgets.QWidget):
                 if 0 <= i < len(peaks):
                     a = float(peaks[i]) * amp
                     p.drawLine(QtCore.QPointF(xi, mid - a), QtCore.QPointF(xi, mid + a))
+        # bookmarks (Maya time slider bookmarks): coloured band with the name
+        for bm in getattr(s, "bookmarks", []) or []:
+            c = QtGui.QColor(*bm.get("color", (90, 140, 220)))
+            x0 = self._x(bm["start"] - 0.5); x1 = self._x(bm.get("end", bm["start"]) + 0.5)
+            band = QtGui.QColor(c); band.setAlpha(70)
+            p.fillRect(QtCore.QRectF(x0, 0, max(3.0, x1 - x0), h), band)
+            p.fillRect(QtCore.QRectF(x0, 0, max(3.0, x1 - x0), 4), c)
+            p.setPen(c.lighter(150))
+            p.drawText(QtCore.QPointF(x0 + 3, 15), bm.get("name", ""))
         # keys of selection
         keys = set()
         for ri, name in self.app.selection:

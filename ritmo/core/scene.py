@@ -216,6 +216,8 @@ class Scene:
         self.listeners = []
         self.layers = []           # additive animation layers: {name, weight, mute, solo}
         self.sets = []             # referenced environments / props: {path, name, visible}
+        self.snapshot_hooks = []   # fn(rig index, snapshot) called when a frame enters the cache
+        self.bookmarks = []        # time slider bookmarks (Maya / Rumba): {"name", "start", "end", "color"}
         self.selection_sets = []   # {name, items: [[rig index, control]]}
         self.audio = None          # {path, offset (frame where the sound starts)}
         self.cameras = []          # imported shot cameras: {path, name}
@@ -359,6 +361,11 @@ class Scene:
                 out[ri] = sn
                 if whole and ri not in live:
                     self._rig_cache(self.rigs[ri])[f] = sn
+                    for hook in self.snapshot_hooks:      # e.g. the viewport prepares GPU buffers while caching
+                        try:
+                            hook(ri, sn)
+                        except Exception:
+                            pass
         return out
 
     def snapshot(self, frame, live=False):
@@ -661,6 +668,7 @@ class Scene:
         data["layers"] = self.layers
         data["sets"] = self.sets
         data["selectionSets"] = self.selection_sets
+        data["bookmarks"] = self.bookmarks
         data["cameras"] = self.cameras
         data["audio"] = {k: v for k, v in self.audio.items() if not k.startswith("_")} if self.audio else None
         tmp = path + ".tmp"
@@ -676,6 +684,7 @@ class Scene:
         self.rigs = []
         self.layers[:] = data.get("layers", [])
         self.selection_sets = data.get("selectionSets", [])
+        self.bookmarks = data.get("bookmarks", [])
         self.cameras = data.get("cameras", [])
         self.audio = data.get("audio")
         self.sets = []

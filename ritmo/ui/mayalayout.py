@@ -156,6 +156,7 @@ def build_top(app):
     app.addToolBarBreak(QtCore.Qt.TopToolBarArea)
     sh = _tb(app, "Shelf")
     tabs = QtWidgets.QTabWidget()
+    app._shelf_tabs = tabs
     tabs.setObjectName("shelfTabs")
     tabs.setDocumentMode(True)
     tabs.setFixedHeight(58)
@@ -209,6 +210,33 @@ def build_top(app):
         ("Script", "Python script editor (Ctrl+Shift+P)", app.open_console),
     ])
     sh.addWidget(tabs)
+
+
+def add_shelf_button(app, shelf, label, code, tooltip=""):
+    """A user button on a shelf tab (scripting API: ta.add_shelf_button). code: Python text or a function."""
+    tabs = app._shelf_tabs
+    idx = next((i for i in range(tabs.count()) if tabs.tabText(i) == shelf), -1)
+    if idx < 0:
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(w); lay.setContentsMargins(2, 2, 2, 2); lay.setSpacing(2)
+        lay.addStretch(1)
+        idx = tabs.addTab(w, shelf)
+    lay = tabs.widget(idx).layout()
+
+    def run():
+        if callable(code):
+            code()
+            return
+        from .extras import ScriptConsole
+        con = getattr(app, "_cmd_console", None)
+        if con is None:
+            con = app._cmd_console = ScriptConsole(app)
+        con.execute(code, "<shelf %s>" % label)
+    b = _btn(label, tooltip or (code if isinstance(code, str) else label), run)
+    b.setObjectName("shelfButton"); b.setMinimumWidth(40)
+    b.setStyleSheet(b.styleSheet())
+    lay.insertWidget(lay.count() - 1, b)
+    return b
 
 
 # ----------------------------------------------------------------------------- bottom: time, range, command

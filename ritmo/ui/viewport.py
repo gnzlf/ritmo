@@ -465,20 +465,39 @@ class Viewport(QOpenGLWidget):
     def _mesh_visibility(self):
         """Which GPU meshes are drawn on this frame (rig / set visibility, display layers, keyed visibility)."""
         scene = self.app.scene
-        key = (scene.frame, len(self.mesh_gpu), self.show_sets, tuple(r.visible for r in scene.rigs),
-               tuple((st.get("visible", True), repr(st.get("layers"))) for st in scene.sets))
+        base_key = (id(self.mesh_gpu), len(self.mesh_gpu), self.show_sets, tuple(r.visible for r in scene.rigs),
+                    tuple((st.get("visible", True), repr(st.get("layers"))) for st in scene.sets),
+                    tuple(id(r.mesh_vis) for r in scene.rigs))
+        key = (scene.frame, base_key)
         if key == self._vis_key:
             return self._vis
-        vis = []
         sets = scene.sets
-        for g in self.mesh_gpu:
+
+        def one(g):
             if g.get("static"):
-                vis.append(g["set"] < len(sets) and sets[g["set"]].get("visible", True) and self.show_sets
-                           and self._static_visible(g, sets[g["set"]]))
-            else:
-                vis.append(g["ri"] < len(scene.rigs) and scene.rigs[g["ri"]].visible and self._rig_mesh_visible(g))
+                return (g["set"] < len(sets) and sets[g["set"]].get("visible", True) and self.show_sets
+                        and self._static_visible(g, sets[g["set"]]))
+            return g["ri"] < len(scene.rigs) and scene.rigs[g["ri"]].visible and self._rig_mesh_visible(g)
+        if getattr(self, "_vis_base_key", None) != base_key:
+            # everything once; afterwards only the meshes whose visibility is keyed are looked at per frame
+            self._vis_base = [one(g) for g in self.mesh_gpu]
+            self._vis_dyn = [k for k, g in enumerate(self.mesh_gpu) if self._vis_keyed(g)]
+            self._vis_base_key = base_key
+        vis = list(self._vis_base)
+        for k in self._vis_dyn:
+            vis[k] = one(self.mesh_gpu[k])
         self._vis_key, self._vis = key, vis
         return vis
+
+    def _vis_keyed(self, g):
+        if g.get("static"):
+            return g.get("vis") is not None
+        if g["ri"] >= len(self.app.scene.rigs):
+            return False
+        inst = self.app.scene.rigs[g["ri"]]
+        mv = getattr(inst, "mesh_vis", None)
+        m = inst.rig.meshes[g["mi"]] if g["mi"] < len(inst.rig.meshes) else {}
+        return bool(mv and mv["tracks"].get(m.get("name", "")))
 
     def _rig_mesh_visible(self, g):
         """Rig meshes: visibility keyed in the Maya shot (per frame), else as the rig file shows them."""
@@ -585,8 +604,9 @@ class Viewport(QOpenGLWidget):
                               "set": si, "static": True, "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
                               "base_dirs": [base_dir], "path": m.get("path", m["name"]), "pid": spid,
                               "pivot": __import__("ritmo.io.sets", fromlist=["x"]).mesh_pivot(P), "anim": m.get("anim"),
-                              "vis": m.get("vis"),
+                              "vis": m.get("vis"), "cpu": (stat, pos, nrm, np.asarray(idx, np.uint32).reshape(-1)),
                               "parts": {x.split(":")[-1] for x in m.get("path", m["name"]).split("/") if x}})
+        self._batch_key = None
 
     # ------------------------------------------------------------------ helpers
     def view_proj(self):
@@ -683,13 +703,10 @@ class Viewport(QOpenGLWidget):
         for row, n, g in lay["rig_pal"]:
             data[row:row + n] = np.asarray(snaps[g["ri"]]["mesh"][g["mi"]], np.float32).reshape(-1, 16)
         for g in lay["dyn"]:
-            pts = snaps[g["ri"]]["mesh"][g["mi"]]
+            sn = snaps[g["ri"]]
+            pts = sn["mesh"][g["mi"]]
             if g["last"] is not pts:
-                nrm = snaps[g["ri"]]["nrm"][g["mi"]]
-                if g.get("remap") is not None:
-                    pts = np.ascontiguousarray(pts[g["remap"]])
-                    nrm = np.ascontiguousarray(nrm[g["remap"]])
-                buf = np.concatenate([np.asarray(pts, np.float32).reshape(-1), np.asarray(nrm, np.float32).reshape(-1)])
+                buf = self._mesh_buf(g, sn)
                 gl.glBindBuffer(gl.GL_ARRAY_BUFFER, g["dvbo"])
                 gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, buf.nbytes, buf)      # points then normals, one call
                 g["last"] = snaps[g["ri"]]["mesh"][g["mi"]]
@@ -701,6 +718,61 @@ class Viewport(QOpenGLWidget):
         gl.glBindTexture(gl.GL_TEXTURE_BUFFER, self.pal_tex)
         gl.glTexBuffer(gl.GL_TEXTURE_BUFFER, gl.GL_RGBA32F, self.pal_buf)
         return lay["bases"]
+
+    def _mesh_buf(self, g, sn):
+        """Points + normals of a deformed mesh in render order, ready for the GPU; kept with the cached frame."""
+        memo = sn.get("_gpu")
+        if memo is None:
+            memo = sn["_gpu"] = {}
+        buf = memo.get(id(g))
+        if buf is None:
+            pts = sn["mesh"][g["mi"]]
+            nrm = sn["nrm"][g["mi"]]
+            if g.get("remap") is not None:
+                pts = pts[g["remap"]]
+                nrm = nrm[g["remap"]]
+            buf = memo[id(g)] = np.concatenate([np.asarray(pts, np.float32).reshape(-1),
+                                                np.asarray(nrm, np.float32).reshape(-1)])
+        return buf
+
+    def prepare_snapshot(self, ri, sn):
+        """Scene hook: a frame entering the cache gets its GPU-ready mesh buffers and control curve points now
+        (idle time), so scrubbing / playback only upload them."""
+        if not self.mesh_gpu:
+            return
+        key = (id(self.mesh_gpu), len(self.mesh_gpu))
+        if getattr(self, "_dyn_key", None) != key:
+            self._dyn_by_rig = {}
+            for g in self.mesh_gpu:
+                if g.get("dynamic") and not g.get("static"):
+                    self._dyn_by_rig.setdefault(g["ri"], []).append(g)
+            self._dyn_key = key
+        for g in self._dyn_by_rig.get(ri, ()):
+            self._mesh_buf(g, sn)
+        if getattr(self, "_cb_rigs", None) and ri in self._cb_rigs:
+            self._curve_rows(ri, sn)
+
+    def _curve_rows(self, ri, sn):
+        """World points of a rig's control curves for one snapshot (kept with the cached frame)."""
+        memo = sn.get("_cbW")
+        if memo is not None and memo[0] is self._cb_rigs:
+            return memo[1]
+        ks, names, pts, local, Ph = self._cb_rigs[ri]
+        ident = np.identity(4)
+        arr = sn.get("ctrl_arr")
+        if arr is not None:            # engine rigs: one gather instead of a dict lookup per control
+            cn = sn["ctrl_names"]
+            mp = self._cb_map.get(ri)
+            if mp is None or mp[0] is not cn:
+                pos = {n: i for i, n in enumerate(cn)}
+                mp = self._cb_map[ri] = (cn, np.asarray([pos.get(nm, len(cn)) for nm in names], np.int64))
+            mats = np.concatenate([arr, ident[None]])[mp[1]]
+        else:
+            ctrl = sn["ctrl"]
+            mats = np.stack([ctrl.get(nm, ident) for nm in names]) if names else np.zeros((0, 4, 4))
+        rows = np.einsum("ni,nij->nj", Ph, mats[local])[:, :3].astype(np.float32)
+        sn["_cbW"] = (self._cb_rigs, rows)
+        return rows
 
     def _draw_meshes(self, snaps, vp, color=None, alpha=1.0, pick=False, mode=None):
         if not self.mesh_gpu:
@@ -737,46 +809,24 @@ class Viewport(QOpenGLWidget):
         gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain))
         gl.glUniform1f(self._uloc(p, "mayaLift"), 0.0)
         cur = (0, 1.0, False, 0, 0, None, None, None)     # uniform state already set (useTex, gain, pbr, tex, tile, rgb)
+        covered = set()
+        if color is None:
+            # set objects merged into a few buffers: one draw per material instead of one per object
+            batches, covered = self._set_batches(vis, bases)
+            for b in batches:
+                gl.glUniform1i(self._uloc(p, "base"), b["base"])
+                gl.glBindVertexArray(b["vao"])
+                if mode == 0:
+                    cur = self._draw_groups(p, b, self._group_states(b), cur, alpha)
+                else:
+                    gl.glDrawElements(gl.GL_TRIANGLES, b["count"], gl.GL_UNSIGNED_INT, None)
         for k, g in enumerate(self.mesh_gpu):
-            if not vis[k] or (color is not None and g.get("static")):
+            if not vis[k] or (color is not None and g.get("static")) or k in covered:
                 continue
             gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"], g.get("set"))])
             gl.glBindVertexArray(g["vao"])
             if g.get("groups") and color is None and mode == 0:
-                dl = g.get("_dl")
-                if dl is None or dl[0] != self.show_textures:
-                    # draw list built once: (first, count, uniform state) per material group
-                    items = []
-                    for first, count, mat, tile in g["groups"]:
-                        md = g["materials"][mat] if mat < len(g["materials"]) else {}
-                        c = md.get("color") or g["color"]
-                        tid = self.textures.for_material(md, tile, g["base_dirs"]) if self.show_textures else 0
-                        # Maya VP2 shades physically based materials (standardSurface) much darker than lambert/blinn
-                        pbr = bool(md.get("pbr"))
-                        items.append((first, count, (1 if tid else 0, float(md.get("weight", 1.0) or 1.0), pbr, tid,
-                                                     tile if tid else 0, c[0], c[1], c[2])))
-                    dl = g["_dl"] = (self.show_textures, items)
-                for first, count, st in dl[1]:
-                    # uniforms only when they change: hundreds of material groups per frame in a crowd shot
-                    pbr = st[2]; tid = st[3]; tile = st[4]; c = st[5:]
-                    if st != cur:
-                        if st[0] != cur[0]:
-                            gl.glUniform1i(self._uloc(p, "useTex"), st[0])
-                        if st[1] != cur[1]:
-                            gl.glUniform1f(self._uloc(p, "texGain"), st[1])
-                        if pbr != cur[2]:
-                            gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain * (0.36 if pbr else 1.0)))
-                            gl.glUniform1f(self._uloc(p, "mayaLift"), 0.03 if pbr else 0.0)
-                        if tid and (tid != cur[3] or tile != cur[4]):
-                            gl.glActiveTexture(gl.GL_TEXTURE6)
-                            gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
-                            gl.glUniform1i(self._uloc(p, "diffTex"), 6)
-                            gl.glUniform2f(self._uloc(p, "tileOff"), float((tile - 1001) % 10), float((tile - 1001) // 10))
-                            gl.glActiveTexture(gl.GL_TEXTURE0)
-                        if st[5:] != cur[5:]:
-                            gl.glUniform4f(self._uloc(p, "color"), c[0], c[1], c[2], alpha)
-                        cur = st
-                    gl.glDrawElements(gl.GL_TRIANGLES, count, gl.GL_UNSIGNED_INT, ctypes.c_void_p(first * 4))
+                cur = self._draw_groups(p, g, self._group_states(g), cur, alpha)
                 continue
             c = color or g["color"]
             if cur[0] != 0:
@@ -785,6 +835,140 @@ class Viewport(QOpenGLWidget):
             gl.glUniform4f(self._uloc(p, "color"), c[0], c[1], c[2], alpha)
             gl.glDrawElements(gl.GL_TRIANGLES, g["count"], gl.GL_UNSIGNED_INT, None)
         gl.glBindVertexArray(0)
+
+    def _group_states(self, g):
+        """Draw list built once per mesh / batch: (first, count, uniform state) per material group."""
+        dl = g.get("_dl")
+        if dl is None or dl[0] != self.show_textures:
+            items = []
+            for grp in g["groups"]:
+                first, count, mat, tile = grp[:4]
+                if len(grp) > 4:                      # batch group: (first, count, material dict, tile, base dirs)
+                    md, dirs = mat, grp[4]
+                else:
+                    md, dirs = (g["materials"][mat] if mat < len(g["materials"]) else {}), g["base_dirs"]
+                c = md.get("color") or g["color"]
+                tid = self.textures.for_material(md, tile, dirs) if self.show_textures else 0
+                # Maya VP2 shades physically based materials (standardSurface) much darker than lambert/blinn
+                pbr = bool(md.get("pbr"))
+                items.append((first, count, (1 if tid else 0, float(md.get("weight", 1.0) or 1.0), pbr, tid,
+                                             tile if tid else 0, c[0], c[1], c[2])))
+            dl = g["_dl"] = (self.show_textures, items)
+        return dl[1]
+
+    def _draw_groups(self, p, g, items, cur, alpha):
+        for first, count, st in items:
+            # uniforms only when they change: hundreds of material groups per frame in a crowd shot
+            pbr = st[2]; tid = st[3]; tile = st[4]; c = st[5:]
+            if st != cur:
+                if st[0] != cur[0]:
+                    gl.glUniform1i(self._uloc(p, "useTex"), st[0])
+                if st[1] != cur[1]:
+                    gl.glUniform1f(self._uloc(p, "texGain"), st[1])
+                if pbr != cur[2]:
+                    gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain * (0.36 if pbr else 1.0)))
+                    gl.glUniform1f(self._uloc(p, "mayaLift"), 0.03 if pbr else 0.0)
+                if tid and (tid != cur[3] or tile != cur[4]):
+                    gl.glActiveTexture(gl.GL_TEXTURE6)
+                    gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
+                    gl.glUniform1i(self._uloc(p, "diffTex"), 6)
+                    gl.glUniform2f(self._uloc(p, "tileOff"), float((tile - 1001) % 10), float((tile - 1001) // 10))
+                    gl.glActiveTexture(gl.GL_TEXTURE0)
+                if st[5:] != cur[5:]:
+                    gl.glUniform4f(self._uloc(p, "color"), c[0], c[1], c[2], alpha)
+                cur = st
+            gl.glDrawElements(gl.GL_TRIANGLES, count, gl.GL_UNSIGNED_INT, ctypes.c_void_p(first * 4))
+        return cur
+
+    # ------------------------------------------------------------------ set batching
+    def _free_batches(self):
+        for b in getattr(self, "_batches", None) or []:
+            gl.glDeleteVertexArrays(1, [b["vao"]])
+            gl.glDeleteBuffers(3, [b["vbo"], b["dvbo"], b["ebo"]])
+        self._batches = []
+
+    def _set_batches(self, vis, bases):
+        """Visible set objects without keyed visibility, merged per set in palette order. Each vertex keeps the
+        palette row of its object, so set dressing and animated props still move. Rebuilt when visibility changes."""
+        # visibility that only changes with layers / outliner / show menu (keyed-visibility objects are never batched)
+        key = (getattr(self, "_vis_base_key", None), tuple(self._vis_base) if hasattr(self, "_vis_base") else tuple(vis))
+        if getattr(self, "_batch_key", None) == key:
+            return self._batches, self._batch_covered
+        self._free_batches()
+        covered = set()
+        if os.environ.get("RITMO_NO_SET_BATCH") != "1":
+            run = []
+            nverts = 0
+            for k, g in enumerate(self.mesh_gpu):
+                ok = bool(g.get("static")) and self._vis_base[k] and g.get("vis") is None and g.get("cpu") is not None
+                if ok and run:
+                    prev = run[-1][1]
+                    if (g["set"] != prev["set"]
+                            or bases[(g["ri"], g["mi"], g["set"])] != bases[(prev["ri"], prev["mi"], prev["set"])] + 1
+                            or nverts + len(g["cpu"][1]) > 4000000):
+                        self._flush_batch(run, bases, covered)
+                        run = []; nverts = 0
+                if ok:
+                    run.append((k, g)); nverts += len(g["cpu"][1])
+                else:
+                    self._flush_batch(run, bases, covered)
+                    run = []; nverts = 0
+            self._flush_batch(run, bases, covered)
+        self._batch_key = key
+        self._batch_covered = covered
+        return self._batches, covered
+
+    def _flush_batch(self, run, bases, covered):
+        if len(run) >= 2:
+            self._batches.append(self._make_batch(run, bases))
+            covered.update(k for k, _g in run)
+
+    def _make_batch(self, run, bases):
+        g0 = run[0][1]
+        base0 = bases[(g0["ri"], g0["mi"], g0["set"])]
+        stats, poss, nrms = [], [], []
+        by_mat = {}
+        voff = 0
+        for i, (k, g) in enumerate(run):
+            stat, pos, nrm, idx = g["cpu"]
+            st = stat.copy()
+            st[:, 0] = float(i)                    # palette row of this object, relative to the batch base
+            stats.append(st); poss.append(pos); nrms.append(nrm)
+            for first, count, mat, tile in g["groups"]:
+                md = g["materials"][mat] if mat < len(g["materials"]) else {}
+                sig = (md.get("name"), md.get("texture"), tuple(md.get("color") or g["color"]), md.get("weight"),
+                       bool(md.get("pbr")), tile, tuple(g["base_dirs"]))
+                e = by_mat.setdefault(sig, [md, tile, g["base_dirs"], []])
+                e[3].append(idx[first:first + count] + np.uint32(voff))
+            voff += len(pos)
+        groups, chunks, first = [], [], 0
+        for md, tile, dirs, parts in by_mat.values():
+            ix = np.concatenate(parts).astype(np.uint32)
+            groups.append((first, len(ix), md, tile, dirs))
+            chunks.append(ix)
+            first += len(ix)
+        idx = np.ascontiguousarray(np.concatenate(chunks) if chunks else np.zeros(0, np.uint32))
+        stat = np.ascontiguousarray(np.vstack(stats), np.float32)
+        dyn = np.ascontiguousarray(np.concatenate([np.vstack(poss).reshape(-1), np.vstack(nrms).reshape(-1)]), np.float32)
+        nv = voff
+        vao = gl.glGenVertexArrays(1); vbo = gl.glGenBuffers(1); ebo = gl.glGenBuffers(1); dvbo = gl.glGenBuffers(1)
+        gl.glBindVertexArray(vao)
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, stat.nbytes, stat, gl.GL_STATIC_DRAW)
+        for loc, size, off in ((2, 4, 0), (3, 4, 16), (4, 1, 32), (5, 2, 36)):
+            gl.glEnableVertexAttribArray(loc)
+            gl.glVertexAttribPointer(loc, size, gl.GL_FLOAT, False, 44, ctypes.c_void_p(off))
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, dvbo)
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, dyn.nbytes, dyn, gl.GL_STATIC_DRAW)
+        gl.glEnableVertexAttribArray(0)
+        gl.glVertexAttribPointer(0, 3, gl.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+        gl.glEnableVertexAttribArray(1)
+        gl.glVertexAttribPointer(1, 3, gl.GL_FLOAT, False, 0, ctypes.c_void_p(nv * 12))
+        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, ebo)
+        gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, idx.nbytes, idx, gl.GL_STATIC_DRAW)
+        gl.glBindVertexArray(0)
+        return {"vao": vao, "vbo": vbo, "dvbo": dvbo, "ebo": ebo, "count": int(idx.size), "base": base0,
+                "groups": groups, "color": g0["color"], "n": len(run)}
 
     def paintGL(self):
         t0 = time.perf_counter()
@@ -950,17 +1134,7 @@ class Viewport(QOpenGLWidget):
             ctrl = snaps[ri]["ctrl"]
             if self._cb_src.get(ri) is ctrl:
                 continue
-            arr = snaps[ri].get("ctrl_arr")
-            if arr is not None:            # engine rigs: one gather instead of a dict lookup per control
-                cn = snaps[ri]["ctrl_names"]
-                mp = self._cb_map.get(ri)
-                if mp is None or mp[0] is not cn:
-                    pos = {n: i for i, n in enumerate(cn)}
-                    mp = self._cb_map[ri] = (cn, np.asarray([pos.get(nm, len(cn)) for nm in names], np.int64))
-                mats = np.concatenate([arr, ident[None]])[mp[1]]
-            else:
-                mats = np.stack([ctrl.get(nm, ident) for nm in names]) if names else np.zeros((0, 4, 4))
-            self._cb_W[pts] = np.einsum("ni,nij->nj", Ph, mats[local])[:, :3]
+            self._cb_W[pts] = self._curve_rows(ri, snaps[ri])
             self._cb_src[ri] = ctrl
             changed.append(ri)
         sel = self.app.selection

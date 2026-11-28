@@ -100,7 +100,8 @@ class ScriptConsole(QtWidgets.QDialog):
         self.resize(760, 520)
         self.app = app
         from ..core import tools
-        self.ns = {"app": app, "scene": app.scene, "tools": tools, "np": np}
+        from .. import api as _api
+        self.ns = {"app": app, "scene": app.scene, "tools": tools, "np": np, "ta": _api, "toolanim": _api}
         lay = QtWidgets.QVBoxLayout(self)
         sp = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         self.out = QtWidgets.QPlainTextEdit(); self.out.setReadOnly(True)
@@ -114,11 +115,20 @@ class ScriptConsole(QtWidgets.QDialog):
         b = QtWidgets.QPushButton("Run (Ctrl+Enter)"); b.clicked.connect(self.run); row.addWidget(b)
         b = QtWidgets.QPushButton("Run file…"); b.clicked.connect(self.run_file); row.addWidget(b)
         b = QtWidgets.QPushButton("Clear"); b.clicked.connect(self.out.clear); row.addWidget(b)
+        ex = QtWidgets.QPushButton("Examples ▾")
+        exm = QtWidgets.QMenu(ex)
+        exm.aboutToShow.connect(lambda m=exm: self._fill_examples(m))
+        ex.setMenu(exm); row.addWidget(ex)
+        b = QtWidgets.QPushButton("Commands"); b.setToolTip("ta.help(): every scripting command by category")
+        b.clicked.connect(lambda: self.execute("ta.help()", "<help>")); row.addWidget(b)
         lay.addLayout(row)
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Return"), self, activated=self.run)
 
     def execute(self, code, label="<script>"):
         self.ns["scene"] = self.app.scene
+        import sys as _sys
+        from .. import api as _api
+        _sys.modules.setdefault("toolanim", _api)      # `import toolanim as ta` in scripts
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
@@ -138,6 +148,17 @@ class ScriptConsole(QtWidgets.QDialog):
         code = self.inp.textCursor().selectedText().replace(" ", "\n") or self.inp.toPlainText()
         self.out.appendPlainText(">>> " + code.strip().replace("\n", "\n... "))
         self.execute(code)
+
+    def _fill_examples(self, menu):
+        from .. import api
+        menu.clear()
+        d = api.examples_dir()
+        for fn in sorted(os.listdir(d)) if d else []:
+            if fn.endswith(".py"):
+                menu.addAction(fn, lambda p=os.path.join(d, fn): self.inp.setPlainText(open(p, encoding="utf-8").read()))
+        menu.addSeparator()
+        menu.addAction("Open startup scripts folder", lambda: QtGui.QDesktopServices.openUrl(
+            QtCore.QUrl.fromLocalFile(api.startup_dir())))
 
     def run_file(self):
         p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Run script", "", "Python (*.py)")

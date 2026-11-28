@@ -297,7 +297,9 @@ class AttributeEditor(QtWidgets.QWidget):
                     col = KEYED
                 else:
                     col = None
-                f.setStyleSheet("" if col is None else "background: rgb(%d,%d,%d); color: #141414;" % col)
+                css = "" if col is None else "background: rgb(%d,%d,%d); color: #141414;" % col
+                if f.styleSheet() != css:
+                    f.setStyleSheet(css)
             f.blockSignals(False)
         self._updating = False
 
