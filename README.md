@@ -184,6 +184,16 @@ Los scripts se ejecutan desde *Windows → Script* (con un menú *Examples*), de
 
 ## Interfaz (estilo Maya / Rumba)
 
+**Cámaras como en Maya.** toolanim usa el modelo de cámara de Maya: focal length, film back, *film fit* (Fill / Horizontal / Vertical / Overscan), film offset, overscan, lens squeeze, clipping, *2D Pan/Zoom* y profundidad de campo.
+- **Verificado contra Maya:** la región visible coincide con `MFnCamera.getViewingFrustum` hasta 1e-6 en 48 combinaciones de film fit, offset, overscan, pan/zoom y aspecto de ventana (`tests/test_camera.py`).
+- **Atributos animados:** de las cámaras del plano se exportan todos, frame a frame, junto con la resolución de render.
+- **Barra del viewport:**
+  - *Film gate*, *Resolution gate* (con su "1920 x 1080") y *Gate mask* (opacidad y color configurables). Al mostrar un gate, el overscan pasa a 1.3, como hace Maya.
+  - *2D Pan/Zoom*: `\` + botón central arrastra, `\` + botón izquierdo o la rueda hacen zoom, sin salir de la cámara del plano.
+  - *Depth of field*: según la focal, el *f-stop* y el *focus distance*; los controles se siguen viendo nítidos encima.
+- **Panel *Camera Attributes*:** edita cualquier parámetro de la cámara actual (incluida la persp) y la resolución de render. Los cambios se guardan con la escena y se ven en amarillo; *Reset* vuelve a lo que exportó Maya.
+- **Playblasts:** siempre usan la región de render exacta.
+
 **Comodidades de Maya:**
 - *Pickwalk* con las flechas (padre, hijo, hermanos).
 - *Isolate select* (`Ctrl+1`).

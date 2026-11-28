@@ -55,10 +55,13 @@ def load_cameras(path, fps=24.0):
         import json
         d = json.load(open(path, encoding="utf-8"))
         res = []
+        skip = {"m", "fl", "hfa", "vfa", "near", "far"}
         for c in d.get("cameras", []):
-            res.append({"name": c["name"], "path": c["name"],
+            # 7th element: the rest of Maya's camera attributes (film fit, offsets, overscan, pan/zoom, DoF...)
+            res.append({"name": c["name"], "path": c["name"], "resolution": d.get("resolution"),
                         "samples": {float(f): (np.asarray(s["m"], float).reshape(4, 4), s["fl"], s["hfa"], s["vfa"],
-                                               s.get("near", 0.1), s.get("far", 100000.0))
+                                               s.get("near", 0.1), s.get("far", 100000.0),
+                                               {k: v for k, v in s.items() if k not in skip})
                                     for f, s in c["samples"].items()}})
         return res
     raise ValueError("cameras are read from Alembic, USD or .rcam.json files")

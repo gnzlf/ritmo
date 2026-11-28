@@ -27,7 +27,7 @@ def find_mayapy():
     return find_maya("mayapy.exe")
 
 
-SHOT_EXPORT_VERSION = 2     # bump when the shot exporter changes
+SHOT_EXPORT_VERSION = 3     # bump when the shot exporter changes
 RIG_EXPORT_VERSION = 17      # bump when the rig exporter changes, so cached rigs are exported again
 
 

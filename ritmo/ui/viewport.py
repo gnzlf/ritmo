@@ -147,13 +147,20 @@ MAYA_CURVE_DEFAULT = [0.0, 0.016, 0.376]    # Maya draws curves without a colour
 _IDENT.setflags(write=False)
 _IDENT_ROW = np.identity(4, dtype=np.float32).reshape(1, 16)
 
-class Camera:
-    def __init__(self):
+from .scenecam import CameraBase
+
+class Camera(CameraBase):
+    """Maya's persp camera: orbit / pan / dolly navigation, 35 mm lens on a 35 mm film back by default; every
+    camera attribute (film back, overscan, 2D pan/zoom, DoF...) can be changed like a shot camera."""
+    name = "persp"
+
+    def __init__(self, scene=None):
+        self.scene = scene
         self.target = np.array([0.0, 8.0, 0.0])
         self.yaw = math.radians(35)
         self.pitch = math.radians(-12)
         self.dist = 40.0
-        self.fov = 35.0
+        self._aspect = 16 / 9.0
 
     def eye(self):
         cp = math.cos(self.pitch)
@@ -163,8 +170,25 @@ class Camera:
     def view(self):
         return look_at(self.eye(), self.target, np.array([0.0, 1.0, 0.0]))
 
+    def world(self):
+        return np.linalg.inv(self.view())
+
+    def base_params(self):
+        # clipping follows the orbit distance (good depth precision at any scale) unless set by hand
+        return {"nearClipPlane": max(0.01, self.dist * 0.002), "farClipPlane": self.dist * 200}
+
     def proj(self, aspect):
-        return perspective(self.fov, aspect, max(0.01, self.dist * 0.002), self.dist * 200)
+        self._aspect = aspect
+        if self.scene is None:
+            return perspective(37.8, aspect, max(0.01, self.dist * 0.002), self.dist * 200)
+        return CameraBase.proj(self, aspect)
+
+    @property
+    def fov(self):
+        """Vertical field of view in degrees (for framing)."""
+        if self.scene is None:
+            return 37.8
+        return self.vertical_fov(self._aspect)
 
 
 class Viewport(QOpenGLWidget):
@@ -175,7 +199,7 @@ class Viewport(QOpenGLWidget):
     def __init__(self, app, parent=None):
         super().__init__(parent)
         self.app = app
-        self.persp = Camera()
+        self.persp = Camera(app.scene)
         self.scene_cam = None        # SceneCamera when looking through an imported camera
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
         self.setMouseTracking(True)
@@ -217,6 +241,15 @@ class Viewport(QOpenGLWidget):
         self.manip_scale = 1.0         # +/- manipulator size
         self._kscrub = None            # K + drag scrubs time (Maya)
         self.show_curves = True
+        # Maya camera display: gates, gate mask, depth of field (2D pan/zoom lives on the camera)
+        self.show_film_gate = False
+        self.show_res_gate = False
+        self.gate_mask = False
+        self.gate_mask_opacity = 0.7
+        self.gate_mask_color = (0.0, 0.0, 0.0)
+        self.show_dof = False
+        self._bslash = False           # Maya: \ + drag = 2D pan / zoom
+        self._pz = None
         self.bg_color = (0.27, 0.28, 0.30)
         self.silhouette = False        # comparison masks: meshes drawn flat white
         self.set_dressing = False     # sets are locked unless set dressing is on
@@ -611,6 +644,8 @@ class Viewport(QOpenGLWidget):
     # ------------------------------------------------------------------ helpers
     def view_proj(self):
         w, h = max(1, self.width()), max(1, self.height())
+        # playblasts render the camera's render region (overscan 1, no 2D pan/zoom), like Maya
+        self.cam.playblast = bool(getattr(self, "hide_overlay", False))
         return self.cam.view() @ self.cam.proj(w / h)
 
     def project(self, pts, vp=None):
@@ -982,11 +1017,16 @@ class Viewport(QOpenGLWidget):
         vp = self.view_proj()
         snaps = scene.snapshot(scene.frame, live=self.drag is not None) if scene.rigs else []
         self.snaps = snaps
+        dof = self._dof_target()          # depth of field: render the scene offscreen, then blur by depth
+        target = dof if dof else self.defaultFramebufferObject()
+        if dof:
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, dof)
+            gl.glDisable(gl.GL_MULTISAMPLE)
         L = self.lighting if (self.lit and self.show_mesh and snaps and self.mesh_gpu and not self.silhouette) else None
         center = radius = None
         if L is not None:
             center, radius, floor_y = self._scene_bounds(snaps)
-            dfbo = self.defaultFramebufferObject()
+            dfbo = target
             if self.shadows:
                 L.fit_light(center, radius)
                 L.shadow_pass(lambda m, mode: self._draw_meshes(snaps, m, mode=mode), dfbo)
@@ -1030,6 +1070,9 @@ class Viewport(QOpenGLWidget):
                     gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
             if self.ghosts:
                 self._draw_ghosts(vp)
+        if dof:
+            self._dof_composite()
+        if snaps:
             gl.glUseProgram(self.line_prog)
             self._set_mat(self.line_prog, "viewProj", vp)
             if self.show_joints:
@@ -1459,7 +1502,189 @@ class Viewport(QOpenGLWidget):
         return keep
 
     # ------------------------------------------------------------------ overlay
+    def _draw_gates(self, painter):
+        """Maya film gate / resolution gate / gate mask over the view."""
+        if not (self.show_film_gate or self.show_res_gate or self.gate_mask):
+            return
+        W, H = self.width(), self.height()
+        film, res = self.cam.gates(W / max(1.0, H), W, H)
+        main = res if (self.show_res_gate or not self.show_film_gate) else film
+        if self.gate_mask:
+            x, y, w, h = main
+            col = QtGui.QColor.fromRgbF(*self.gate_mask_color, self.gate_mask_opacity)
+            path = QtGui.QPainterPath(); path.addRect(QtCore.QRectF(0, 0, W, H))
+            inner = QtGui.QPainterPath(); inner.addRect(QtCore.QRectF(x, y, w, h))
+            painter.fillPath(path.subtracted(inner), col)
+        if self.show_film_gate:
+            painter.setPen(QtGui.QPen(QtGui.QColor(120, 120, 120), 1.0))
+            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.drawRect(QtCore.QRectF(*film))
+        if self.show_res_gate:
+            painter.setPen(QtGui.QPen(QtGui.QColor(225, 225, 225), 1.0))
+            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.drawRect(QtCore.QRectF(*res))
+            r = getattr(self.app.scene, "render_resolution", None) or [1920, 1080]
+            painter.drawText(QtCore.QPointF(res[0] + 4, res[1] - 4), "%d x %d" % (int(r[0]), int(r[1])))
+
+    def set_camera_display(self, attr, on):
+        """Panel toggles: gates / gate mask / DoF (viewport), 2D pan/zoom (camera attribute, like Maya)."""
+        if attr == "pan_zoom_ui":
+            self.cam.overrides()["panZoomEnabled"] = 1 if on else 0
+        else:
+            setattr(self, attr, bool(on))
+            if attr in ("show_res_gate", "show_film_gate"):
+                # Maya: showing a gate gives the camera some overscan so the gate is seen inside the view
+                ov = self.cam.overrides()
+                anyg = self.show_res_gate or self.show_film_gate
+                if anyg and self.cam.params()["overscan"] <= 1.0 + 1e-6:
+                    ov["overscan"] = 1.3; ov["_auto_overscan"] = 1
+                elif not anyg and ov.pop("_auto_overscan", None):
+                    ov.pop("overscan", None)
+            if attr == "show_dof" and on:
+                self.cam.overrides().setdefault("depthOfField", 1)
+            if attr == "show_dof" and not on:
+                pass
+        self.update()
+
+    @property
+    def pan_zoom_ui(self):
+        try:
+            return bool(self.cam.params()["panZoomEnabled"])
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------------ depth of field
+    DOF_VS = """
+#version 330 core
+const vec2 P[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+out vec2 uv;
+void main() { uv = P[gl_VertexID] * 0.5 + 0.5; gl_Position = vec4(P[gl_VertexID], 0.0, 1.0); }
+"""
+    DOF_FS = """
+#version 330 core
+in vec2 uv;
+out vec4 frag;
+uniform sampler2D colorTex;
+uniform sampler2D depthTex;
+uniform vec2 texel;
+uniform float nearP, farP, focalCm, fstop, focus, sensorCm, widthPx, maxR;
+float linz(float d) { float z = d * 2.0 - 1.0; return 2.0 * nearP * farP / (farP + nearP - z * (farP - nearP)); }
+float coc(float z) {
+    float s = max(focus, focalCm * 1.01);
+    float c = abs(focalCm * focalCm * (z - s) / (fstop * max(z, 1e-4) * (s - focalCm)));
+    return min(c / sensorCm * widthPx * 0.5, maxR);       // radius in pixels
+}
+void main() {
+    float z0 = linz(texture(depthTex, uv).r);
+    float r0 = coc(z0);
+    vec4 acc = vec4(texture(colorTex, uv).rgb, 1.0);
+    if (r0 > 0.5) {
+        const int N = 48;
+        float ga = 2.39996323;
+        for (int i = 1; i < N; i++) {
+            float rr = sqrt(float(i) / float(N));
+            vec2 o = vec2(cos(float(i) * ga), sin(float(i) * ga)) * rr;
+            float dist = rr * r0;
+            vec2 suv = uv + o * r0 * texel;
+            float zs = linz(texture(depthTex, suv).r);
+            float rs = coc(zs);
+            // in front: blurs over us by its own size; behind: only within our blur
+            float w = zs < z0 ? clamp(rs - dist + 1.0, 0.0, 1.0) : clamp(r0 - dist + 1.0, 0.0, 1.0);
+            acc += vec4(texture(colorTex, suv).rgb * w, w);
+        }
+    }
+    frag = vec4(acc.rgb / max(acc.a, 1e-4), 1.0);
+}
+"""
+
+    def _dof_on(self):
+        if not self.show_dof or self.silhouette:
+            return False
+        try:
+            return bool(self.cam.params()["depthOfField"])
+        except Exception:
+            return False
+
+    def _dof_target(self):
+        if not self._dof_on():
+            return 0
+        dpr = self.devicePixelRatioF()
+        w, h = max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr))
+        st = getattr(self, "_dof", None)
+        if st is None or st["size"] != (w, h):
+            if st is not None:
+                gl.glDeleteFramebuffers(1, [st["fbo"]]); gl.glDeleteTextures(2, [st["col"], st["dep"]])
+            col = gl.glGenTextures(1)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, col)
+            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, w, h, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, None)
+            for k, v in ((gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR), (gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR),
+                         (gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE), (gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)):
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, k, v)
+            dep = gl.glGenTextures(1)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, dep)
+            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_DEPTH_COMPONENT24, w, h, 0, gl.GL_DEPTH_COMPONENT, gl.GL_FLOAT, None)
+            for k, v in ((gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST), (gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST),
+                         (gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE), (gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)):
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, k, v)
+            fbo = gl.glGenFramebuffers(1)
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo)
+            gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, col, 0)
+            gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_DEPTH_ATTACHMENT, gl.GL_TEXTURE_2D, dep, 0)
+            ok = gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) == gl.GL_FRAMEBUFFER_COMPLETE
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
+            if not ok:
+                self.show_dof = False
+                return 0
+            if not hasattr(self, "_dof_prog"):
+                self._dof_prog = _compile(self.DOF_VS, self.DOF_FS)
+                self._dof_vao = gl.glGenVertexArrays(1)
+            st = self._dof = {"fbo": fbo, "col": col, "dep": dep, "size": (w, h)}
+        return st["fbo"]
+
+    def _dof_composite(self):
+        st = self._dof
+        w, h = st["size"]
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
+        gl.glViewport(0, 0, w, h)
+        gl.glEnable(gl.GL_MULTISAMPLE)
+        gl.glDisable(gl.GL_DEPTH_TEST)
+        p = self._dof_prog
+        gl.glUseProgram(p)
+        gl.glActiveTexture(gl.GL_TEXTURE0); gl.glBindTexture(gl.GL_TEXTURE_2D, st["col"])
+        gl.glActiveTexture(gl.GL_TEXTURE1); gl.glBindTexture(gl.GL_TEXTURE_2D, st["dep"])
+        gl.glActiveTexture(gl.GL_TEXTURE0)
+        cp = self.cam.params()
+        reg = self.cam.region(self.width() / max(1.0, self.height()))
+        u = lambda n: gl.glGetUniformLocation(p, n)
+        gl.glUniform1i(u("colorTex"), 0); gl.glUniform1i(u("depthTex"), 1)
+        gl.glUniform2f(u("texel"), 1.0 / w, 1.0 / h)
+        near = max(cp["nearClipPlane"], 1e-4); far = max(cp["farClipPlane"], near * 10)
+        gl.glUniform1f(u("nearP"), near); gl.glUniform1f(u("farP"), far)
+        gl.glUniform1f(u("focalCm"), cp["focalLength"] / 10.0)
+        gl.glUniform1f(u("fstop"), max(cp["fStop"], 0.1))
+        gl.glUniform1f(u("focus"), cp["focusDistance"] * cp["focusRegionScale"])
+        gl.glUniform1f(u("sensorCm"), reg[2] / 10.0)
+        gl.glUniform1f(u("widthPx"), float(w))
+        gl.glUniform1f(u("maxR"), 40.0)
+        gl.glBindVertexArray(self._dof_vao)
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3)
+        gl.glBindVertexArray(0)
+        gl.glEnable(gl.GL_DEPTH_TEST)
+        # the depth of the scene for controls / manipulators drawn on top
+        gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, st["fbo"])
+        gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, self.defaultFramebufferObject())
+        try:
+            gl.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.GL_DEPTH_BUFFER_BIT, gl.GL_NEAREST)
+        except Exception:
+            pass
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
+
     def _draw_overlay(self, t0):
+        if not getattr(self, "hide_overlay", False):
+            gp = QtGui.QPainter(self)
+            gp.setRenderHint(QtGui.QPainter.Antialiasing)
+            self._draw_gates(gp)
+            gp.end()
         if self.scene_cam is not None and not getattr(self, "hide_overlay", False):
             pg = QtGui.QPainter(self)
             pg.setPen(QtGui.QColor(255, 220, 120))
@@ -1511,12 +1736,42 @@ class Viewport(QOpenGLWidget):
 
     # ------------------------------------------------------------------ input
     def keyPressEvent(self, e):
+        if e.key() == QtCore.Qt.Key_Backslash and not e.isAutoRepeat():
+            self._bslash = True
+            return
         if e.key() == QtCore.Qt.Key_K and not e.isAutoRepeat() and not e.modifiers():
             self._kscrub = {"x": None, "moved": False, "f0": self.app.scene.frame}
             return
         super().keyPressEvent(e)
 
+    def _panzoom_press(self, e):
+        if not self._bslash:
+            return False
+        ov = self.cam.overrides()
+        ov["panZoomEnabled"] = 1
+        p = self.cam.params()
+        self._pz = {"pos": e.position(), "btn": e.button(), "h": p["horizontalPan"], "v": p["verticalPan"], "z": p["zoom"]}
+        if hasattr(self.app, "_cam_changed"):
+            self.app._cam_changed()
+        return True
+
+    def _panzoom_move(self, e):
+        st = self._pz
+        d = e.position() - st["pos"]
+        ov = self.cam.overrides()
+        W, H = max(1, self.width()), max(1, self.height())
+        reg = self.cam.region(W / H)
+        if st["btn"] == QtCore.Qt.MiddleButton:
+            ov["horizontalPan"] = st["h"] - d.x() / W * reg[2] / 25.4
+            ov["verticalPan"] = st["v"] + d.y() / H * reg[3] / 25.4
+        else:
+            ov["zoom"] = max(0.01, st["z"] * math.exp(-(d.x() - d.y()) * 0.004))
+        self.update()
+
     def keyReleaseEvent(self, e):
+        if e.key() == QtCore.Qt.Key_Backslash and not e.isAutoRepeat():
+            self._bslash = False
+            return
         if e.key() == QtCore.Qt.Key_K and not e.isAutoRepeat() and self._kscrub is not None:
             if not self._kscrub["moved"]:
                 self.app.step(1)
@@ -1530,6 +1785,8 @@ class Viewport(QOpenGLWidget):
         if self._kscrub is not None:
             self._kscrub["x"] = e.position().x()
             self._kscrub["f0"] = self.app.scene.frame
+            return
+        if self._panzoom_press(e):           # \ + drag: 2D pan / zoom of the camera (Maya)
             return
         if (mods & QtCore.Qt.ControlModifier) and (mods & QtCore.Qt.ShiftModifier):
             self.markingMenu.emit(e.globalPosition().toPoint())
@@ -1551,6 +1808,9 @@ class Viewport(QOpenGLWidget):
                 self.marquee = [e.position(), e.position()]
 
     def mouseMoveEvent(self, e):
+        if self._pz is not None:
+            self._panzoom_move(e)
+            return
         pos = e.position()
         if self.last_mouse is None:
             self.last_mouse = pos
@@ -1600,6 +1860,9 @@ class Viewport(QOpenGLWidget):
                 self.update()
 
     def mouseReleaseEvent(self, e):
+        if self._pz is not None:
+            self._pz = None
+            return
         if self.stroke is not None:
             self.stroke = None
             self.poseEdited.emit(True)
@@ -1758,6 +2021,11 @@ class Viewport(QOpenGLWidget):
             self.app._cam_changed()
 
     def wheelEvent(self, e):
+        if self._bslash:                     # \ + wheel: 2D zoom
+            ov = self.cam.overrides(); ov["panZoomEnabled"] = 1
+            ov["zoom"] = max(0.01, self.cam.params()["zoom"] * (0.9 if e.angleDelta().y() > 0 else 1.1))
+            self.update()
+            return
         if self.scene_cam is not None:
             self._persp_from_scene_cam()
         self.cam.dist = max(0.5, self.cam.dist * (0.9 if e.angleDelta().y() > 0 else 1.1))

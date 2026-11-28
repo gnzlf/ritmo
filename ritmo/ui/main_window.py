@@ -61,6 +61,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.attr_editor = AttributeEditor(self)
         ae_dock = self._dock("Attribute Editor", self.attr_editor, QtCore.Qt.RightDockWidgetArea)
         self.tabifyDockWidget(cb_dock, ae_dock)        # Maya: Channel Box and Attribute Editor tabs on the right
+        from .camera_panel import CameraPanel
+        self.camera_panel = CameraPanel(self)
+        cam_dock = self._dock("Camera Attributes", self.camera_panel, QtCore.Qt.RightDockWidgetArea)
+        self.tabifyDockWidget(cb_dock, cam_dock)
         cb_dock.raise_()
         self.layers_panel = LayerPanel(self)
         self.poselib = PoseLibrary(self)
@@ -516,6 +520,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "cur_spin"):
             self.cur_spin.blockSignals(True); self.cur_spin.setValue(int(f)); self.cur_spin.blockSignals(False)
         self.channelbox.refresh()
+        if self.camera_panel.isVisible():
+            self.camera_panel.refresh()
         if self.attr_editor.isVisible():
             self.attr_editor.refresh_values()
         self.timeline.update()
@@ -996,6 +1002,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         from ..io.sets import load_cameras
         cams = load_cameras(path, self.scene.fps)
+        res = next((c.get("resolution") for c in cams if c.get("resolution")), None)
+        if res:                                      # render resolution of the Maya scene (resolution gate)
+            self.scene.render_resolution = list(res)
         for c in cams:
             self.scene.cameras.append({"path": os.path.abspath(path), "name": c["name"]})
         self._cam_cache = {}
@@ -1022,6 +1031,13 @@ class MainWindow(QtWidgets.QMainWindow):
     def _cam_changed(self):
         if hasattr(self, "vpanel"):
             self.vpanel.sync()
+        if hasattr(self, "camera_panel"):
+            self.camera_panel.refresh()
+
+    def camera_attributes(self):
+        """Show the Camera Attributes of the camera the viewport looks through (Maya: camera Attribute Editor)."""
+        self.toggle_dock("Camera Attributes", True)
+        self.camera_panel.refresh()
 
     def _fill_cam_menu(self, menu=None):
         m = menu if menu is not None else self.cam_menu

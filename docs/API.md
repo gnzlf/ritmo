@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.9.4). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.9.5). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -383,9 +383,22 @@ Save the pose of controls (default: selection) to the pose library. Returns the 
 
 Add a button to a shelf tab (created if needed) that runs Python `code` (a string or a function).
 
+### `ta.camera_attr(attr, camera=None)`
+
+A Maya camera attribute at the current frame (focalLength, horizontalFilmAperture, filmFit, overscan,
+panZoomEnabled, horizontalPan, verticalPan, zoom, depthOfField, focusDistance, fStop, nearClipPlane...).
+
 ### `ta.cameras()`
 
 Cameras of the scene (names), the first is the perspective view.
+
+### `ta.current_camera()`
+
+Name of the camera the viewport looks through ('persp' for the free view).
+
+### `ta.depth_of_field(on=True, focus_distance=None, f_stop=None, camera=None)`
+
+Depth of field in the viewport for the camera (focus distance in scene units, f-stop like Maya).
 
 ### `ta.isolate_select()`
 
@@ -406,6 +419,22 @@ Render the viewport to images (and an MP4 when ffmpeg is installed). Returns (im
 ### `ta.refresh()`
 
 Redraw every panel (after many low-level changes).
+
+### `ta.resolution()`
+
+(width, height) of the render resolution (the resolution gate).
+
+### `ta.set_camera_attr(attr, value, camera=None)`
+
+Change a camera attribute (overrides the animation from Maya, saved with the scene). value=None removes the edit.
+
+### `ta.set_gates(film_gate=None, resolution_gate=None, gate_mask=None, mask_opacity=None)`
+
+Show / hide the film gate, the resolution gate and the gate mask (None leaves it as it is).
+
+### `ta.set_resolution(width, height)`
+
+Render resolution used by the resolution gate.
 
 ### `ta.set_tool(name)`
 

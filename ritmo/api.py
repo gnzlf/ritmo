@@ -1004,6 +1004,96 @@ def playblast(folder, start=None, end=None, width=1280, height=720):
 
 
 @command("Viewport and UI")
+def current_camera():
+    """Name of the camera the viewport looks through ('persp' for the free view)."""
+    a = _app()
+    return a.viewport.cam.name if a is not None else "persp"
+
+
+def _camera_obj(camera):
+    a = _app()
+    if a is None:
+        raise ToolanimError("cameras need the toolanim window")
+    if camera is None or camera == current_camera():
+        return a.viewport.cam
+    if camera == "persp":
+        return a.viewport.persp
+    names = cameras()
+    if camera not in names:
+        raise ToolanimError("no camera %r (cameras: %s)" % (camera, ", ".join(names)))
+    return a._scene_camera(names.index(camera) - 1)
+
+
+@command("Viewport and UI")
+def camera_attr(attr, camera=None):
+    """A Maya camera attribute at the current frame (focalLength, horizontalFilmAperture, filmFit, overscan,
+    panZoomEnabled, horizontalPan, verticalPan, zoom, depthOfField, focusDistance, fStop, nearClipPlane...)."""
+    from .core import cameramodel as cm
+    if attr not in cm.DEFAULTS:
+        raise ToolanimError("camera attributes: %s" % ", ".join(cm.DEFAULTS))
+    return _camera_obj(camera).params()[attr]
+
+
+@command("Viewport and UI")
+def set_camera_attr(attr, value, camera=None):
+    """Change a camera attribute (overrides the animation from Maya, saved with the scene). value=None removes the edit."""
+    from .core import cameramodel as cm
+    if attr not in cm.DEFAULTS:
+        raise ToolanimError("camera attributes: %s" % ", ".join(cm.DEFAULTS))
+    ov = _camera_obj(camera).overrides()
+    if value is None:
+        ov.pop(attr, None)
+    else:
+        ov[attr] = value
+    a = _app()
+    a.viewport.update(); a._cam_changed()
+
+
+@command("Viewport and UI")
+def set_gates(film_gate=None, resolution_gate=None, gate_mask=None, mask_opacity=None):
+    """Show / hide the film gate, the resolution gate and the gate mask (None leaves it as it is)."""
+    a = _app()
+    if a is None:
+        return
+    vp = a.viewport
+    for attr, v in (("show_film_gate", film_gate), ("show_res_gate", resolution_gate), ("gate_mask", gate_mask)):
+        if v is not None:
+            vp.set_camera_display(attr, bool(v))
+    if mask_opacity is not None:
+        vp.gate_mask_opacity = float(mask_opacity)
+    a._cam_changed(); vp.update()
+
+
+@command("Viewport and UI")
+def depth_of_field(on=True, focus_distance=None, f_stop=None, camera=None):
+    """Depth of field in the viewport for the camera (focus distance in scene units, f-stop like Maya)."""
+    cam = _camera_obj(camera)
+    ov = cam.overrides()
+    ov["depthOfField"] = 1 if on else 0
+    if focus_distance is not None:
+        ov["focusDistance"] = float(focus_distance)
+    if f_stop is not None:
+        ov["fStop"] = float(f_stop)
+    a = _app()
+    a.viewport.show_dof = bool(on)
+    a.viewport.update(); a._cam_changed()
+
+
+@command("Viewport and UI")
+def resolution():
+    """(width, height) of the render resolution (the resolution gate)."""
+    r = _scene().render_resolution
+    return int(r[0]), int(r[1])
+
+
+@command("Viewport and UI")
+def set_resolution(width, height):
+    """Render resolution used by the resolution gate."""
+    _scene().render_resolution = [int(width), int(height), int(width) / float(height), 1.0]
+    refresh()
+
+
+@command("Viewport and UI")
 def show_panel(name, visible=True):
     """Show / hide a panel: 'Outliner', 'Channel Box', 'Attribute Editor', 'Graph Editor', 'Pose Library'..."""
     a = _app()

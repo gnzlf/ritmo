@@ -62,6 +62,10 @@ print(ta.keyframes("hero:FKShoulder_L.rz"))   # [(12.0, 45.0, 'auto', 'auto')]
 | `cmds.animLayer("fix")` | `ta.add_layer("fix")` |
 | `cmds.undoInfo(openChunk=True)` … | `with ta.undo_chunk(): …` |
 | `cmds.playblast(...)` | `ta.playblast("C:/salida")` |
+| `cmds.getAttr("cam.focalLength")` | `ta.camera_attr("focalLength")` (cámara actual) |
+| `cmds.setAttr("camShape.zoom", 0.5)` | `ta.set_camera_attr("zoom", 0.5)` |
+| `cmds.camera("cam", e=True, displayResolution=True)` | `ta.set_gates(resolution_gate=True, gate_mask=True)` |
+| `cmds.setAttr("defaultResolution.width", 2048)` | `ta.set_resolution(2048, 858)` |
 | `cmds.file("x.ma", o=True)` | `ta.open_scene("x.ma")` (abre la escena de Maya con sus rigs) |
 
 ## Ejemplos

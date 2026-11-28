@@ -354,6 +354,11 @@ def export_animation(path):
     return data
 
 
+CAMERA_ATTRS = ["filmFit", "horizontalFilmOffset", "verticalFilmOffset", "overscan", "lensSqueezeRatio", "cameraScale",
+                "panZoomEnabled", "horizontalPan", "verticalPan", "zoom", "depthOfField", "focusDistance", "fStop",
+                "focusRegionScale"]
+
+
 def export_cameras(path, start=None, end=None):
     start = int(cmds.playbackOptions(q=True, minTime=True)) if start is None else start
     end = int(cmds.playbackOptions(q=True, maxTime=True)) if end is None else end
@@ -369,12 +374,23 @@ def export_cameras(path, start=None, end=None):
     for f in range(start, end + 1):
         cmds.currentTime(f, edit=True, update=True)
         for xf, shape, samples in cams:
-            samples[str(f)] = {"m": cmds.xform(xf, q=True, ws=True, m=True), "fl": cmds.getAttr(shape + ".focalLength"),
-                               "hfa": cmds.getAttr(shape + ".horizontalFilmAperture"),
-                               "vfa": cmds.getAttr(shape + ".verticalFilmAperture"),
-                               "near": cmds.getAttr(shape + ".nearClipPlane"), "far": cmds.getAttr(shape + ".farClipPlane")}
+            d = {"m": cmds.xform(xf, q=True, ws=True, m=True), "fl": cmds.getAttr(shape + ".focalLength"),
+                 "hfa": cmds.getAttr(shape + ".horizontalFilmAperture"),
+                 "vfa": cmds.getAttr(shape + ".verticalFilmAperture"),
+                 "near": cmds.getAttr(shape + ".nearClipPlane"), "far": cmds.getAttr(shape + ".farClipPlane")}
+            for a in CAMERA_ATTRS:            # every optical / display attribute (film fit, offsets, pan/zoom, DoF...)
+                try:
+                    d[a] = float(cmds.getAttr(shape + "." + a))
+                except Exception:
+                    pass
+            samples[str(f)] = d
     cmds.currentTime(keep, edit=True)
-    data = {"format": "ritmo-cameras", "version": 1, "fps": _fps(),
+    try:
+        res = [cmds.getAttr("defaultResolution.width"), cmds.getAttr("defaultResolution.height"),
+               cmds.getAttr("defaultResolution.deviceAspectRatio"), cmds.getAttr("defaultResolution.pixelAspect")]
+    except Exception:
+        res = [1920, 1080, 16 / 9.0, 1.0]
+    data = {"format": "ritmo-cameras", "version": 2, "fps": _fps(), "resolution": res,
             "cameras": [{"name": _split(xf)[1], "samples": s} for xf, shape, s in cams]}
     with open(path, "w") as f:
         json.dump(data, f)

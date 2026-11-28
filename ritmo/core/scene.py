@@ -218,6 +218,8 @@ class Scene:
         self.sets = []             # referenced environments / props: {path, name, visible}
         self.snapshot_hooks = []   # fn(rig index, snapshot) called when a frame enters the cache
         self.bookmarks = []        # time slider bookmarks (Maya / Rumba): {"name", "start", "end", "color"}
+        self.camera_overrides = {} # camera name -> {Maya camera attribute: value} edited in toolanim
+        self.render_resolution = [1920, 1080, 16 / 9.0, 1.0]   # width, height, device aspect, pixel aspect
         self.selection_sets = []   # {name, items: [[rig index, control]]}
         self.audio = None          # {path, offset (frame where the sound starts)}
         self.cameras = []          # imported shot cameras: {path, name}
@@ -669,6 +671,8 @@ class Scene:
         data["sets"] = self.sets
         data["selectionSets"] = self.selection_sets
         data["bookmarks"] = self.bookmarks
+        data["cameraOverrides"] = self.camera_overrides
+        data["renderResolution"] = self.render_resolution
         data["cameras"] = self.cameras
         data["audio"] = {k: v for k, v in self.audio.items() if not k.startswith("_")} if self.audio else None
         tmp = path + ".tmp"
@@ -685,6 +689,8 @@ class Scene:
         self.layers[:] = data.get("layers", [])
         self.selection_sets = data.get("selectionSets", [])
         self.bookmarks = data.get("bookmarks", [])
+        self.camera_overrides = data.get("cameraOverrides", {})
+        self.render_resolution = data.get("renderResolution", [1920, 1080, 16 / 9.0, 1.0])
         self.cameras = data.get("cameras", [])
         self.audio = data.get("audio")
         self.sets = []

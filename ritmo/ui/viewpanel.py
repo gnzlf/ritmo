@@ -67,6 +67,26 @@ def _icon(kind, size=22, color=QtGui.QColor(215, 215, 215)):
         p.drawRect(QtCore.QRectF(s * 0.16, s * 0.34, s * 0.5, s * 0.36))
         p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(s * 0.66, s * 0.46), QtCore.QPointF(s * 0.86, s * 0.34),
                                        QtCore.QPointF(s * 0.86, s * 0.7), QtCore.QPointF(s * 0.66, s * 0.58)]))
+    elif kind == "filmgate":
+        p.drawRect(QtCore.QRectF(s * 0.14, s * 0.26, s * 0.72, s * 0.48))
+        p.drawRect(QtCore.QRectF(s * 0.26, s * 0.36, s * 0.48, s * 0.28))
+    elif kind == "resgate":
+        p.setPen(QtGui.QPen(color, 1.2)); p.drawRect(QtCore.QRectF(s * 0.12, s * 0.22, s * 0.76, s * 0.56))
+        p.setPen(QtGui.QPen(QtGui.QColor(240, 225, 80), 1.6)); p.drawRect(QtCore.QRectF(s * 0.22, s * 0.32, s * 0.56, s * 0.36))
+    elif kind == "gatemask":
+        p.setBrush(QtGui.QColor(90, 90, 90)); p.setPen(QtCore.Qt.NoPen)
+        p.drawRect(QtCore.QRectF(s * 0.1, s * 0.2, s * 0.8, s * 0.6))
+        p.setBrush(QtGui.QColor(200, 200, 200)); p.drawRect(QtCore.QRectF(s * 0.26, s * 0.32, s * 0.48, s * 0.36))
+    elif kind == "panzoom":
+        p.drawRect(QtCore.QRectF(s * 0.12, s * 0.2, s * 0.62, s * 0.5))
+        p.drawEllipse(QtCore.QPointF(s * 0.62, s * 0.6), s * 0.16, s * 0.16)
+        p.drawLine(QtCore.QPointF(s * 0.73, s * 0.72), QtCore.QPointF(s * 0.9, s * 0.88))
+    elif kind == "dof":
+        p.setBrush(QtGui.QColor(215, 215, 215)); p.drawEllipse(QtCore.QPointF(s * 0.5, s * 0.5), s * 0.12, s * 0.12)
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.setPen(QtGui.QPen(QtGui.QColor(215, 215, 215, 120), 3.0))
+        p.drawEllipse(QtCore.QPointF(s * 0.24, s * 0.5), s * 0.1, s * 0.1)
+        p.drawEllipse(QtCore.QPointF(s * 0.78, s * 0.5), s * 0.12, s * 0.12)
     elif kind == "frame":
         for a, b, d1, d2 in ((0.18, 0.18, 1, 1), (0.82, 0.18, -1, 1), (0.18, 0.82, 1, -1), (0.82, 0.82, -1, -1)):
             p.drawLine(QtCore.QPointF(s * a, s * b), QtCore.QPointF(s * a + d1 * 5, s * b))
@@ -298,6 +318,19 @@ class ViewportPanel(QtWidgets.QWidget):
         il.addWidget(cam_b)
         fb = QtWidgets.QToolButton(); fb.setIcon(_icon("frame", 18)); fb.setToolTip("Frame selection (F)")
         fb.clicked.connect(viewport.frame_selection); il.addWidget(fb)
+        ca = QtWidgets.QToolButton(); ca.setText("Cam"); ca.setToolTip("Camera Attributes: focal length, film back, film fit, "
+                                                                        "overscan, 2D pan/zoom, depth of field, resolution")
+        ca.clicked.connect(lambda: app.camera_attributes()); il.addWidget(ca)
+        # Maya panel toolbar: gates, 2D pan/zoom, depth of field
+        for key, label, attr, icon in (("filmgate", "Film gate", "show_film_gate", "filmgate"),
+                                       ("resgate", "Resolution gate", "show_res_gate", "resgate"),
+                                       ("gatemask", "Gate mask", "gate_mask", "gatemask"),
+                                       ("panzoom", "2D Pan/Zoom (\\ + middle drag pans, \\ + left drag zooms)", "pan_zoom_ui", "panzoom"),
+                                       ("dof", "Depth of field", "show_dof", "dof")):
+            a = QtGui.QAction(_icon(icon, 18), label, self, checkable=True, checked=bool(getattr(viewport, attr)))
+            a.toggled.connect(lambda v, at=attr: viewport.set_camera_display(at, v))
+            self.acts[key] = a
+            b = QtWidgets.QToolButton(); b.setDefaultAction(a); b.setFocusPolicy(QtCore.Qt.NoFocus); il.addWidget(b)
         self.cam_label = QtWidgets.QLabel(" persp ")
         self.cam_label.setStyleSheet("color: #e8c070; font-size: 11px;")
         il.addWidget(self.cam_label)
@@ -338,6 +371,8 @@ class ViewportPanel(QtWidgets.QWidget):
         for k, a in self.acts.items():
             attr = {"lit": "lit", "shadows": "shadows", "ao": "ssao", "controls": "show_curves", "joints": "show_joints",
                     "mesh": "show_mesh", "sets": "show_sets", "floor": "floor", "ghosts": "ghosts", "trails": "show_trails",
-                    "mayalight": "maya_lighting", "selvis": "select_visible", "grid": "show_grid"}[k]
+                    "mayalight": "maya_lighting", "selvis": "select_visible", "grid": "show_grid",
+                    "filmgate": "show_film_gate", "resgate": "show_res_gate", "gatemask": "gate_mask",
+                    "panzoom": "pan_zoom_ui", "dof": "show_dof"}[k]
             if a.isChecked() != bool(getattr(self.vp, attr)):
                 a.blockSignals(True); a.setChecked(bool(getattr(self.vp, attr))); a.blockSignals(False)

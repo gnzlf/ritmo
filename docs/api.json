@@ -456,10 +456,28 @@
   "doc": "Add a button to a shelf tab (created if needed) that runs Python `code` (a string or a function)."
  },
  {
+  "name": "camera_attr",
+  "category": "Viewport and UI",
+  "signature": "ta.camera_attr(attr, camera=None)",
+  "doc": "A Maya camera attribute at the current frame (focalLength, horizontalFilmAperture, filmFit, overscan,\npanZoomEnabled, horizontalPan, verticalPan, zoom, depthOfField, focusDistance, fStop, nearClipPlane...)."
+ },
+ {
   "name": "cameras",
   "category": "Viewport and UI",
   "signature": "ta.cameras()",
   "doc": "Cameras of the scene (names), the first is the perspective view."
+ },
+ {
+  "name": "current_camera",
+  "category": "Viewport and UI",
+  "signature": "ta.current_camera()",
+  "doc": "Name of the camera the viewport looks through ('persp' for the free view)."
+ },
+ {
+  "name": "depth_of_field",
+  "category": "Viewport and UI",
+  "signature": "ta.depth_of_field(on=True, focus_distance=None, f_stop=None, camera=None)",
+  "doc": "Depth of field in the viewport for the camera (focus distance in scene units, f-stop like Maya)."
  },
  {
   "name": "isolate_select",
@@ -490,6 +508,30 @@
   "category": "Viewport and UI",
   "signature": "ta.refresh()",
   "doc": "Redraw every panel (after many low-level changes)."
+ },
+ {
+  "name": "resolution",
+  "category": "Viewport and UI",
+  "signature": "ta.resolution()",
+  "doc": "(width, height) of the render resolution (the resolution gate)."
+ },
+ {
+  "name": "set_camera_attr",
+  "category": "Viewport and UI",
+  "signature": "ta.set_camera_attr(attr, value, camera=None)",
+  "doc": "Change a camera attribute (overrides the animation from Maya, saved with the scene). value=None removes the edit."
+ },
+ {
+  "name": "set_gates",
+  "category": "Viewport and UI",
+  "signature": "ta.set_gates(film_gate=None, resolution_gate=None, gate_mask=None, mask_opacity=None)",
+  "doc": "Show / hide the film gate, the resolution gate and the gate mask (None leaves it as it is)."
+ },
+ {
+  "name": "set_resolution",
+  "category": "Viewport and UI",
+  "signature": "ta.set_resolution(width, height)",
+  "doc": "Render resolution used by the resolution gate."
  },
  {
   "name": "set_tool",
