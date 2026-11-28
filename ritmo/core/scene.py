@@ -23,6 +23,7 @@ class RigInstance:
         self.rotate_orders = {}                # control -> rotate order changed in toolanim
         self.mesh_vis = None                   # {"start": f, "tracks": {shape: [0/1 per frame]}} from a Maya shot
         self.driven = None                     # rig nodes the Maya shot drives (constraints made in the shot), baked
+        self.look = {}                         # Attribute Editor edits: {"materials": {name: {...}}, "curves": {ctrl: rgb}}
         self.sculpt = {}                       # sculpt layer: {mesh index: {frame: (nv, 3) local deltas}}
         self.sculpt_on = True
         self.sculpt_weight = 1.0
@@ -52,6 +53,20 @@ class RigInstance:
                 continue
             snap["mesh"][mi] = (P + to_world(self.topo(mi), P, d) * self.sculpt_weight).astype(snap["mesh"][mi].dtype)
         return snap
+
+    def apply_look(self):
+        """Material / control colour edits made in the Attribute Editor, applied to the rig's display data."""
+        mats = (self.look or {}).get("materials", {})
+        if mats:
+            for m in self.rig.meshes:
+                sh = m.get("shading") or (m.get("src") or {}).get("shading")
+                for md in (sh or {}).get("materials", []) if isinstance(sh, dict) else []:
+                    md.update(mats.get(md.get("name"), {}))
+        for name, col in (self.look or {}).get("curves", {}).items():
+            n = self.rig.nodes.get(name)
+            if n is not None:
+                for shp in n.shapes:
+                    shp["color"] = list(col)
 
     def _apply_driven(self, frame):
         import math
@@ -642,7 +657,7 @@ class Scene:
                                  "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in r.layer_curves[1:]],
                                  "static": r.static, "rotateOrders": r.rotate_orders,
                                  "sculpt": __import__("ritmo.core.sculpt", fromlist=["x"]).serialize(r.sculpt),
-                                 "meshVisibility": r.mesh_vis, "driven": r.driven})
+                                 "meshVisibility": r.mesh_vis, "driven": r.driven, "look": r.look})
         data["layers"] = self.layers
         data["sets"] = self.sets
         data["selectionSets"] = self.selection_sets
@@ -685,6 +700,9 @@ class Scene:
                 inst.mesh_vis = rd["meshVisibility"]
             if rd.get("driven"):
                 inst.driven = rd["driven"]
+            if rd.get("look"):
+                inst.look = rd["look"]
+                inst.apply_look()
             inst.layer_curves = [{k: AnimCurve.from_dict(c) for k, c in rd["curves"].items()}] + \
                 [{k: AnimCurve.from_dict(c) for k, c in lc.items()} for lc in rd.get("layerCurves", [])]
             while len(inst.layer_curves) < len(self.layers) + 1:

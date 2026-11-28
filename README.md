@@ -159,6 +159,19 @@ Flujo de depuración:
 
 ## Interfaz (estilo Maya / Rumba)
 
+**Distribución como Maya.**
+- **Arriba:** menús, *Status Line* (menu set, abrir/guardar, undo/redo, tween) y *Shelf* con pestañas *Animation* y *toolanim*.
+- **Izquierda:** Outliner, con pose library, picker, sculpt, dynamics y selection sets en pestañas.
+- **Derecha:** *Channel Box* y *Attribute Editor* en pestañas (`Ctrl+A` cambia entre ellos), y debajo *Anim Layers* / *Display Layers*.
+- **Abajo, a todo el ancho:** *Time Slider* con el frame actual y los controles de reproducción, *Range Slider* (rango de animación y de reproducción, fps y botón de *Auto key*, rojo cuando está activo) y *Command Line* en Python. La barra de estado hace de *Help Line*.
+
+Cada panel se arrastra por su título para moverlo o apilarlo en pestañas con otro, y con doble clic queda flotante. El layout se guarda al cerrar; *Windows → Reset layout* vuelve al de Maya.
+
+**Attribute Editor.**
+- *Transform Attributes*, *Extra Attributes*, *Limit Information* y el rotate order. Al cambiarlo, las keys se convierten para que la pose no cambie.
+- El color del control (*Drawing Overrides*).
+- Los materiales del personaje: color, textura y peso, editables. Los cambios se ven en el viewport y se guardan con la escena.
+
 - **Viewport**: menús propios del panel (*View, Shading, Show, Panels*) y barra de iconos para mostrar u ocultar controles (Alt+A), joints, mallas, sets, suelo, luces, sombras, AO, ghosts y trails, y para mirar por las cámaras del shot.
 - **Caja de herramientas vertical** a la izquierda: Select (Q), Move (W), Rotate (E), Scale (R); T / Shift+T cambian de herramienta. Debajo, un botón pequeño con el espacio del manipulador.
 - **Espacio del manipulador**: Ctrl+Shift+clic en el viewport abre un marking menu radial (World / Object / Gimbal); X los recorre.

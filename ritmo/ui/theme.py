@@ -18,7 +18,8 @@ LOCKED = (92, 104, 116)
 
 STYLE = """
 QWidget { background: %(BG)s; color: %(TEXT)s; font-family: "Segoe UI", "Arial"; font-size: 12px; }
-QMainWindow::separator { background: %(BORDER)s; width: 3px; height: 3px; }
+QMainWindow::separator { background: %(BG_DARK)s; width: 5px; height: 5px; }
+QMainWindow::separator:hover { background: %(SEL)s; }
 QMenuBar { background: %(BG)s; border-bottom: 1px solid %(BORDER)s; }
 QMenuBar::item { padding: 3px 8px; background: transparent; }
 QMenuBar::item:selected { background: %(SEL)s; color: white; }
@@ -37,12 +38,33 @@ QTableWidget, QTreeWidget, QListWidget, QTreeView, QListView, QTableView {
     background: %(FIELD)s; alternate-background-color: #303030; border: 1px solid %(BORDER)s;
     selection-background-color: %(SEL)s; selection-color: white; outline: none; }
 QHeaderView::section { background: %(BG)s; color: %(TEXT)s; border: none; border-right: 1px solid %(BORDER)s; padding: 3px; }
-QDockWidget { titlebar-close-icon: none; }
-QDockWidget::title { background: %(BG_DARK)s; padding: 4px 6px; text-align: left; border-bottom: 1px solid %(BORDER)s; }
+QDockWidget { color: %(TEXT)s; }
+QDockWidget::title { background: #3d3d3d; padding: 3px 6px; text-align: left; border-top: 1px solid #555;
+    border-bottom: 1px solid %(BORDER)s; }
+QDockWidget::close-button, QDockWidget::float-button { border: none; background: transparent; padding: 0px; }
+QDockWidget::close-button:hover, QDockWidget::float-button:hover { background: #5a5a5a; }
+QMainWindow > QTabBar::tab { background: %(BG_DARK)s; color: %(TEXT_DIM)s; padding: 4px 12px; border: 1px solid %(BORDER)s;
+    border-bottom: none; margin-right: 1px; }
+QMainWindow > QTabBar::tab:selected { background: %(BG)s; color: %(TEXT)s; border-top: 2px solid %(SEL)s; }
+QToolBar::handle { image: none; background: #555; width: 4px; margin: 3px 2px; }
+QToolBar { border-bottom: 1px solid %(BORDER)s; }
+QTabWidget#shelfTabs QTabBar::tab { padding: 2px 10px; font-size: 11px; }
+QToolButton#shelfButton { background: #4f4f4f; border: 1px solid #333; border-radius: 3px; padding: 3px 6px;
+    font-weight: 600; color: #e6e6e6; min-height: 26px; }
+QToolButton#shelfButton:hover { background: #5d6d7a; }
+QToolButton#shelfButton:pressed { background: %(SEL)s; }
+QToolButton#autoKeyButton { border: 1px solid #333; border-radius: 2px; padding: 2px 8px; background: #555; }
+QToolButton#autoKeyButton:checked { background: #b03030; color: white; }
+QLabel#cmdLabel { color: #bbb; font-weight: 600; }
+QToolButton#aeSection { background: #5d5d5d; border: none; border-radius: 0; padding: 3px 4px; font-weight: 600;
+    text-align: left; color: #e0e0e0; }
+QToolButton#aeSection:checked { background: #5d5d5d; color: #e0e0e0; }
+QToolButton#playButton { padding: 2px 2px; font-size: 13px; }
 QTabBar::tab { background: %(BG_DARK)s; color: %(TEXT_DIM)s; padding: 4px 10px; border: 1px solid %(BORDER)s; border-bottom: none; }
 QTabBar::tab:selected { background: %(BG)s; color: %(TEXT)s; }
 QSpinBox, QDoubleSpinBox, QLineEdit, QComboBox { background: %(FIELD)s; border: 1px solid %(BORDER)s; padding: 2px 4px;
     selection-background-color: %(SEL)s; border-radius: 1px; }
+QAbstractSpinBox#noArrows::up-button, QAbstractSpinBox#noArrows::down-button { width: 0px; border: none; }
 QComboBox QAbstractItemView { background: %(BG_DARK)s; selection-background-color: %(SEL)s; }
 QCheckBox::indicator, QRadioButton::indicator { width: 13px; height: 13px; }
 QSlider::groove:horizontal { height: 4px; background: %(FIELD)s; border-radius: 2px; }

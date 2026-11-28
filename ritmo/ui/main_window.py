@@ -55,11 +55,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timeline = Timeline(self)
         self.timeline.frameChanged.connect(self.goto)
 
-        ctrl_dock = self._dock("Controls", self.outliner, QtCore.Qt.LeftDockWidgetArea)
-        self._dock("Channels", self.channelbox, QtCore.Qt.RightDockWidgetArea)
+        ctrl_dock = self._dock("Outliner", self.outliner, QtCore.Qt.LeftDockWidgetArea)
+        cb_dock = self._dock("Channel Box", self.channelbox, QtCore.Qt.RightDockWidgetArea)
+        from .attr_editor import AttributeEditor
+        self.attr_editor = AttributeEditor(self)
+        ae_dock = self._dock("Attribute Editor", self.attr_editor, QtCore.Qt.RightDockWidgetArea)
+        self.tabifyDockWidget(cb_dock, ae_dock)        # Maya: Channel Box and Attribute Editor tabs on the right
+        cb_dock.raise_()
         self.layers_panel = LayerPanel(self)
         self.poselib = PoseLibrary(self)
-        anim_layers_dock = self._dock("Layers", self.layers_panel, QtCore.Qt.RightDockWidgetArea)
+        anim_layers_dock = self._dock("Anim Layers", self.layers_panel, QtCore.Qt.RightDockWidgetArea)
         self.layer_editor = extras.DisplayLayers(self)
         dl_dock = self._dock("Display Layers", self.layer_editor, QtCore.Qt.RightDockWidgetArea)
         self.tabifyDockWidget(anim_layers_dock, dl_dock)
@@ -83,10 +88,13 @@ class MainWindow(QtWidgets.QMainWindow):
         gd = self._dock("Graph Editor", self.graph, QtCore.Qt.BottomDockWidgetArea)
         gd.setMinimumHeight(220)
 
-        self._build_timebar()
-        self._build_toolbar()
+        from . import mayalayout
+        mayalayout.build_bottom(self)       # Maya: time slider, range slider, command line across the bottom
+        mayalayout.build_top(self)          # Maya: status line + shelf
         self._build_menus()
-        self.status = self.statusBar()
+        self.status = self.statusBar()      # Maya's help line
+        mayalayout.dock_setup(self)
+        mayalayout.windows_menu(self, self.windows_menu)
 
         self.play_timer = QtCore.QTimer(self)
         self.play_timer.setTimerType(QtCore.Qt.PreciseTimer)
@@ -109,6 +117,7 @@ class MainWindow(QtWidgets.QMainWindow):
         sec = int(os.environ.get("RITMO_AUTOSAVE", "300"))
         if sec > 0:
             self.autosave_timer.start(sec * 1000)
+        mayalayout.restore(self)            # the layout the user left (panels moved, tabbed, floated)
 
     # ----------------------------------------------------------------- layout
     def _dock(self, title, w, area):
@@ -117,53 +126,6 @@ class MainWindow(QtWidgets.QMainWindow):
         d.setWidget(w)
         self.addDockWidget(area, d)
         return d
-
-    def _build_timebar(self):
-        bar = QtWidgets.QWidget()
-        lay = QtWidgets.QHBoxLayout(bar)
-        lay.setContentsMargins(4, 2, 4, 2)
-        self.start_spin = QtWidgets.QSpinBox(); self.start_spin.setRange(-100000, 100000); self.start_spin.setValue(self.scene.start)
-        self.end_spin = QtWidgets.QSpinBox(); self.end_spin.setRange(-100000, 100000); self.end_spin.setValue(self.scene.end)
-        self.fps_spin = QtWidgets.QDoubleSpinBox(); self.fps_spin.setRange(1, 240); self.fps_spin.setValue(self.scene.fps); self.fps_spin.setSuffix(" fps")
-        self.start_spin.valueChanged.connect(self._range_changed)
-        self.end_spin.valueChanged.connect(self._range_changed)
-        self.fps_spin.valueChanged.connect(lambda v: setattr(self.scene, "fps", v))
-        lay.addWidget(self.start_spin)
-        lay.addWidget(self.timeline, 1)
-        lay.addWidget(self.end_spin)
-        for txt, fn, tip in (("|◀", lambda: self.goto(self.scene.start), "Start (Home)"),
-                             ("◀◆", lambda: self.step_key(-1), "Previous key (,)"),
-                             ("◀", lambda: self.step(-1), "Previous frame (Alt+,)"),
-                             ("▶", self.toggle_play, "Play / stop (Space)"),
-                             ("▶|", lambda: self.step(1), "Next frame (Alt+.)"),
-                             ("◆▶", lambda: self.step_key(1), "Next key (.)"),
-                             ("▶|", lambda: self.goto(self.scene.end), "End (End)")):
-            b = QtWidgets.QPushButton(txt); b.setToolTip(tip); b.setFixedWidth(34); b.clicked.connect(fn)
-            b.setFocusPolicy(QtCore.Qt.NoFocus)
-            lay.addWidget(b)
-        lay.addWidget(self.fps_spin)
-        bar.setFixedHeight(54)
-        self._central_lay.addWidget(bar)
-
-    def _build_toolbar(self):
-        tb = self.addToolBar("Tools")
-        tb.setObjectName("Tools")
-        self.autokey_act = QtGui.QAction("● Auto key", self, checkable=True, checked=True)
-        self.autokey_act.toggled.connect(lambda v: setattr(self, "autokey", v))
-        tb.addAction(self.autokey_act)
-        self.ghost_act = self.vpanel.acts["ghosts"]
-        tb.addSeparator()
-        tb.addWidget(QtWidgets.QLabel(" Tween "))
-        self.tween = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-        self.tween.setRange(-25, 125); self.tween.setValue(50); self.tween.setFixedWidth(180)
-        self.tween.setToolTip("Breakdown between previous and next key for selected controls")
-        self.tween.sliderPressed.connect(self.scene.checkpoint)
-        self.tween.sliderMoved.connect(self._tween)
-        tb.addWidget(self.tween)
-        for v in (0, 25, 50, 75, 100):
-            b = QtWidgets.QPushButton("%d" % v); b.setFixedWidth(34)
-            b.clicked.connect(lambda _=None, x=v: (self.scene.checkpoint(), self._tween(x)))
-            tb.addWidget(b)
 
     def _build_menus(self):
         mb = self.menuBar()
@@ -205,7 +167,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(e, "Redo", self.redo, "Ctrl+Y")
         act(e, "Undo (Maya: Z)", self.undo, "Z")
         act(e, "Redo (Maya: Shift+Z)", self.redo, "Shift+Z")
-        act(e, "Select all controls", self.select_all, "Ctrl+A")
+        act(e, "Select all controls", self.select_all, "Ctrl+Shift+A")
         act(e, "Reset selected to rest pose", self.reset_selected, "Ctrl+R")
         k = mb.addMenu("&Key")
         act(k, "Set key on selected controls", lambda: self.key_selected(), "S")
@@ -277,6 +239,11 @@ class MainWindow(QtWidgets.QMainWindow):
         act(t, "Remove time (1 frame at current frame)", lambda: self.shift_time(-1), "Shift+Ins")
         act(t, "Toggle world/local", self.toggle_space, "X")
         wn = mb.addMenu("&Windows")
+        self.windows_menu = wn
+        act(wn, "Attribute Editor", self.show_attribute_editor, "Ctrl+A")
+        act(wn, "Channel Box / Layer Editor", lambda: self.toggle_dock("Channel Box", True))
+        act(wn, "Outliner", lambda: self.toggle_dock("Outliner", True))
+        act(wn, "Graph Editor", lambda: self.toggle_dock("Graph Editor"))
         act(wn, "Script…", self.open_console, "Ctrl+Shift+P")
         act(wn, "Shortcuts Manager…", lambda: extras.ShortcutsManager(self).exec())
         h = mb.addMenu("&Help")
@@ -332,6 +299,8 @@ class MainWindow(QtWidgets.QMainWindow):
     # ----------------------------------------------------------------- refresh
     def refresh_panels(self):
         self.channelbox.refresh()
+        if hasattr(self, "attr_editor"):
+            self.attr_editor.refresh()
         self.graph.refresh()
         self.timeline.update()
         self.viewport.update()
@@ -346,6 +315,8 @@ class MainWindow(QtWidgets.QMainWindow):
             for ri, cids in by.items():
                 self.scene.set_key(ri, cids)
         self.channelbox.refresh()
+        if hasattr(self, "attr_editor") and self.attr_editor.isVisible():
+            self.attr_editor.refresh_values()
         self.viewport.update()
         self.timeline.update()
         if final:
@@ -382,9 +353,44 @@ class MainWindow(QtWidgets.QMainWindow):
         self._on_invalidate()
         self.refresh_panels()
 
+    def toggle_dock(self, title, show=None):
+        from . import mayalayout
+        d = mayalayout.docks(self).get(title)
+        if d is None:
+            return
+        vis = (not d.isVisible()) if show is None else show
+        d.setVisible(vis)
+        if vis:
+            d.raise_()
+
+    def show_attribute_editor(self):
+        """Maya Ctrl+A: Attribute Editor (again: back to the Channel Box)."""
+        from . import mayalayout
+        d = mayalayout.docks(self)
+        ae, cb = d.get("Attribute Editor"), d.get("Channel Box")
+        if ae is None:
+            return
+        if ae.isVisible() and not ae.visibleRegion().isEmpty() and cb is not None:
+            cb.show(); cb.raise_()
+        else:
+            ae.show(); ae.raise_()
+            self.attr_editor.refresh()
+
+    def closeEvent(self, e):
+        from . import mayalayout
+        try:
+            mayalayout.save(self)
+        except Exception:
+            pass
+        super().closeEvent(e)
+
     def goto(self, f):
         self.scene.set_frame(int(f))
+        if hasattr(self, "cur_spin"):
+            self.cur_spin.blockSignals(True); self.cur_spin.setValue(int(f)); self.cur_spin.blockSignals(False)
         self.channelbox.refresh()
+        if self.attr_editor.isVisible():
+            self.attr_editor.refresh_values()
         self.timeline.update()
         self.graph.canvas.update()
         self.viewport.update()
@@ -789,8 +795,12 @@ class MainWindow(QtWidgets.QMainWindow):
     def _after_load(self):
         self._chan_cache = {}
         self.selection = []
+        self.anim_start.setValue(self.scene.start)
+        self.anim_end.setValue(self.scene.end)
         self.start_spin.setValue(self.scene.start)
         self.end_spin.setValue(self.scene.end)
+        self.anim_start.setValue(self.scene.start)
+        self.anim_end.setValue(self.scene.end)
         self.fps_spin.setValue(self.scene.fps)
         self.outliner.rebuild()
         self.layers_panel.rebuild()
