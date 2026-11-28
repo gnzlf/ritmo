@@ -398,10 +398,19 @@ class Viewport(QOpenGLWidget):
         if g["set"] >= len(sets):
             return np.identity(4)
         ov = sets[g["set"]].get("overrides", {}).get(g["path"])
-        if not ov:
-            return np.identity(4)
-        from ..io.sets import override_matrix
-        return override_matrix(ov, g["pivot"])
+        M = np.identity(4)
+        if ov:
+            from ..io.sets import override_matrix
+            M = override_matrix(ov, g["pivot"])
+        anim = g.get("anim")
+        if anim is not None:          # animated prop (Alembic): override first, then the baked motion
+            ts, D = anim
+            sc = self.app.scene
+            t = float(sc.frame) / float(sc.fps or 24.0)
+            i = int(np.clip(np.searchsorted(ts, t), 1, len(ts) - 1))
+            f = float(np.clip((t - ts[i - 1]) / max(ts[i] - ts[i - 1], 1e-12), 0.0, 1.0))
+            M = M @ (D[i - 1] * (1.0 - f) + D[i] * f)
+        return M
 
     def _set_mesh(self, si, path):
         for g in self.mesh_gpu:
@@ -459,7 +468,7 @@ class Viewport(QOpenGLWidget):
         self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "dvbo": dvbo, "count": idx.size, "ri": -1, "mi": mi,
                               "set": si, "static": True, "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
                               "base_dirs": [base_dir], "path": m.get("path", m["name"]), "pid": spid,
-                              "pivot": __import__("ritmo.io.sets", fromlist=["x"]).mesh_pivot(P)})
+                              "pivot": __import__("ritmo.io.sets", fromlist=["x"]).mesh_pivot(P), "anim": m.get("anim")})
 
     # ------------------------------------------------------------------ helpers
     def view_proj(self):

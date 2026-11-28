@@ -206,8 +206,12 @@ class Scene:
             data = json.load(f)
         touched = 0; nch = 0; missing = []
         for rd in data.get("rigs", []):
-            targets = [ri] if ri is not None else [i for i, r in enumerate(self.rigs)
-                                                     if r.namespace == rd.get("namespace") or r.rig.name == rd.get("rigName")]
+            if ri is not None:
+                targets = [ri]
+            else:        # namespace first; the rig name only when no namespace matches
+                targets = [i for i, r in enumerate(self.rigs) if rd.get("namespace") and r.namespace == rd["namespace"]]
+                if not targets:
+                    targets = [i for i, r in enumerate(self.rigs) if r.rig.name == rd.get("rigName")]
             if not targets and len(self.rigs) == 1 and len(data.get("rigs", [])) == 1:
                 targets = [0]
             for ti in targets:

@@ -283,15 +283,18 @@ def bake_plug_value(plug, blob):
 
 
 def _visible(n):
+    """False only if the node or a parent is hidden by hand. Visibility the rig drives (FK/IK switches
+    hiding the IK controls, face-UI toggles...) does not count: those controls are still animatable."""
     p = cmds.ls(n, long=True)[0]
     parts = p.split("|")
     for i in range(2, len(parts) + 1):
         q = "|".join(parts[:i])
         try:
-            if not cmds.getAttr(q + ".visibility"):
-                return False
-            if cmds.attributeQuery("lodVisibility", node=q, exists=True) and not cmds.getAttr(q + ".lodVisibility"):
-                return False
+            for a in ("visibility", "lodVisibility"):
+                if not cmds.attributeQuery(a, node=q, exists=True) or cmds.getAttr(q + "." + a):
+                    continue
+                if not cmds.listConnections(q + "." + a, s=True, d=False):
+                    return False
         except Exception:
             pass
     return True
@@ -837,7 +840,7 @@ def _exp_skin(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
 
 
 def _sample_bs_target(n, gi, ti, nv):
-    """Object-space displacement of one blendShape target (weight 1, others 0, envelope 1).
+    """Object-space displacement of one blendShape target (0 -> 1, other weights as they are, envelope 1).
     Temporarily disconnects/sets the weights and restores them afterwards."""
     widx = cmds.getAttr(n + ".weight", multiIndices=True) or []
     saved = []
@@ -848,7 +851,8 @@ def _sample_bs_target(n, gi, ti, nv):
             saved.append((pl, src[0] if src else None, cmds.getAttr(pl)))
             if src:
                 cmds.disconnectAttr(src[0], pl)
-            cmds.setAttr(pl, 0.0)
+            # the other targets keep their bind values: tangent-space frames depend on them
+            cmds.setAttr(pl, cmds.getAttr(pl) if i != ti else 0.0)
         env_src = cmds.listConnections(n + ".envelope", s=True, d=False, p=True) or []
         env = cmds.getAttr(n + ".envelope")
         if env_src:
@@ -879,6 +883,135 @@ def _sample_bs_target(n, gi, ti, nv):
                     cmds.setAttr(pl, v)
             except Exception:
                 pass
+
+
+
+def _sample_live_table(live, blob, warnings, label, nsamp=73, max_drivers=4):
+    """A live geometry the engine cannot evaluate (procedural surfaces, wrap, deltaMush...) is baked as
+    base + per-driver tables: the controls upstream of it are sampled one at a time over their range.
+    Returns {"drivers": [[ctrl, attr, lo, hi, n, blobkey]], "additiveError": e} or None."""
+    import math
+    src = live.sourceWithConversion()
+    if src.isNull:
+        return None
+    src_node = node_name(src)
+    hist = set(cmds.listHistory(src_node) or [])
+    ctrls = set()
+    for c in cmds.ls(type="nurbsCurve") or []:
+        par = cmds.listRelatives(c, parent=True) or []
+        if par and par[0] in hist:
+            ctrls.add(par[0])
+    cand = []
+    for c in sorted(ctrls):
+        for a in cmds.listAttr(c, keyable=True, unlocked=True, scalar=True) or []:
+            if a == "visibility" or cmds.listConnections(c + "." + a, s=True, d=False):
+                continue
+            cand.append((c, a))
+    if not cand:
+        return None
+
+    def read():
+        o = src.asMObject()
+        return [(p.x, p.y, p.z) for p in om.MFnMesh(o).getPoints(om.MSpace.kObject)]
+
+    def plug(c, a):
+        return mplug(c + "." + a)
+
+    def rng(c, a, pl):
+        attr = pl.attribute()
+        ang = attr.hasFn(om.MFn.kUnitAttribute) and om.MFnUnitAttribute(attr).unitType() == om.MFnUnitAttribute.kAngle
+        lo, hi = (-math.radians(100), math.radians(100)) if ang else (-10.0, 10.0)
+        try:
+            fa = om.MFnNumericAttribute(attr)
+            if fa.hasMin():
+                lo = max(lo, float(fa.getMin()))
+            if fa.hasMax():
+                hi = min(hi, float(fa.getMax()))
+        except Exception:
+            pass
+        lim = {"translateX": "etx", "translateY": "ety", "translateZ": "etz", "rotateX": "erx", "rotateY": "ery", "rotateZ": "erz"}.get(a)
+        if lim:
+            try:
+                en = cmds.transformLimits(c, q=True, **{lim: True})
+                vals = cmds.transformLimits(c, q=True, **{lim[1:]: True}) if False else None
+                q = {"etx": "tx", "ety": "ty", "etz": "tz", "erx": "rx", "ery": "ry", "erz": "rz"}[lim]
+                vals = cmds.transformLimits(c, q=True, **{q: True})
+                k = math.radians(1) if q.startswith("r") else 1.0
+                if en and en[0]:
+                    lo = vals[0] * k
+                if en and en[1]:
+                    hi = vals[1] * k
+            except Exception:
+                pass
+        return lo, hi
+
+    base = read()
+    nv = len(base)
+    drivers = []
+    rest = {}
+    for c, a in cand:
+        pl = plug(c, a)
+        v0 = pl.asDouble(); rest[(c, a)] = v0
+        lo, hi = rng(c, a, pl)
+        moved = 0.0
+        for v in (lo, hi):
+            pl.setDouble(v)
+            q = read()
+            moved = max(moved, max(abs(q[i][k] - base[i][k]) for i in range(nv) for k in range(3)))
+        pl.setDouble(v0)
+        if moved > 1e-6:
+            drivers.append((c, a, lo, hi))
+    if not drivers or len(drivers) > max_drivers:
+        if drivers:
+            warnings.append("%s: live geometry depends on %d controls, baked static" % (label, len(drivers)))
+        return None
+    out = []
+    tables = {}
+    for c, a, lo, hi in drivers:
+        pl = plug(c, a)
+        tab = []
+        for k in range(nsamp):
+            pl.setDouble(lo + (hi - lo) * k / (nsamp - 1))
+            q = read()
+            tab += [q[i][j] - base[i][j] for i in range(nv) for j in range(3)]
+        pl.setDouble(rest[(c, a)])
+        tables[(c, a)] = tab
+        out.append([c, a, lo, hi, nsamp, blob.add(tab, "f4", [nsamp, nv, 3])])
+    # check that the drivers add up (one combined pose vs sum of single-driver deltas)
+    err = 0.0
+    if len(drivers) > 1:
+        import random
+        rnd = random.Random(7)
+        for _ in range(3):
+            pick = []
+            for c, a, lo, hi in drivers:
+                k = rnd.randrange(nsamp)
+                plug(c, a).setDouble(lo + (hi - lo) * k / (nsamp - 1)); pick.append(k)
+            q = read()
+            for (c, a, lo, hi), k in zip(drivers, pick):
+                plug(c, a).setDouble(rest[(c, a)])
+            for i in range(nv):
+                for j in range(3):
+                    s_ = base[i][j] + sum(tables[(dr[0], dr[1])][(k * nv + i) * 3 + j] for dr, k in zip(drivers, pick))
+                    err = max(err, abs(q[i][j] - s_))
+        if err > 1e-3 and len(drivers) == 2:
+            # the two controls interact (e.g. both eyelids closing onto each other): full 2D grid instead
+            ng = 31
+            (c1, a1, lo1, hi1), (c2, a2, lo2, hi2) = drivers
+            p1, p2 = plug(c1, a1), plug(c2, a2)
+            grid = []
+            for i in range(ng):
+                p1.setDouble(lo1 + (hi1 - lo1) * i / (ng - 1))
+                for j in range(ng):
+                    p2.setDouble(lo2 + (hi2 - lo2) * j / (ng - 1))
+                    q = read()
+                    grid += [q[v][k] - base[v][k] for v in range(nv) for k in range(3)]
+            p1.setDouble(rest[(c1, a1)]); p2.setDouble(rest[(c2, a2)])
+            return {"grid": [c1, a1, lo1, hi1, c2, a2, lo2, hi2, ng, blob.add(grid, "f4", [ng, ng, nv, 3])],
+                    "additiveError": err}
+        if err > 1e-3:
+            warnings.append("%s: live geometry drivers are not additive (error %.4f)" % (label, err))
+    return {"drivers": out, "additiveError": err}
 
 
 def _exp_blendshape(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
@@ -954,6 +1087,13 @@ def _exp_blendshape(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
                     conns.append([node_name(src), plug_key(src)[0], -1, n, key, -1])
                 else:
                     d["values"][key] = {"geo": plug_geo(live, blob, False)}
+                    try:
+                        tab = _sample_live_table(live, blob, warnings, "%s target %d" % (n, ti))
+                    except Exception as e:
+                        tab = None
+                        warnings.append("%s target %d: live table failed: %s" % (n, ti, e))
+                    if tab:
+                        d["data"]["table_" + key] = tab
                 targets.append({"weight": "weight[%d]" % ti, "live": key, "n": 0})
                 continue
             ids = []
@@ -1052,6 +1192,30 @@ def _exp_weightgeo(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
             p = fn.findPlug("deformedLatticePoints", False)
             d["values"]["deformedLatticePoints"] = {"geo": plug_geo(p, blob, False)}
         # base lattice shape geometry: base lattice is a unit cube (-0.5..0.5) in its space
+    if t == "shrinkWrap" and fn.findPlug("projection", False).asInt() == 3:
+        # vertex-normal projection uses the mesh normals as Maya sees them (often locked by the artist):
+        # store them with the bind points, the engine carries them along with the deformation
+        for gi, g in used:
+            bp = None
+            try:
+                o = mplug("%s.input[%d].inputGeometry" % (n, gi)).asMObject()
+                fm = om.MFnMesh(o)
+                vn = fm.getVertexNormals(False, om.MSpace.kObject)
+                og = mplug("%s.originalGeometry[%d]" % (n, gi))
+                if og.isDestination:        # Maya projects along the normals of the original (undeformed) shape
+                    oo = og.asMObject()
+                    if not oo.isNull() and om.MFnMesh(oo).numVertices == fm.numVertices:
+                        vn = om.MFnMesh(oo).getVertexNormals(False, om.MSpace.kObject)
+                        fm_bind = om.MFnMesh(oo)
+                        bp = fm_bind.getPoints(om.MSpace.kObject)
+                if bp is None:
+                    bp = fm.getPoints(om.MSpace.kObject)
+                d["data"]["vn%d" % gi] = blob.add([c for v in vn for c in (v.x, v.y, v.z)], "f8")
+                d["data"]["bp%d" % gi] = blob.add([c for v in bp for c in (v.x, v.y, v.z)], "f8")
+                _, tv = fm.getTriangles()
+                d["data"]["tri%d" % gi] = blob.add(list(tv), "i4")
+            except Exception as e:
+                warnings.append("%s: normals not exported (%s)" % (n, e))
     if t == "tweak":
         vl = fn.findPlug("vlist", False)
         for gi, g in used:
@@ -1077,9 +1241,20 @@ def _membership(dnode, gi, nverts):
                 return None
             ids = sorted(i for i in fc.getElements() if i < nverts)
             return None if len(ids) == nverts else ids
-        if comp.hasFn(om.MFn.kDoubleIndexedComponent) or comp.hasFn(om.MFn.kTripleIndexedComponent):
+        if comp.hasFn(om.MFn.kTripleIndexedComponent):
+            # lattice points (s, t, u) -> flat index (u * T + t) * S + s, the order lattice_geo() writes
+            shape = om.MFnDependencyNode(gf.inputShapeAtIndex(gi)).name()
+            S = cmds.getAttr(shape + ".sDivisions"); T = cmds.getAttr(shape + ".tDivisions")
+            fc = om.MFnTripleIndexedComponent(comp)
+            if fc.isComplete:
+                return None
+            ids = sorted({(u * T + t) * S + s_ for s_, t, u in fc.getElements()})
+            ids = [i for i in ids if i < nverts]
+            return None if len(ids) == nverts else ids
+        if comp.hasFn(om.MFn.kDoubleIndexedComponent):
             return None
-    except Exception:
+    except Exception as e:
+        print("membership failed", dnode, gi, e)
         return None
     return None
 
@@ -1231,6 +1406,8 @@ SPECIAL = {
     "cluster": _exp_weightgeo,
     "softMod": _exp_weightgeo,
     "ffd": _exp_weightgeo,
+    "wire": _exp_weightgeo,
+    "shrinkWrap": _exp_weightgeo,
     "tweak": _exp_weightgeo,
     "transformGeometry": _exp_weightgeo,
     "curveFromMeshEdge": _exp_cfme,

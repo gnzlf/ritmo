@@ -179,11 +179,29 @@ class Scene:
             if np.linalg.det(W[:3, :3]) < 0:
                 tri = tri[:, ::-1]
             xf = o.parent if o.parent is not None and o.parent.name else o
-            out.append({"name": xf.name, "path": xf.path, "points": pts.astype(np.float32), "tris": tri,
-                        "normals": None if N is None else N.astype(np.float32),
-                        "uv": None if uv is None else np.asarray(uv, np.float32).reshape(-1, 2),
-                        "tri_mat": face_mat[poly_rep], "materials": mats})
+            md = {"name": xf.name, "path": xf.path, "points": pts.astype(np.float32), "tris": tri,
+                  "normals": None if N is None else N.astype(np.float32),
+                  "uv": None if uv is None else np.asarray(uv, np.float32).reshape(-1, 2),
+                  "tri_mat": face_mat[poly_rep], "materials": mats}
+            if t is None:      # rigid animation of the transforms: per-sample delta from the loaded pose
+                anim = self._rigid_anim(o, W)
+                if anim is not None:
+                    md["anim"] = anim
+            out.append(md)
         return out
+
+    def _rigid_anim(self, obj, W0):
+        """(times in seconds, row-vector deltas D with pts_t = pts_loaded @ D) or None when it does not move."""
+        ts = self.__dict__.get("_times_cache")
+        if ts is None:
+            ts = self._times_cache = self.times()
+        if len(ts) < 2:
+            return None
+        inv0 = np.linalg.inv(W0)
+        D = np.array([inv0 @ self.world(obj, tt) for tt in ts])
+        if np.abs(D - np.identity(4)).max() < 1e-9:
+            return None
+        return np.asarray(ts, float), D
 
     # ---------------------------------------------------------------- cameras
     def cameras(self, fps=24.0):

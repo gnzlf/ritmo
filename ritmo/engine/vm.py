@@ -18,7 +18,7 @@ OPS = ["COPY", "COPYN", "TRANSFORM", "MULTDIV", "PMA", "REVERSE", "CONDITION", "
        "DECOMPOSE", "COMPOSE", "PICKMATRIX", "BLENDMATRIX", "AIMMATRIX", "QUAT2EULER", "EULER2QUAT", "BLENDWEIGHTED",
        "ANIMCURVE", "PARENTCON", "POINTCON", "ORIENTCON", "SCALECON", "AIMCON", "POLECON", "IKRP", "IKSPLINE",
        "GEOCOPY", "GEOXFORM", "SKIN", "BLENDSHAPE", "CLUSTER", "SOFTMOD", "FFD", "TWEAK", "CFME", "POCI",
-       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G"]
+       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV"]
 OP = {n: i for i, n in enumerate(OPS)}
 for _n, _i in OP.items():
     globals()["OP_" + _n] = _i
@@ -584,22 +584,27 @@ def to_local_rot(V, R3, cpim, cjo, cro, full=False):
 
 @njit(cache=True, error_model='numpy')
 def op_parentcon(V, a):
-    # cpim crp crt cjo cro restT restR outT outR n [tw w offT offR]
+    # cpim crp crt cjo cro restT restR outT outR n [tw w offT offR rp]
     n = a[9]
     tot = 0.0
     for i in range(n):
-        tot += V[a[10 + 4 * i + 1]]
+        tot += V[a[10 + 5 * i + 1]]
     if n == 0 or tot < 1e-12:
         setv(V, a[7], getv(V, a[5])); setv(V, a[8], getv(V, a[6]))
         return
     pos = np.zeros(3)
     q0 = np.zeros(4)
     acc = np.zeros(4)
+    rs = np.zeros((2, 4, 4))
     for i in range(n):
-        b = 10 + 4 * i
+        b = 10 + 5 * i
         w = V[a[b + 1]] / tot
-        oT = getv(V, a[b + 2]); oR = getv(V, a[b + 3])
-        r = mm(mm(euler_mat(oR[0], oR[1], oR[2], 0), tmat(oT[0], oT[1], oT[2])), getm(V, a[b]))
+        oT = getv(V, a[b + 2]); oR = getv(V, a[b + 3]); rp = getv(V, a[b + 4])
+        # target frame = its rotate pivot in world space (rp . worldMatrix), with the target's rotation
+        tw = mm(tmat(rp[0], rp[1], rp[2]), getm(V, a[b]))
+        r = mm(mm(euler_mat(oR[0], oR[1], oR[2], 0), tmat(oT[0], oT[1], oT[2])), tw)
+        if i < 2:
+            rs[i] = r
         pos += np.array([r[3, 0], r[3, 1], r[3, 2]]) * w
         q = quat_gs(r)
         if i == 0:
@@ -610,11 +615,8 @@ def op_parentcon(V, a):
     nq = math.sqrt(np.dot(acc, acc))
     acc = acc / nq if nq > 0 else np.array([0.0, 0.0, 0.0, 1.0])
     if n == 2:
-        # per target: tw w offT offR ; Maya blends two targets with a true slerp
-        o0 = getv(V, a[13]); t0 = getv(V, a[12]); o1 = getv(V, a[17]); t1 = getv(V, a[16])
-        r0 = mm(mm(euler_mat(o0[0], o0[1], o0[2], 0), tmat(t0[0], t0[1], t0[2])), getm(V, a[10]))
-        r1 = mm(mm(euler_mat(o1[0], o1[1], o1[2], 0), tmat(t1[0], t1[1], t1[2])), getm(V, a[14]))
-        acc = qslerp2(quat_gs(r0), quat_gs(r1), V[a[15]] / tot)
+        # Maya blends two targets with a true slerp
+        acc = qslerp2(quat_gs(rs[0]), quat_gs(rs[1]), V[a[16]] / tot)
     lp = xform_pt(pos, getm(V, a[0]))
     setv(V, a[7], lp - getv(V, a[1]) - getv(V, a[2]))
     setv(V, a[8], euler_near(to_local_rot(V, quat_mat(acc)[:3, :3], a[0], a[3], a[4], True), getv(V, a[8]), int(V[a[4]])))
@@ -669,23 +671,26 @@ def op_orientcon(V, a):
 
 @njit(cache=True, error_model='numpy')
 def op_scalecon(V, a):
-    # cpim offset restS outS n [tw w]
-    n = a[4]
+    # cpim offset restS outS compensate inverseScale n [tw w]
+    n = a[6]
     tot = 0.0
     for i in range(n):
-        tot += V[a[5 + 2 * i + 1]]
+        tot += V[a[7 + 2 * i + 1]]
     if n == 0 or tot < 1e-12:
         setv(V, a[3], getv(V, a[2]))
         return
     s = np.zeros(3)
     for i in range(n):
-        M = getm(V, a[5 + 2 * i]); w = V[a[5 + 2 * i + 1]] / tot
+        M = getm(V, a[7 + 2 * i]); w = V[a[7 + 2 * i + 1]] / tot
         t_, r_, sc, sh_, R_ = decompose_shear(M, 0)
         s += sc * w
     P = getm(V, a[0])
     t_, r_, ps, sh_, R_ = decompose_shear(P, 0)
     off = getv(V, a[1])
-    setv(V, a[3], s * ps * off)
+    out = s * ps * off
+    if V[a[4]] > 0.5:          # constraintScaleCompensate: undo the joint's segment scale compensation
+        out = out * getv(V, a[5])
+    setv(V, a[3], out)
 
 
 @njit(cache=True, error_model='numpy')
@@ -1463,10 +1468,10 @@ def op_follicle(V, G, D, a):
     mode = a[6]
     R = np.empty((3, 3))
     if mode == 0:
-        # X = normal, Y = dPdu orthogonalised, Z = X x Y
-        y = x - np.dot(x, n) * n
-        y = y / max(math.sqrt(np.dot(y, y)), 1e-300)
-        R[0] = n; R[1] = y; R[2] = np.cross(n, y)
+        # Maya follicle frame: X = dP/du (outTangent), Z = surface normal (outNormal), Y = Z x X
+        xx = x - np.dot(x, n) * n
+        xx = xx / max(math.sqrt(np.dot(xx, xx)), 1e-300)
+        R[0] = xx; R[1] = np.cross(n, xx); R[2] = n
     else:
         z = np.cross(x, n)
         R[0] = x; R[1] = n; R[2] = -z
@@ -1503,6 +1508,389 @@ def op_bslive(V, G, a):
         return
     for i in range(3 * n):
         G[gout + i] += w * (G[gt + i] - G[gin + i])
+
+
+@njit(cache=True, error_model='numpy')
+def _closest_u(D, topo, G, g, p, lo, hi, us, C):
+    """Closest parameter on a curve to p: best sample, then Newton on the squared distance."""
+    best = 0
+    bd = 1e300
+    for k in range(us.shape[0]):
+        dx = C[k, 0] - p[0]; dy = C[k, 1] - p[1]; dz = C[k, 2] - p[2]
+        dd = dx * dx + dy * dy + dz * dz
+        if dd < bd:
+            bd = dd; best = k
+    u = us[best]
+    for _ in range(12):
+        r = curve_eval(D, topo, G, g, u, 2)
+        dx = r[0, 0] - p[0]; dy = r[0, 1] - p[1]; dz = r[0, 2] - p[2]
+        gr = dx * r[1, 0] + dy * r[1, 1] + dz * r[1, 2]
+        h = r[1, 0] * r[1, 0] + r[1, 1] * r[1, 1] + r[1, 2] * r[1, 2] + dx * r[2, 0] + dy * r[2, 1] + dz * r[2, 2]
+        if abs(h) < 1e-14:
+            break
+        nu = u - gr / h
+        if nu < lo:
+            nu = lo
+        if nu > hi:
+            nu = hi
+        if abs(nu - u) < 1e-12:
+            u = nu
+            break
+        u = nu
+    return u
+
+
+@njit(cache=True, error_model='numpy')
+def op_wire(V, G, I, D, a):
+    # gin gout nv env geomM weights members nmem nwires [gbase gdef topoB topoD dropoff scale]
+    gin = a[0]; gout = a[1]; nv = a[2]; env = V[a[3]]
+    Gm = getm(V, a[4]); Gi = inv4(Gm)
+    wo = a[5]; mo = a[6]; nm = a[7]; nw = a[8]
+    for i in range(3 * nv):
+        G[gout + i] = G[gin + i]
+    if env == 0.0:
+        return
+    for k in range(nw):
+        b = 9 + 6 * k
+        gb = a[b]; gd = a[b + 1]; tb = a[b + 2]; td = a[b + 3]
+        drop = V[a[b + 4]]; sc = V[a[b + 5]]
+        lo, hi = curve_domain(D, tb)
+        lo2, hi2 = curve_domain(D, td)
+        ns = 24 * max(int(D[tb + 2]), 4)
+        us = np.empty(ns)
+        C = np.empty((ns, 3))
+        for j in range(ns):
+            us[j] = lo + (hi - lo) * j / (ns - 1)
+            C[j] = curve_eval(D, tb, G, gb, us[j], 0)[0]
+        cnt = nm if mo >= 0 else nv
+        for jj in range(cnt):
+            i = np.int64(I[mo + jj]) if mo >= 0 else np.int64(jj)
+            w = env * (D[wo + i] if wo >= 0 else 1.0)
+            if w == 0.0:
+                continue
+            # wires read the input points (crossingEffect 0): several wires add their deltas
+            p0 = G[gin + 3 * i]; p1 = G[gin + 3 * i + 1]; p2 = G[gin + 3 * i + 2]
+            p = np.array([p0 * Gm[0, 0] + p1 * Gm[1, 0] + p2 * Gm[2, 0] + Gm[3, 0],
+                          p0 * Gm[0, 1] + p1 * Gm[1, 1] + p2 * Gm[2, 1] + Gm[3, 1],
+                          p0 * Gm[0, 2] + p1 * Gm[1, 2] + p2 * Gm[2, 2] + Gm[3, 2]])
+            u = _closest_u(D, tb, G, gb, p, lo, hi, us, C)
+            B = curve_eval(D, tb, G, gb, u, 0)[0]
+            ud = lo2 + (u - lo) * (hi2 - lo2) / (hi - lo) if hi > lo else u
+            Dp = curve_eval(D, td, G, gd, ud, 0)[0]
+            dist = math.sqrt((p[0] - B[0]) ** 2 + (p[1] - B[1]) ** 2 + (p[2] - B[2]) ** 2)
+            f = 0.0
+            if drop > 0.0 and dist < drop:
+                x = dist / drop
+                f = (1.0 - x * x) * (1.0 - x * x)
+            if f == 0.0:
+                continue
+            d = (Dp - B) + (sc - 1.0) * (p - B)
+            d = d * (w * f)
+            G[gout + 3 * i] += d[0] * Gi[0, 0] + d[1] * Gi[1, 0] + d[2] * Gi[2, 0]
+            G[gout + 3 * i + 1] += d[0] * Gi[0, 1] + d[1] * Gi[1, 1] + d[2] * Gi[2, 1]
+            G[gout + 3 * i + 2] += d[0] * Gi[0, 2] + d[1] * Gi[1, 2] + d[2] * Gi[2, 2]
+
+
+@njit(cache=True, error_model='numpy')
+def _closest_on_tri(p, a, b, c):
+    """Closest point on triangle abc to p and its barycentric weights (Ericson, Real-Time Collision Detection)."""
+    ab = b - a; ac = c - a; ap = p - a
+    d1 = np.dot(ab, ap); d2 = np.dot(ac, ap)
+    if d1 <= 0.0 and d2 <= 0.0:
+        return a, 1.0, 0.0, 0.0
+    bp = p - b
+    d3 = np.dot(ab, bp); d4 = np.dot(ac, bp)
+    if d3 >= 0.0 and d4 <= d3:
+        return b, 0.0, 1.0, 0.0
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        v = d1 / (d1 - d3)
+        return a + v * ab, 1.0 - v, v, 0.0
+    cp = p - c
+    d5 = np.dot(ab, cp); d6 = np.dot(ac, cp)
+    if d6 >= 0.0 and d5 <= d6:
+        return c, 0.0, 0.0, 1.0
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        w = d2 / (d2 - d6)
+        return a + w * ac, 1.0 - w, 0.0, w
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b + w * (c - b), 0.0, 1.0 - w, w
+    den = 1.0 / (va + vb + vc)
+    v = vb * den
+    w = vc * den
+    return a + ab * v + ac * w, 1.0 - v - w, v, w
+
+
+@njit(cache=True, error_model='numpy')
+def _cp_tri(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz):
+    """Closest point on triangle (Ericson), scalar version. Returns (qx, qy, qz, u, v, w) barycentrics."""
+    abx = bx - ax; aby = by - ay; abz = bz - az
+    acx = cx - ax; acy = cy - ay; acz = cz - az
+    apx = px - ax; apy = py - ay; apz = pz - az
+    d1 = abx * apx + aby * apy + abz * apz; d2 = acx * apx + acy * apy + acz * apz
+    if d1 <= 0.0 and d2 <= 0.0:
+        return ax, ay, az, 1.0, 0.0, 0.0
+    bpx = px - bx; bpy = py - by; bpz = pz - bz
+    d3 = abx * bpx + aby * bpy + abz * bpz; d4 = acx * bpx + acy * bpy + acz * bpz
+    if d3 >= 0.0 and d4 <= d3:
+        return bx, by, bz, 0.0, 1.0, 0.0
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        v = d1 / (d1 - d3)
+        return ax + v * abx, ay + v * aby, az + v * abz, 1.0 - v, v, 0.0
+    cpx = px - cx; cpy = py - cy; cpz = pz - cz
+    d5 = abx * cpx + aby * cpy + abz * cpz; d6 = acx * cpx + acy * cpy + acz * cpz
+    if d6 >= 0.0 and d5 <= d6:
+        return cx, cy, cz, 0.0, 0.0, 1.0
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        w = d2 / (d2 - d6)
+        return ax + w * acx, ay + w * acy, az + w * acz, 1.0 - w, 0.0, w
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return bx + w * (cx - bx), by + w * (cy - by), bz + w * (cz - bz), 0.0, 1.0 - w, w
+    den = 1.0 / (va + vb + vc)
+    v = vb * den; w = vc * den
+    return ax + abx * v + acx * w, ay + aby * v + acy * w, az + abz * v + acz * w, 1.0 - v - w, v, w
+
+
+@njit(cache=True, error_model='numpy')
+def op_shrinkwrap(V, G, I, D, a):
+    # gin gout nv env geomM weights members nmem gtarget ntv tris(I) ntris offset inflation
+    # mode(0 inner,1 center,2 axes,3 vertex normals,4 closest) reverse bidirectional closestIfNoHit
+    # intris(I) nintris storedNormals(D) bindPoints(D) shapePreservation
+    gin = a[0]; gout = a[1]; nv = a[2]; env = V[a[3]]
+    Gm = getm(V, a[4]); Gi = inv4(Gm)
+    wo = a[5]; mo = a[6]; nm = a[7]
+    gt = a[8]; ntv = a[9]; to = a[10]; nt = a[11]
+    off = V[a[12]] + V[a[13]]
+    mode = a[14]; rev = a[15]; bidir = a[16]; cin = a[17]; ito = a[18]; nit = a[19]
+    vno = a[20]; bpo = a[21]; keep = a[22]
+    for i in range(3 * nv):
+        G[gout + i] = G[gin + i]
+    if env == 0.0 or nt == 0:
+        return
+    # target: points, vertex normals, per-triangle bounding spheres (for culling)
+    T = np.empty((ntv, 3))
+    for i in range(ntv):
+        T[i, 0] = G[gt + 3 * i]; T[i, 1] = G[gt + 3 * i + 1]; T[i, 2] = G[gt + 3 * i + 2]
+    N = np.zeros((ntv, 3))
+    CEN = np.empty((nt, 3)); RAD = np.empty(nt)
+    for t in range(nt):
+        i0 = I[to + 3 * t]; i1 = I[to + 3 * t + 1]; i2 = I[to + 3 * t + 2]
+        ux = T[i1, 0] - T[i0, 0]; uy = T[i1, 1] - T[i0, 1]; uz = T[i1, 2] - T[i0, 2]
+        vx = T[i2, 0] - T[i0, 0]; vy = T[i2, 1] - T[i0, 1]; vz = T[i2, 2] - T[i0, 2]
+        fx = uy * vz - uz * vy; fy = uz * vx - ux * vz; fz = ux * vy - uy * vx
+        for k in (i0, i1, i2):
+            N[k, 0] += fx; N[k, 1] += fy; N[k, 2] += fz
+        for k in range(3):
+            CEN[t, k] = (T[i0, k] + T[i1, k] + T[i2, k]) / 3.0
+        r2 = 0.0
+        for k in (i0, i1, i2):
+            d2 = (T[k, 0] - CEN[t, 0]) ** 2 + (T[k, 1] - CEN[t, 1]) ** 2 + (T[k, 2] - CEN[t, 2]) ** 2
+            if d2 > r2:
+                r2 = d2
+        RAD[t] = math.sqrt(r2)
+    for i in range(ntv):
+        ln = math.sqrt(N[i, 0] ** 2 + N[i, 1] ** 2 + N[i, 2] ** 2)
+        if ln > 0:
+            N[i, 0] /= ln; N[i, 1] /= ln; N[i, 2] /= ln
+    # wrapped geometry in world space (+ its vertex normals for the vertex-normal projection)
+    PW = np.empty((nv, 3))
+    for i in range(nv):
+        for k in range(3):
+            PW[i, k] = G[gin + 3 * i] * Gm[0, k] + G[gin + 3 * i + 1] * Gm[1, k] + G[gin + 3 * i + 2] * Gm[2, k] + Gm[3, k]
+    VN = np.zeros((nv, 3))
+    if mode == 3 and nit > 0:
+        for t in range(nit):
+            i0 = I[ito + 3 * t]; i1 = I[ito + 3 * t + 1]; i2 = I[ito + 3 * t + 2]
+            fn = np.cross(PW[i1] - PW[i0], PW[i2] - PW[i0])
+            VN[i0] += fn; VN[i1] += fn; VN[i2] += fn
+        for i in range(nv):
+            ln = math.sqrt(np.dot(VN[i], VN[i]))
+            if ln > 0:
+                VN[i] /= ln
+        if vno >= 0 and bpo >= 0:
+            done = np.zeros(nv, np.int64)
+            for t in range(nit):
+                ia = I[ito + 3 * t]; ib = I[ito + 3 * t + 1]; ic = I[ito + 3 * t + 2]
+                for corner in range(3):
+                    i = ia if corner == 0 else (ib if corner == 1 else ic)
+                    if done[i]:
+                        continue
+                    done[i] = 1
+                    P0 = np.array([D[bpo + 3 * ia], D[bpo + 3 * ia + 1], D[bpo + 3 * ia + 2]])
+                    P1 = np.array([D[bpo + 3 * ib], D[bpo + 3 * ib + 1], D[bpo + 3 * ib + 2]])
+                    P2 = np.array([D[bpo + 3 * ic], D[bpo + 3 * ic + 1], D[bpo + 3 * ic + 2]])
+                    x0 = P1 - P0; n0 = np.cross(P1 - P0, P2 - P0)
+                    x1 = PW[ib] - PW[ia]; n1 = np.cross(PW[ib] - PW[ia], PW[ic] - PW[ia])
+                    l0 = math.sqrt(np.dot(x0, x0)); m0 = math.sqrt(np.dot(n0, n0))
+                    l1 = math.sqrt(np.dot(x1, x1)); m1 = math.sqrt(np.dot(n1, n1))
+                    if l0 < 1e-14 or m0 < 1e-14 or l1 < 1e-14 or m1 < 1e-14:
+                        continue
+                    x0 /= l0; n0 /= m0; y0 = np.cross(n0, x0)
+                    x1 /= l1; n1 /= m1; y1 = np.cross(n1, x1)
+                    sn = np.array([D[vno + 3 * i], D[vno + 3 * i + 1], D[vno + 3 * i + 2]])
+                    VN[i] = np.dot(sn, x0) * x1 + np.dot(sn, y0) * y1 + np.dot(sn, n0) * n1
+                    ln = math.sqrt(np.dot(VN[i], VN[i]))
+                    if ln > 0:
+                        VN[i] /= ln
+    SRC = np.zeros((nv, 3)); DST = np.zeros((nv, 3)); WT = np.zeros(nv)
+    cnt = nm if mo >= 0 else nv
+    for jj in range(cnt):
+        i = np.int64(I[mo + jj]) if mo >= 0 else np.int64(jj)
+        w = env * (D[wo + i] if wo >= 0 else 1.0)
+        if w == 0.0:
+            continue
+        px = PW[i, 0]; py = PW[i, 1]; pz = PW[i, 2]
+        qx = px; qy = py; qz = pz
+        nx = 0.0; ny = 0.0; nz = 0.0
+        found = False
+        if mode == 3 and nit > 0:
+            dx = VN[i, 0]; dy = VN[i, 1]; dz = VN[i, 2]
+            if rev == 1:
+                dx = -dx; dy = -dy; dz = -dz
+            best = 1e300
+            for t in range(nt):
+                # cull: triangle sphere vs ray line
+                ox = CEN[t, 0] - px; oy = CEN[t, 1] - py; oz = CEN[t, 2] - pz
+                proj = ox * dx + oy * dy + oz * dz
+                if bidir == 0 and proj < -RAD[t]:
+                    continue
+                if ox * ox + oy * oy + oz * oz - proj * proj > RAD[t] * RAD[t]:
+                    continue
+                i0 = I[to + 3 * t]; i1 = I[to + 3 * t + 1]; i2 = I[to + 3 * t + 2]
+                e1x = T[i1, 0] - T[i0, 0]; e1y = T[i1, 1] - T[i0, 1]; e1z = T[i1, 2] - T[i0, 2]
+                e2x = T[i2, 0] - T[i0, 0]; e2y = T[i2, 1] - T[i0, 1]; e2z = T[i2, 2] - T[i0, 2]
+                hx = dy * e2z - dz * e2y; hy = dz * e2x - dx * e2z; hz = dx * e2y - dy * e2x
+                det = e1x * hx + e1y * hy + e1z * hz
+                if abs(det) < 1e-14:
+                    continue
+                inv = 1.0 / det
+                sx = px - T[i0, 0]; sy = py - T[i0, 1]; sz = pz - T[i0, 2]
+                u = inv * (sx * hx + sy * hy + sz * hz)
+                if u < 0.0 or u > 1.0:
+                    continue
+                qqx = sy * e1z - sz * e1y; qqy = sz * e1x - sx * e1z; qqz = sx * e1y - sy * e1x
+                v = inv * (dx * qqx + dy * qqy + dz * qqz)
+                if v < 0.0 or u + v > 1.0:
+                    continue
+                tt = inv * (e2x * qqx + e2y * qqy + e2z * qqz)
+                if bidir == 0 and tt < 0.0:
+                    continue
+                if abs(tt) < best:
+                    best = abs(tt)
+                    qx = px + dx * tt; qy = py + dy * tt; qz = pz + dz * tt
+                    b0 = 1.0 - u - v
+                    nx = b0 * N[i0, 0] + u * N[i1, 0] + v * N[i2, 0]
+                    ny = b0 * N[i0, 1] + u * N[i1, 1] + v * N[i2, 1]
+                    nz = b0 * N[i0, 2] + u * N[i1, 2] + v * N[i2, 2]
+                    found = True
+            if not found and cin == 0:
+                continue
+        if not found:
+            bd = 1e300
+            for t in range(nt):
+                dc = math.sqrt((CEN[t, 0] - px) ** 2 + (CEN[t, 1] - py) ** 2 + (CEN[t, 2] - pz) ** 2) - RAD[t]
+                if dc > 0.0 and dc * dc > bd:
+                    continue
+                i0 = I[to + 3 * t]; i1 = I[to + 3 * t + 1]; i2 = I[to + 3 * t + 2]
+                cx, cy, cz, u0, u1, u2 = _cp_tri(px, py, pz, T[i0, 0], T[i0, 1], T[i0, 2], T[i1, 0], T[i1, 1], T[i1, 2],
+                                                 T[i2, 0], T[i2, 1], T[i2, 2])
+                dd = (cx - px) ** 2 + (cy - py) ** 2 + (cz - pz) ** 2
+                if dd < bd:
+                    bd = dd; qx = cx; qy = cy; qz = cz
+                    nx = u0 * N[i0, 0] + u1 * N[i1, 0] + u2 * N[i2, 0]
+                    ny = u0 * N[i0, 1] + u1 * N[i1, 1] + u2 * N[i2, 1]
+                    nz = u0 * N[i0, 2] + u1 * N[i1, 2] + u2 * N[i2, 2]
+        ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if ln > 0:
+            qx += nx * off / ln; qy += ny * off / ln; qz += nz * off / ln
+        rx = px + (qx - px) * w; ry = py + (qy - py) * w; rz = pz + (qz - pz) * w
+        SRC[i, 0] = px; SRC[i, 1] = py; SRC[i, 2] = pz
+        DST[i, 0] = rx; DST[i, 1] = ry; DST[i, 2] = rz; WT[i] = 1.0
+        G[gout + 3 * i] = rx * Gi[0, 0] + ry * Gi[1, 0] + rz * Gi[2, 0] + Gi[3, 0]
+        G[gout + 3 * i + 1] = rx * Gi[0, 1] + ry * Gi[1, 1] + rz * Gi[2, 1] + Gi[3, 1]
+        G[gout + 3 * i + 2] = rx * Gi[0, 2] + ry * Gi[1, 2] + rz * Gi[2, 2] + Gi[3, 2]
+    if keep == 1:
+        # shape preservation: the wrapped shape is moved rigidly to its best fit on the projected points
+        sw = WT.sum()
+        if sw > 2:
+            cs = np.zeros(3); cd = np.zeros(3)
+            for i in range(nv):
+                cs += SRC[i] * WT[i]; cd += DST[i] * WT[i]
+            cs /= sw; cd /= sw
+            H = np.zeros((3, 3))
+            for i in range(nv):
+                if WT[i] > 0:
+                    H += np.outer(SRC[i] - cs, DST[i] - cd)
+            U, S_, Vt = np.linalg.svd(H)
+            R = U @ Vt
+            if np.linalg.det(R) < 0:
+                U[:, 2] = -U[:, 2]
+                R = U @ Vt
+            for i in range(nv):
+                if WT[i] == 0:
+                    continue
+                r = (SRC[i] - cs) @ R + cd
+                G[gout + 3 * i] = r[0] * Gi[0, 0] + r[1] * Gi[1, 0] + r[2] * Gi[2, 0] + Gi[3, 0]
+                G[gout + 3 * i + 1] = r[0] * Gi[0, 1] + r[1] * Gi[1, 1] + r[2] * Gi[2, 1] + Gi[3, 1]
+                G[gout + 3 * i + 2] = r[0] * Gi[0, 2] + r[1] * Gi[1, 2] + r[2] * Gi[2, 2] + Gi[3, 2]
+
+
+@njit(cache=True, error_model='numpy')
+def op_geotable(V, G, D, a):
+    # gbase gout nv ndrivers [vslot lo hi nsamp doff]: out = base + sum_k lerp(table_k, value_k)
+    gb = a[0]; go = a[1]; nv = a[2]; nd = a[3]
+    for i in range(3 * nv):
+        G[go + i] = G[gb + i]
+    for k in range(nd):
+        b = 4 + 5 * k
+        x = V[a[b]]; lo = D[a[b + 1]]; hi = D[a[b + 2]]; ns = a[b + 3]; o = a[b + 4]
+        t = (x - lo) / (hi - lo) * (ns - 1) if hi > lo else 0.0
+        if t < 0.0:
+            t = 0.0
+        if t > ns - 1:
+            t = float(ns - 1)
+        i0 = int(math.floor(t))
+        if i0 >= ns - 1:
+            i0 = ns - 2
+        f = t - i0
+        r0 = o + i0 * 3 * nv; r1 = r0 + 3 * nv
+        for i in range(3 * nv):
+            G[go + i] += D[r0 + i] * (1.0 - f) + D[r1 + i] * f
+
+
+@njit(cache=True, error_model='numpy')
+def op_geogrid(V, G, D, a):
+    # gbase gout nv v1 lo1 hi1 v2 lo2 hi2 n doff : out = base + bilinear(grid[i, j])
+    gb = a[0]; go = a[1]; nv = a[2]; ns = a[9]; o = a[10]
+    t1 = (V[a[3]] - D[a[4]]) / (D[a[5]] - D[a[4]]) * (ns - 1)
+    t2 = (V[a[6]] - D[a[7]]) / (D[a[8]] - D[a[7]]) * (ns - 1)
+    t1 = min(max(t1, 0.0), ns - 1.0); t2 = min(max(t2, 0.0), ns - 1.0)
+    i0 = min(int(math.floor(t1)), ns - 2); j0 = min(int(math.floor(t2)), ns - 2)
+    f = t1 - i0; g = t2 - j0
+    st = 3 * nv
+    r00 = o + (i0 * ns + j0) * st; r01 = r00 + st; r10 = o + ((i0 + 1) * ns + j0) * st; r11 = r10 + st
+    w00 = (1 - f) * (1 - g); w01 = (1 - f) * g; w10 = f * (1 - g); w11 = f * g
+    for i in range(st):
+        G[go + i] = G[gb + i] + D[r00 + i] * w00 + D[r01 + i] * w01 + D[r10 + i] * w10 + D[r11 + i] * w11
+
+
+@njit(cache=True, error_model='numpy')
+def op_spmv(G, I, D, a):
+    # gin gout nrows rowptr(I) cols(I) vals(D): out[r] = sum vals * in[col] (3D points)
+    gi = a[0]; go = a[1]; nr = a[2]; rp = a[3]; co = a[4]; vo = a[5]
+    for r in range(nr):
+        x = 0.0; y = 0.0; z = 0.0
+        for k in range(I[rp + r], I[rp + r + 1]):
+            c = I[co + k]; w = D[vo + k]
+            x += w * G[gi + 3 * c]; y += w * G[gi + 3 * c + 1]; z += w * G[gi + 3 * c + 2]
+        G[go + 3 * r] = x; G[go + 3 * r + 1] = y; G[go + 3 * r + 2] = z
 
 
 # --------------------------------------------------------------------------- dispatcher
@@ -1641,6 +2029,16 @@ def run(P, V, G, D, I, start, end):
             op_arctable(V, G, D, a)
         elif op == 55:
             op_bslive(V, G, a)
+        elif op == 57:
+            op_wire(V, G, I, D, a)
+        elif op == 58:
+            op_shrinkwrap(V, G, I, D, a)
+        elif op == 59:
+            op_geotable(V, G, D, a)
+        elif op == 60:
+            op_geogrid(V, G, D, a)
+        elif op == 61:
+            op_spmv(G, I, D, a)
         elif op == 56:
             # V2G vslot goff : one point written from values (add=a[2])
             if a[2] == 1:

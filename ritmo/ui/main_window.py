@@ -1,6 +1,7 @@
 """toolanim main window."""
 import os
 import sys
+import threading
 import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -202,7 +203,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(f, "Reference set / prop (FBX, Alembic, USD)…", self.reference_set, "Ctrl+Shift+R")
         act(f, "Import animation (.ranim.json)…", self.import_animation_dialog)
         act(f, "Import camera (Alembic, USD, .rcam.json)…", self.import_camera_dialog)
-        act(f, "Import Maya shot (.ma / .mb, needs Maya)…", self.import_maya_shot)
+        act(f, "Open Maya scene (.ma / .mb, needs Maya)…", self.import_maya_shot)
         act(f, "Import audio (WAV)…", self.import_audio)
         act(f, "Remove audio", self.remove_audio)
         act(f, "Playblast…", self.playblast_dialog, "Ctrl+Shift+B")
@@ -670,8 +671,8 @@ class MainWindow(QtWidgets.QMainWindow):
             print("autosave failed:", e)
 
     # ----------------------------------------------------------------- files
-    def load_rig(self, path):
-        inst = self.scene.add_rig(path)
+    def load_rig(self, path, namespace=None):
+        inst = self.scene.add_rig(path, namespace)
         self._after_load()
         self.status.showMessage("Loaded %s: %d controls, %d nodes, eval %.2f ms" % (
             inst.namespace, len(inst.rig.controls), len(inst.rig.order), self._bench(inst) * 1000), 8000)
@@ -792,28 +793,54 @@ class MainWindow(QtWidgets.QMainWindow):
             a.triggered.connect(lambda _=None, i=i: self.look_through(i))
 
     def import_maya_shot(self, path=None):
-        """Export animation + cameras from a Maya scene with mayapy, then import them here."""
+        """Open a Maya animation scene: its referenced rigs (exported once and cached), the animation,
+        the scene props (with their motion) and the shot camera."""
         from .. import mayashot
         if not path:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Maya shot", "", "Maya scenes (*.ma *.mb)")
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open Maya scene", "", "Maya scenes (*.ma *.mb)")
         if not path:
             return
-        mayapy = mayashot.find_mayapy()
-        if not mayapy:
-            QtWidgets.QMessageBox.warning(self, "Maya shot", "Maya (mayapy.exe) was not found on this computer.")
-            return
-        dlg = QtWidgets.QProgressDialog("Reading the shot in Maya (this can take a minute)…", None, 0, 0, self)
+        dlg = QtWidgets.QProgressDialog("Opening %s in Maya (mayapy)…" % os.path.basename(path), None, 0, 0, self)
+        dlg.setWindowTitle("Open Maya scene"); dlg.setMinimumWidth(520)
         dlg.setWindowModality(QtCore.Qt.WindowModal); dlg.show(); QtWidgets.QApplication.processEvents()
-        try:
-            res = mayashot.export_shot(path, mayapy=mayapy)
-        except Exception as e:
-            dlg.close()
-            QtWidgets.QMessageBox.warning(self, "Maya shot", "Export failed:\n%s" % e)
-            return
+        box = {}
+
+        def work():           # mayapy runs in a thread so the window keeps repainting
+            try:
+                box["res"] = mayashot.open_maya_scene(path, progress=lambda m: box.__setitem__("msg", m))
+            except Exception as e:
+                box["err"] = e
+        th = threading.Thread(target=work, daemon=True); th.start()
+        t0 = time.time()
+        while th.is_alive():
+            dlg.setLabelText("%s\n%s  (%ds)" % (os.path.basename(path), box.get("msg", "Starting Maya…"), time.time() - t0))
+            QtWidgets.QApplication.processEvents(); th.join(0.1)
         dlg.close()
-        self.import_animation_dialog(res["anim"])
+        if "err" in box:
+            QtWidgets.QMessageBox.warning(self, "Open Maya scene", "Could not read the Maya scene:\n%s" % box["err"])
+            return
+        res = box["res"]
+        if not res.get("rig_files") and not self.scene.rigs:
+            QtWidgets.QMessageBox.warning(self, "Open Maya scene", "No referenced rig was found in this scene.")
+            return
+        loaded = {r.namespace for r in self.scene.rigs}
+        for ns, rig in res.get("rig_files", []):
+            if ns not in loaded:
+                self.load_rig(rig, namespace=ns)
+        touched, nch, missing = self.scene.import_animation(res["anim"])
+        self._after_load()
+        if res.get("props"):
+            if not any(os.path.normcase(st["path"]) == os.path.normcase(res["props"]) for st in self.scene.sets):
+                self.reference_set(res["props"])
         if res.get("cameras"):
             self.import_camera_dialog(res["cameras"])
+            if self.scene.cameras:
+                self.look_through(len(self.scene.cameras) - 1)
+        self.scene.set_frame(self.scene.start)
+        self.setWindowTitle(APP_NAME + " — " + os.path.basename(path))
+        self.status.showMessage("%s: %d rigs, %d animated channels%s, frames %d-%d" % (
+            os.path.basename(path), len(res.get("rig_files", [])), nch,
+            (", %d not found" % len(missing)) if missing else "", res["start"], res["end"]), 15000)
 
     def toggle_set_dressing(self, on=None):
         vp = self.viewport
@@ -874,7 +901,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def open_scene(self, path=None):
         if not path:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open scene", "", "%s scene (*%s *.ritmo)" % (APP_NAME, SCENE_EXT))
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open scene", "", "%s or Maya scene (*%s *.ritmo *.ma *.mb)" % (APP_NAME, SCENE_EXT))
+        if path and path.lower().endswith((".ma", ".mb")):
+            return self.import_maya_shot(path)
         if path:
             self.scene.load(path)
             self._after_load()
@@ -981,6 +1010,8 @@ def main(argv=None):
     for a in argv[1:]:
         if a.lower().endswith((SCENE_EXT, ".ritmo")):
             w.open_scene(a)
+        elif a.lower().endswith((".ma", ".mb")):
+            w.import_maya_shot(a)
         elif a.endswith(".rrig.json"):
             w.load_rig(a)
         elif a.lower().endswith((".fbx", ".abc", ".usd", ".usda", ".usdc", ".usdz")):

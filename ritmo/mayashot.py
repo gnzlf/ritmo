@@ -27,18 +27,75 @@ def find_mayapy():
     return find_maya("mayapy.exe")
 
 
-def export_shot(scene, out_dir=None, mayapy=None, timeout=1800):
-    mayapy = mayapy or find_mayapy()
-    if not mayapy:
-        raise RuntimeError("mayapy not found")
-    out_dir = out_dir or os.path.splitext(scene)[0] + "_ritmo"
+RIG_EXPORT_VERSION = 9      # bump when the rig exporter changes, so cached rigs are exported again
+
+
+def cache_dir(*parts):
+    from .app_paths import data_dir
+    d = os.path.join(data_dir(), "maya_cache", *parts)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _key(path, extra=""):
+    import hashlib
+    st = os.stat(path)
+    h = hashlib.sha1(("%s|%d|%d|%s" % (os.path.normcase(os.path.abspath(path)), st.st_size, int(st.st_mtime), extra)).encode())
+    return "%s_%s" % (os.path.splitext(os.path.basename(path))[0].replace(" ", "_"), h.hexdigest()[:10])
+
+
+def _run(mayapy, args, timeout):
     script = os.path.join(_plugin_dir(), "ritmo_shot.py")
-    r = subprocess.run([mayapy, script, scene, out_dir], capture_output=True, text=True, timeout=timeout,
+    r = subprocess.run([mayapy, script] + args, capture_output=True, text=True, timeout=timeout,
                        creationflags=0x08000000)
     for line in r.stdout.splitlines():
         if line.startswith("RITMO_SHOT "):
             return json.loads(line[len("RITMO_SHOT "):])
-    raise RuntimeError((r.stderr or r.stdout)[-2000:])
+    err = [l for l in (r.stderr + r.stdout).splitlines() if "rror" in l or "Traceback" in l]
+    raise RuntimeError(chr(10).join(err[-12:]) or (r.stderr or r.stdout)[-2000:])
+
+
+def export_shot(scene, out_dir=None, mayapy=None, timeout=1800):
+    """Animation, cameras, references and props of a Maya scene. Output goes to the per-user cache
+    (never next to the scene: production folders stay untouched)."""
+    mayapy = mayapy or find_mayapy()
+    if not mayapy:
+        raise RuntimeError("mayapy not found")
+    out_dir = out_dir or cache_dir("shots", _key(scene))
+    return _run(mayapy, [scene, out_dir], timeout)
+
+
+def export_rig_cached(rig_file, mayapy=None, timeout=3600, force=False):
+    """rig_file (.ma/.mb) -> cached .rrig.json; exported with mayapy only when the file changed."""
+    mayapy = mayapy or find_mayapy()
+    out = os.path.join(cache_dir("rigs"), _key(rig_file, "v%d" % RIG_EXPORT_VERSION) + ".rrig.json")
+    if os.path.exists(out) and not force:
+        return out, True
+    if not mayapy:
+        raise RuntimeError("mayapy not found")
+    # the exporter writes the .rgeo first and the .rrig.json last: the json only exists after a full export
+    _run(mayapy, ["--rig", rig_file, out], timeout)
+    return out, False
+
+
+def open_maya_scene(scene, progress=print, mayapy=None):
+    """Everything toolanim needs to open a Maya animation scene: {shot..., rigs: [(namespace, rrig_path)]}."""
+    mayapy = mayapy or find_mayapy()
+    if not mayapy:
+        raise RuntimeError("Maya (mayapy.exe) was not found on this computer.")
+    progress("Reading the shot in Maya…")
+    res = export_shot(scene, mayapy=mayapy)
+    rigs = []
+    for ref in res.get("references", []):
+        if not ref.get("isRig"):
+            continue
+        if not os.path.exists(ref["path"]):
+            progress("Rig file not found: %s" % ref["path"]); continue
+        progress("Exporting rig %s (only the first time)…" % os.path.basename(ref["path"]))
+        path, cached = export_rig_cached(ref["path"], mayapy=mayapy)
+        rigs.append((ref["namespace"], path))
+    res["rig_files"] = rigs
+    return res
 
 
 MAYA_PLAYBLAST = r'''

@@ -34,6 +34,7 @@ OUTPUTS = {
     "ikSolver": {"outRotate0", "outRotate1", "outRotate2"}, "ikSpline": {"outRotate%d" % i for i in range(64)},
     "skinCluster": {"outputGeometry"}, "blendShape": {"outputGeometry"}, "cluster": {"outputGeometry"},
     "softMod": {"outputGeometry"}, "ffd": {"outputGeometry"}, "tweak": {"outputGeometry"},
+    "wire": {"outputGeometry"}, "shrinkWrap": {"outputGeometry"},
     "transformGeometry": {"outputGeometry"}, "geoPass": {"outputGeometry"}, "curveFromMeshEdge": {"outputCurve"},
     "pointOnCurveInfo": {"position", "tangent", "result"}, "motionPath": {"allCoordinates"}, "curveInfo": {"arcLength"},
     "follicle": {"outTranslate", "outRotate"}, "locator": {"worldPosition"},
@@ -471,7 +472,7 @@ class Compiler:
         self.gslots[k] = (off, desc)
 
     # ------------------------------------------------------------------ ordering (by node parts)
-    GEO_DEFORMERS = {"skinCluster", "blendShape", "cluster", "softMod", "ffd", "tweak"}
+    GEO_DEFORMERS = {"skinCluster", "blendShape", "cluster", "softMod", "ffd", "tweak", "wire", "shrinkWrap"}
     LOCAL_PLUGS = {"translate", "rotate", "scale", "rotateOrder", "rotateAxis", "shear", "rotatePivot",
                    "rotatePivotTranslate", "scalePivot", "scalePivotTranslate", "jointOrient",
                    "segmentScaleCompensate", "inverseScale"}
@@ -939,12 +940,14 @@ class Compiler:
                     row.append(self.inp(nm, p + "targetOffsetRotate", 3))
                 elif e == "pivot":
                     row.append(self.prog.dput(t.get("pivot", [0, 0, 0])))
+                elif e == "rp":        # live target rotate pivot (cluster handles keep their position there)
+                    row.append(self.inp(nm, p + "targetRotatePivot", 3, [0.0, 0.0, 0.0]))
             out.append(row)
         return out
 
     def c_parentConstraint(self, n):
         nm = n["name"]
-        tg = self._targets(n, ("offT", "offR"))
+        tg = self._targets(n, ("offT", "offR", "rp"))
         a = [self.inp(nm, "constraintParentInverseMatrix", 16), self.inp(nm, "constraintRotatePivot", 3),
              self.inp(nm, "constraintRotateTranslate", 3), self.inp(nm, "constraintJointOrient", 3),
              self.inp(nm, "constraintRotateOrder", 1), self.inp(nm, "restTranslate", 3), self.inp(nm, "restRotate", 3),
@@ -976,8 +979,13 @@ class Compiler:
     def c_scaleConstraint(self, n):
         nm = n["name"]
         tg = self._targets(n)
+        # constraintScaleCompensate (wired from the joint's segmentScaleCompensate): Maya multiplies the result by
+        # the constrained joint's inverseScale so the joint's own SSC does not cancel the target's scale
+        owner = next((c[0] for c in self.data["connections"] if c[3] == nm and c[4] == "constraintScaleCompensate"), None)
+        isc = self.inp(owner, "inverseScale", 3, [1, 1, 1]) if owner else self.const([1.0, 1.0, 1.0])
         a = [self.inp(nm, "constraintParentInverseMatrix", 16), self.inp(nm, "offset", 3, [1, 1, 1]),
-             self.inp(nm, "restScale", 3, [1, 1, 1]), self.oslot(nm, "constraintScale", 3), len(tg)]
+             self.inp(nm, "restScale", 3, [1, 1, 1]), self.oslot(nm, "constraintScale", 3),
+             self.inp(nm, "constraintScaleCompensate", 1, 0.0), isc, len(tg)]
         for r in tg:
             a += r
         self.prog.emit("SCALECON", a)
@@ -1200,6 +1208,13 @@ class Compiler:
             self.prog.emit("SKIN", a)
         self._deformer(n, emit)
 
+    def _chan_slot(self, node, attr):
+        """V slot of a scalar channel; translate/rotate/scale X/Y/Z live inside their vector."""
+        vec = {"translate": "translate", "rotate": "rotate", "scale": "scale"}.get(attr[:-1])
+        if vec and attr[-1] in "XYZ":
+            return self.inp(node, vec, 3) + "XYZ".index(attr[-1])
+        return self.inp(node, attr, 1)
+
     def c_blendShape(self, n):
         d = n["data"]
 
@@ -1215,6 +1230,25 @@ class Compiler:
             for t in tg:
                 if t.get("live"):
                     gt = self.ginp(nm, t["live"])
+                    tab = d.get("table_" + t["live"])
+                    if gt is not None and tab and tab.get("grid"):    # two interacting controls: 2D grid
+                        c1, a1, lo1, hi1, c2, a2, lo2, hi2, ns, key = tab["grid"]
+                        go = self.prog.galloc(gt[1]["n"])
+                        self.prog.emit("GEOGRID", [gt[0], go, gt[1]["n"], self._chan_slot(c1, a1), self.prog.dput([lo1]),
+                                                   self.prog.dput([hi1]), self._chan_slot(c2, a2), self.prog.dput([lo2]),
+                                                   self.prog.dput([hi2]), ns, self.prog.dput(self.blob[key].astype(float).reshape(-1))])
+                        gt = (go, gt[1])
+                        tab = None
+                    if gt is not None and tab:        # sampled live geometry: base + per-control tables
+                        go = self.prog.galloc(gt[1]["n"])
+                        args = [gt[0], go, gt[1]["n"], len(tab["drivers"])]
+                        for ctrl, attr, lo, hi, ns, key in tab["drivers"]:
+                            vec = {"translate": "translate", "rotate": "rotate", "scale": "scale"}.get(attr[:-1])
+                            vs = (self.inp(ctrl, vec, 3) + "XYZ".index(attr[-1])) if vec and attr[-1] in "XYZ" else self.inp(ctrl, attr, 1)
+                            args += [vs, self.prog.dput([lo]), self.prog.dput([hi]), ns,
+                                     self.prog.dput(self.blob[key].astype(float).reshape(-1))]
+                        self.prog.emit("GEOTABLE", args)
+                        gt = (go, gt[1])
                     if gt is not None and gt[1]["n"] == desc["n"]:
                         self.prog.emit("BSLIVE", [off, out, gt[0], desc["n"], self.inp(nm, t["weight"], 1), env])
         self._deformer(n, emit)
@@ -1276,6 +1310,96 @@ class Compiler:
                                    div[0], div[1], div[2], int(self.ival(nm, "local")),
                                    int(self.ival(nm, "localInfluenceS", 2)), int(self.ival(nm, "localInfluenceT", 2)),
                                    int(self.ival(nm, "localInfluenceU", 2)), wo, mo, nm_])
+        self._deformer(n, emit)
+
+    def c_wire(self, n):
+        """Maya wire: each point follows deformedWire - baseWire at its closest parameter on the base wire,
+        times its weight and a dropoff falloff; scale[i] bulges around the wire. Several wires add up."""
+        nm0 = n["name"]
+        wires = []
+        for i in range(8):
+            if not (self._has(nm0, "baseWire[%d]" % i) or (nm0, "baseWire[%d]" % i, -1) in self.incoming):
+                continue
+            b = self.ginp(nm0, "baseWire[%d]" % i, world_space=True)
+            dfm = self.ginp(nm0, "deformedWire[%d]" % i, world_space=True)
+            if b is None or dfm is None:
+                continue
+            wires.append((b, dfm, i))
+        if not wires:
+            self.warnings.append("wire %s: no wire curves" % nm0)
+
+        def emit(nm, gi, off, out, desc):
+            wo, mo, nm_ = self._w(n, gi)
+            gm = self.gmatrix_in(nm, "input[%d].inputGeometry" % gi) or self.ident
+            args = [off, out, desc["n"], self.inp(nm, "envelope", 1, 1.0), gm, wo, mo, nm_, len(wires)]
+            for b, dfm, i in wires:
+                args += [b[0], dfm[0], self.geo_topo(b[1]), self.geo_topo(dfm[1]),
+                         self.inp(nm, "dropoffDistance[%d]" % i, 1, 1.0), self.inp(nm, "scale[%d]" % i, 1, 1.0)]
+            self.prog.emit("WIRE", args)
+        self._deformer(n, emit)
+
+    def c_shrinkWrap(self, n):
+        """Closest point on the target mesh plus offset along its normal. Maya also smooths the target and
+        preserves the shape; here the target cage is used as is."""
+        nm0 = n["name"]
+        tg = self.ginp(nm0, "targetGeom", world_space=True)
+        tris = None
+        if tg is not None:
+            tk = tg[1].get("tris")
+            tris = self.blob[tk].astype(np.int64).reshape(-1) if isinstance(tk, str) else None
+            src = self.incoming.get((nm0, "targetGeom", -1), (None,))[0]
+            topo = tg[1] if isinstance(tg[1].get("polyCounts"), str) else None
+            for dm in self.data.get("display", []):
+                if dm["name"] == src or dm.get("node") == src:
+                    if dm["geo"]["n"] == tg[1]["n"]:
+                        if tris is None and isinstance(dm["geo"].get("tris"), str):
+                            tris = self.blob[dm["geo"]["tris"]].astype(np.int64).reshape(-1)
+                        if topo is None and isinstance(dm["geo"].get("polyCounts"), str):
+                            topo = dm["geo"]
+                    break
+            lev = int(self.ival(nm0, "targetSmoothLevel", 0)) if os.environ.get("RITMO_SW_SMOOTH", "1") != "0" else 0
+            if lev > 0 and topo is not None:
+                # Maya smooths the target (Catmull-Clark) before projecting: constant matrix, applied every frame
+                from .subdiv import subdivide
+                M, tris, ns = subdivide(self.blob[topo["polyCounts"]].tolist(), self.blob[topo["polyVerts"]].tolist(),
+                                        tg[1]["n"], min(lev, 3))
+                so = self.prog.galloc(ns)
+                self.prog.emit("SPMV", [tg[0], so, ns, self.prog.iput(M.indptr), self.prog.iput(M.indices),
+                                        self.prog.dput(M.data)])
+                tg = (so, dict(tg[1], n=ns))
+        if tg is None or tris is None:
+            self.warnings.append("shrinkWrap %s: no target mesh, geometry passes through" % nm0)
+
+        def emit(nm, gi, off, out, desc):
+            if tg is None or tris is None:
+                self.prog.emit("GEOCOPY", [off, out, desc["n"]])
+                return
+            wo, mo, nm_ = self._w(n, gi)
+            gm = self.gmatrix_in(nm, "input[%d].inputGeometry" % gi) or self.ident
+            # topology of the wrapped geometry (vertex-normal projection): from the mesh its output feeds
+            itris = None
+            dd = n["data"]
+            if isinstance(dd.get("tri%d" % gi), str):
+                itris = self.blob[dd["tri%d" % gi]]
+            elif isinstance(desc.get("tris"), str):
+                itris = self.blob[desc["tris"]]
+            else:
+                dst = [c[3] for c in self.data["connections"] if c[0] == nm and c[1] == "outputGeometry[%d]" % gi]
+                for dm in self.data.get("display", []):
+                    if (dm["name"] in dst or dm.get("node") in dst) and dm["geo"]["n"] == desc["n"] \
+                            and isinstance(dm["geo"].get("tris"), str):
+                        itris = self.blob[dm["geo"]["tris"]]
+                        break
+            itris = np.zeros(0, np.int64) if itris is None else itris.astype(np.int64).reshape(-1)
+            self.prog.emit("SHRINKWRAP", [off, out, desc["n"], self.inp(nm, "envelope", 1, 1.0), gm, wo, mo, nm_,
+                                          tg[0], tg[1]["n"], self.prog.iput(tris), len(tris) // 3,
+                                          self.inp(nm, "offset", 1, 0.0), self.inp(nm, "targetInflation", 1, 0.0),
+                                          int(self.ival(nm, "projection", 4)), int(self.ival(nm, "reverse", 0)),
+                                          int(self.ival(nm, "bidirectional", 0)), int(self.ival(nm, "closestIfNoIntersection", 1)),
+                                          self.prog.iput(itris) if len(itris) else 0, len(itris) // 3,
+                                          self.prog.dput(self.blob[dd["vn%d" % gi]]) if isinstance(dd.get("vn%d" % gi), str) else -1,
+                                          self.prog.dput(self.blob[dd["bp%d" % gi]]) if isinstance(dd.get("bp%d" % gi), str) else -1,
+                                          int(self.ival(nm, "shapePreservationEnable", 0))])
         self._deformer(n, emit)
 
     def c_tweak(self, n):
