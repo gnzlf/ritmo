@@ -114,6 +114,7 @@ class EngineRig:
         self.meshes = []
         for m in self.prog.meshes:
             self.meshes.append({"name": m["name"], "tris": m["tris"], "n": m["n"], "dynamic": True,
+                                "visible": m.get("visible", True),
                                 "color": [0.62, 0.64, 0.68], "src": m, "shading": m.get("shading"),
                                 "base_dir": os.path.dirname(os.path.abspath(path))})
         self.order = list(range(self.prog.nops))

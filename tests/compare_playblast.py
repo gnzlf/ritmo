@@ -1,4 +1,4 @@
-"""python tests/compare_playblast.py shot.ma rig.rrig.json out_dir [width height]
+"""python tests/compare_playblast.py shot.ma rig.rrig.json out_dir [width height]   (rig is unused: the shot's references are exported)
 Maya playblast (GUI Maya, shot camera) vs Ritmo playblast of the same shot -> side-by-side MP4."""
 import os, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -30,10 +30,8 @@ os.environ["RITMO_NO_UPDATE_CHECK"] = "1"
 
 def run():
     t1 = time.time()
-    w.load_rig(rig)
-    w.import_animation_dialog(res["anim"])
-    if res.get("cameras"):
-        w.import_camera_dialog(res["cameras"])
+    # open the shot exactly like File > Open does (rigs, animation, sets, props, shot camera)
+    w.import_maya_shot(shot)
     compare.ritmo_playblast(w, out, res["start"], res["end"], W, H, cam)
     print("ritmo playblast (%.0fs)" % (time.time() - t1))
     mp4 = compare.side_by_side(out, res["start"], res["fps"], os.path.join(out, "maya_vs_ritmo.mp4"))

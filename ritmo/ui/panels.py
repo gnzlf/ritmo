@@ -221,53 +221,242 @@ class ChannelBox(QtWidgets.QTableWidget):
 
 
 # ============================================================================ outliner
-class Outliner(QtWidgets.QTreeWidget):
+class _OutlinerDelegate(QtWidgets.QStyledItemDelegate):
+    """Maya outliner look: type icon, grey namespace prefix, node name in its Maya outliner colour."""
+    def paint(self, p, opt, idx):
+        p.save()
+        r = opt.rect
+        sel = opt.state & QtWidgets.QStyle.State_Selected
+        if sel:
+            p.fillRect(r, QtGui.QColor(82, 133, 166))
+        elif opt.state & QtWidgets.QStyle.State_MouseOver:
+            p.fillRect(r, QtGui.QColor(70, 70, 70))
+        kind = idx.data(KIND_ROLE) or "group"
+        ico = OUTLINER_ICONS.get(kind)
+        x = r.x() + 2
+        if ico is not None:
+            p.drawPixmap(x, r.y() + (r.height() - 16) // 2, ico)
+        x += 20
+        ns = idx.data(NS_ROLE) or ""
+        owner = self.parent().parent() if self.parent() is not None else None
+        if not getattr(getattr(owner, "show_ns", None), "isChecked", lambda: False)():
+            ns = ""
+        name = idx.data(QtCore.Qt.DisplayRole) or ""
+        col = idx.data(QtCore.Qt.ForegroundRole)
+        hidden = idx.data(HIDDEN_ROLE)
+        fm = opt.fontMetrics
+        y = r.y() + (r.height() + fm.ascent() - fm.descent()) // 2
+        if ns:
+            p.setPen(QtGui.QColor(125, 125, 125) if not sel else QtGui.QColor(220, 230, 240))
+            p.drawText(x, y, ns + ":")
+            x += fm.horizontalAdvance(ns + ":")
+        c = col.color() if isinstance(col, QtGui.QBrush) else (col if isinstance(col, QtGui.QColor) else QtGui.QColor(200, 200, 200))
+        if hidden and not sel:
+            c = QtGui.QColor(c.red() // 2 + 40, c.green() // 2 + 40, c.blue() // 2 + 40)
+        p.setPen(QtGui.QColor(255, 255, 255) if sel else c)
+        p.drawText(x, y, name)
+        p.restore()
+
+    def sizeHint(self, opt, idx):
+        s = super().sizeHint(opt, idx)
+        return QtCore.QSize(s.width() + 40, 20)
+
+
+def _outliner_icon(kind):
+    pm = QtGui.QPixmap(16, 16)
+    pm.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    if kind == "joint":
+        p.setPen(QtGui.QPen(QtGui.QColor(210, 210, 210), 1.3)); p.setBrush(QtCore.Qt.NoBrush)
+        p.drawEllipse(QtCore.QPointF(5, 11), 3, 3); p.drawLine(QtCore.QPointF(7, 9), QtCore.QPointF(13, 3))
+        p.drawEllipse(QtCore.QPointF(13, 3), 1.6, 1.6)
+    elif kind == "control":
+        p.setPen(QtGui.QPen(QtGui.QColor(70, 170, 255), 1.6)); p.setBrush(QtCore.Qt.NoBrush)
+        path = QtGui.QPainterPath(QtCore.QPointF(2, 11)); path.cubicTo(5, 1, 11, 15, 14, 5); p.drawPath(path)
+    elif kind == "curve":
+        p.setPen(QtGui.QPen(QtGui.QColor(150, 150, 150), 1.4)); p.setBrush(QtCore.Qt.NoBrush)
+        path = QtGui.QPainterPath(QtCore.QPointF(2, 11)); path.cubicTo(5, 1, 11, 15, 14, 5); p.drawPath(path)
+    elif kind == "mesh":
+        p.setPen(QtGui.QPen(QtGui.QColor(40, 40, 40), 1)); p.setBrush(QtGui.QColor(90, 170, 220))
+        p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(8, 2), QtCore.QPointF(14, 6), QtCore.QPointF(14, 12),
+                                       QtCore.QPointF(8, 15), QtCore.QPointF(2, 12), QtCore.QPointF(2, 6)]))
+    elif kind == "surface":
+        p.setPen(QtGui.QPen(QtGui.QColor(120, 200, 160), 1.4)); p.setBrush(QtCore.Qt.NoBrush)
+        p.drawRect(QtCore.QRectF(3, 4, 10, 8)); p.drawLine(QtCore.QPointF(3, 8), QtCore.QPointF(13, 8))
+    elif kind == "ik":
+        p.setPen(QtGui.QPen(QtGui.QColor(230, 190, 80), 1.4))
+        p.drawLine(QtCore.QPointF(3, 13), QtCore.QPointF(8, 4)); p.drawLine(QtCore.QPointF(8, 4), QtCore.QPointF(13, 13))
+    elif kind == "locator":
+        p.setPen(QtGui.QPen(QtGui.QColor(210, 210, 210), 1.3))
+        p.drawLine(QtCore.QPointF(8, 2), QtCore.QPointF(8, 14)); p.drawLine(QtCore.QPointF(2, 8), QtCore.QPointF(14, 8))
+    elif kind == "constraint":
+        p.setPen(QtGui.QPen(QtGui.QColor(200, 120, 220), 1.4)); p.setBrush(QtCore.Qt.NoBrush)
+        p.drawEllipse(QtCore.QPointF(6, 8), 3.5, 3.5); p.drawEllipse(QtCore.QPointF(10, 8), 3.5, 3.5)
+    elif kind == "rig":
+        p.setPen(QtCore.Qt.NoPen); p.setBrush(QtGui.QColor(230, 160, 70))
+        p.drawEllipse(QtCore.QPointF(8, 4.5), 2.8, 2.8); p.drawRoundedRect(QtCore.QRectF(4, 8, 8, 7), 2, 2)
+    else:     # group / plain transform
+        p.setPen(QtGui.QPen(QtGui.QColor(185, 185, 185), 1.2)); p.setBrush(QtCore.Qt.NoBrush)
+        p.drawRect(QtCore.QRectF(2.5, 4.5, 11, 8)); p.drawLine(QtCore.QPointF(2.5, 6.5), QtCore.QPointF(13.5, 6.5))
+    p.end()
+    return pm
+
+
+KIND_ROLE = QtCore.Qt.UserRole + 1
+NS_ROLE = QtCore.Qt.UserRole + 2
+HIDDEN_ROLE = QtCore.Qt.UserRole + 3
+OUTLINER_ICONS = {}
+
+
+class Outliner(QtWidgets.QWidget):
+    """Maya-like outliner: the rig's full DAG (groups, joints, controls, meshes) with Maya's outliner text
+    colours, type icons and a filter field. Selecting a control selects it in the scene."""
     def __init__(self, app):
         super().__init__()
         self.app = app
-        self.setHeaderHidden(True)
-        self.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
-        self.itemSelectionChanged.connect(self._sel)
+        if not OUTLINER_ICONS:
+            for k in ("joint", "control", "curve", "mesh", "surface", "ik", "locator", "constraint", "rig", "group"):
+                OUTLINER_ICONS[k] = _outliner_icon(k)
+        lay = QtWidgets.QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(2)
+        top = QtWidgets.QHBoxLayout(); top.setContentsMargins(2, 2, 2, 0)
+        self.search = QtWidgets.QLineEdit(); self.search.setPlaceholderText("Search…  (e.g. *IK*, Arm_L)")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter)
+        top.addWidget(self.search, 1)
+        self.only_ctrls = QtWidgets.QToolButton(); self.only_ctrls.setText("Ctrl"); self.only_ctrls.setCheckable(True)
+        self.only_ctrls.setToolTip("Show only animation controls")
+        self.only_ctrls.toggled.connect(lambda _: self.rebuild())
+        top.addWidget(self.only_ctrls)
+        self.show_ns = QtWidgets.QToolButton(); self.show_ns.setText("ns:"); self.show_ns.setCheckable(True)
+        self.show_ns.setToolTip("Show namespaces on every node (Maya: Display > Namespaces)")
+        self.show_ns.toggled.connect(lambda _: self.tree.viewport().update())
+        top.addWidget(self.show_ns)
+        lay.addLayout(top)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.tree.setItemDelegate(_OutlinerDelegate(self.tree))
+        self.tree.setMouseTracking(True)
+        self.tree.setIndentation(14)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setStyleSheet("QTreeWidget { background: #2b2b2b; border: none; } QTreeView::branch { background: #2b2b2b; }")
+        self.tree.itemSelectionChanged.connect(self._sel)
+        lay.addWidget(self.tree, 1)
         self._updating = False
         self.items = {}
 
+    # compatibility with code that used the outliner as the tree itself
+    def selectedItems(self):
+        return self.tree.selectedItems()
+
+    def _item(self, name, kind, ns, color, hidden, key):
+        it = QtWidgets.QTreeWidgetItem([name])
+        it.setData(0, KIND_ROLE, kind)
+        it.setData(0, NS_ROLE, ns)
+        it.setData(0, HIDDEN_ROLE, bool(hidden))
+        if color:
+            it.setForeground(0, QtGui.QBrush(QtGui.QColor.fromRgbF(*color[:3])))
+        elif kind == "control":
+            it.setForeground(0, QtGui.QBrush(QtGui.QColor(215, 215, 215)))
+        else:
+            it.setForeground(0, QtGui.QBrush(QtGui.QColor(185, 185, 185)))
+        it.setData(0, QtCore.Qt.UserRole, key)
+        if key is None:
+            it.setFlags(it.flags() & ~QtCore.Qt.ItemIsSelectable)
+        return it
+
     def rebuild(self):
         self._updating = True
-        self.clear()
+        self.tree.clear()
         self.items = {}
+        only = self.only_ctrls.isChecked()
         for ri, inst in enumerate(self.app.scene.rigs):
-            top = QtWidgets.QTreeWidgetItem([inst.namespace])
-            top.setData(0, QtCore.Qt.UserRole, None)
-            self.addTopLevelItem(top)
-            parents = {}
+            ns = inst.namespace
+            top = self._item(ns, "rig", "", None, False, None)
+            self.tree.addTopLevelItem(top)
             rig = inst.rig
-            def ctl_parent(n):
-                p = n.parent
-                while p is not None and not p.is_control:
-                    p = p.parent
-                return p
-            for n in rig.controls:
-                it = QtWidgets.QTreeWidgetItem([n.name])
-                it.setData(0, QtCore.Qt.UserRole, (ri, n.name))
-                self.items[(ri, n.name)] = it
-            for n in rig.controls:
-                p = ctl_parent(n)
-                (self.items[(ri, p.name)] if p is not None and (ri, p.name) in self.items else top).addChild(self.items[(ri, n.name)])
+            ctrl_names = {n.name for n in rig.controls}
+            data = getattr(getattr(rig, "prog", None), "data", None) or {}
+            outl = data.get("outliner")
+            if outl and not only:
+                made = {}
+                for name, par, kind, col, hidden in outl:
+                    key = (ri, name) if name in ctrl_names else None
+                    it = self._item(name, "control" if key else kind, ns, col, hidden, key)
+                    made[name] = it
+                    if key:
+                        self.items[key] = it
+                for name, par, kind, col, hidden in outl:
+                    (made.get(par) or top).addChild(made[name])
+            else:
+                def ctl_parent(n):
+                    p = n.parent
+                    while p is not None and not p.is_control:
+                        p = p.parent
+                    return p
+                cols = {}
+                for row in (outl or []):
+                    if row[3]:
+                        cols[row[0]] = row[3]
+                for n in rig.controls:
+                    self.items[(ri, n.name)] = self._item(n.name, "control", ns, cols.get(n.name), False, (ri, n.name))
+                for n in rig.controls:
+                    p = ctl_parent(n)
+                    (self.items[(ri, p.name)] if p is not None and (ri, p.name) in self.items else top).addChild(self.items[(ri, n.name)])
             top.setExpanded(True)
-        self.expandAll()
+            for i in range(top.childCount()):
+                top.child(i).setExpanded(True)
+        for si, st in enumerate(self.app.scene.sets):
+            it = self._item(st.get("name", "set"), "mesh", "", None, not st.get("visible", True), None)
+            self.tree.addTopLevelItem(it)
+        for ci, cam in enumerate(self.app.scene.cameras):
+            it = self._item(cam["name"], "locator", "", None, False, None)
+            self.tree.addTopLevelItem(it)
         self._updating = False
+        if self.search.text():
+            self._filter(self.search.text())
+        self.sync()
+
+    def _filter(self, text):
+        import fnmatch
+        pat = text.strip()
+        if pat and not any(c in pat for c in "*?"):
+            pat = "*" + pat + "*"
+
+        def walk(it):
+            vis = False
+            for i in range(it.childCount()):
+                vis = walk(it.child(i)) or vis
+            own = (not pat) or fnmatch.fnmatch(it.text(0).lower(), pat.lower())
+            it.setHidden(not (own or vis))
+            if pat and vis:
+                it.setExpanded(True)
+            return own or vis
+        for i in range(self.tree.topLevelItemCount()):
+            walk(self.tree.topLevelItem(i))
 
     def sync(self):
         self._updating = True
         sel = set(self.app.selection)
+        first = None
         for k, it in self.items.items():
-            it.setSelected(k in sel)
+            on = k in sel
+            if on != it.isSelected():
+                it.setSelected(on)
+            if on and first is None:
+                first = it
+        if first is not None:
+            p = first.parent()
+            while p is not None:
+                p.setExpanded(True); p = p.parent()
+            self.tree.scrollToItem(first)
         self._updating = False
 
     def _sel(self):
         if self._updating:
             return
-        res = [it.data(0, QtCore.Qt.UserRole) for it in self.selectedItems() if it.data(0, QtCore.Qt.UserRole)]
+        res = [it.data(0, QtCore.Qt.UserRole) for it in self.tree.selectedItems() if it.data(0, QtCore.Qt.UserRole)]
         self.app.set_selection([tuple(r) for r in res], from_outliner=True)
 
 
@@ -305,19 +494,19 @@ class GraphCanvas(QtWidgets.QWidget):
             c = s.rigs[ri].curves.get(cid)
             if c and c.keys:
                 ch = s.rigs[ri].rig.channels[cid]
-                res.append((ri, cid, c, ch, CURVE_COLORS[i % len(CURVE_COLORS)]))
+                res.append((ri, cid, c, ch, axis_color(cid)))
         return res
 
     def disp(self, ch, v):
         return display_value(ch, v)
 
-    def frame_all(self):
+    def frame_all(self, everything=False):
         cs = self.curves()
         if not cs:
             return
         ts = [k.t for _, _, c, _, _ in cs for k in c.keys]
         vs = [self.disp(ch, k.v) for _, _, c, ch, _ in cs for k in c.keys]
-        if self.sel_keys:
+        if self.sel_keys and not everything:
             ts2, vs2 = [], []
             for ri, cid, c, ch, _ in cs:
                 for i, k in enumerate(c.keys):
@@ -336,9 +525,9 @@ class GraphCanvas(QtWidgets.QWidget):
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
-        p.fillRect(self.rect(), QtGui.QColor(42, 44, 48))
+        p.fillRect(self.rect(), QtGui.QColor(57, 57, 57))
         # grid
-        p.setPen(QtGui.QColor(60, 62, 68))
+        p.setPen(QtGui.QColor(70, 70, 70))
         def nice(span, px):
             raw = span / max(1, px / 60)
             mag = 10 ** math.floor(math.log10(raw)) if raw > 0 else 1
@@ -350,19 +539,20 @@ class GraphCanvas(QtWidgets.QWidget):
         t = math.floor(self.x0 / st) * st
         while t <= self.x1:
             x = self.tx(t)
-            p.setPen(QtGui.QColor(60, 62, 68)); p.drawLine(QtCore.QPointF(x, 0), QtCore.QPointF(x, self.height()))
-            p.setPen(QtGui.QColor(120, 120, 125)); p.drawText(QtCore.QPointF(x + 2, self.height() - 4), "%g" % t)
+            p.setPen(QtGui.QColor(72, 72, 72)); p.drawLine(QtCore.QPointF(x, 0), QtCore.QPointF(x, self.height()))
+            p.setPen(QtGui.QColor(160, 160, 160)); p.drawText(QtCore.QPointF(x + 2, 12), "%g" % t)
             t += st
         sv = nice(self.y1 - self.y0, self.height())
         v = math.floor(self.y0 / sv) * sv
         while v <= self.y1:
             y = self.ty(v)
-            p.setPen(QtGui.QColor(60, 62, 68)); p.drawLine(QtCore.QPointF(0, y), QtCore.QPointF(self.width(), y))
-            p.setPen(QtGui.QColor(120, 120, 125)); p.drawText(QtCore.QPointF(2, y - 2), "%g" % round(v, 6))
+            p.setPen(QtGui.QColor(90, 90, 90) if abs(v) < 1e-9 else QtGui.QColor(72, 72, 72))
+            p.drawLine(QtCore.QPointF(0, y), QtCore.QPointF(self.width(), y))
+            p.setPen(QtGui.QColor(160, 160, 160)); p.drawText(QtCore.QPointF(2, y - 2), "%g" % round(v, 6))
             v += sv
         # current frame
         s = self.app.scene
-        p.setPen(QtGui.QPen(QtGui.QColor(255, 220, 120, 160), 2))
+        p.setPen(QtGui.QPen(QtGui.QColor(220, 60, 60), 1.5))
         p.drawLine(QtCore.QPointF(self.tx(s.frame), 0), QtCore.QPointF(self.tx(s.frame), self.height()))
         # curves
         for ri, cid, c, ch, col in self.curves():
@@ -384,15 +574,15 @@ class GraphCanvas(QtWidgets.QWidget):
                     # tangent handles (drag them to edit the slope; broken tangents are drawn in two colours)
                     for side in ("i", "o"):
                         hx, hy = self.handle_pos(ch, k, side)
-                        col_h = QtGui.QColor(120, 200, 255) if (k.broken and side == "o") else QtGui.QColor(210, 210, 210)
+                        col_h = QtGui.QColor(90, 160, 230) if (k.broken and side == "o") else QtGui.QColor(165, 110, 70)
                         p.setPen(QtGui.QPen(col_h, 1))
                         p.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(hx, hy))
                         p.setBrush(col_h)
                         p.drawEllipse(QtCore.QPointF(hx, hy), 3.5, 3.5)
                         p.setBrush(QtCore.Qt.NoBrush)
                 p.setPen(QtCore.Qt.NoPen)
-                p.setBrush(QtGui.QColor(255, 240, 80) if selected else QtGui.QColor(20, 20, 20))
-                p.drawRect(QtCore.QRectF(x - 3, y - 3, 6, 6))
+                p.setBrush(QtGui.QColor(255, 235, 60) if selected else QtGui.QColor(15, 15, 15))
+                p.drawEllipse(QtCore.QPointF(x, y), 3.2, 3.2)
                 p.setBrush(QtCore.Qt.NoBrush)
         if self.box:
             p.setPen(QtGui.QPen(QtGui.QColor(120, 200, 255), 1, QtCore.Qt.DashLine))
@@ -435,8 +625,18 @@ class GraphCanvas(QtWidgets.QWidget):
 
     def mousePressEvent(self, e):
         self.last = e.position()
+        self.setFocus()
         if e.modifiers() & QtCore.Qt.AltModifier:
             return
+        if e.button() == QtCore.Qt.MiddleButton and getattr(self, "insert_mode", False):
+            self.insert_key(e.position())
+            return
+        if e.button() == QtCore.Qt.LeftButton and e.modifiers() & QtCore.Qt.ControlModifier:
+            hit = self.key_at(e.position())
+            if hit:
+                self.sel_keys.discard(hit)
+                self.ed.update_stats(); self.update()
+                return
         if e.button() == QtCore.Qt.LeftButton:
             h = self.handle_at(e.position())
             if h:
@@ -457,7 +657,8 @@ class GraphCanvas(QtWidgets.QWidget):
                 for ri, cid, i in self.sel_keys:
                     k = s.rigs[ri].curves[cid].keys[i]
                     orig[(ri, cid, i)] = (k.t, k.v)
-                self.drag = {"start": e.position(), "orig": orig, "axis": None}
+                self.drag = {"start": e.position(), "orig": orig, "axis": None,
+                             "scale": bool(getattr(self, "scale_mode", False))}
             else:
                 if not (e.modifiers() & QtCore.Qt.ShiftModifier):
                     self.sel_keys = set()
@@ -512,6 +713,29 @@ class GraphCanvas(QtWidgets.QWidget):
             if self.drag["axis"] == "v": dt = 0
             dt = round(dt)
             touched = set()
+            if self.drag.get("scale"):
+                ts = [o[0] for o in self.drag["orig"].values()]
+                piv_t = min(ts)
+                fx = max(0.05, 1.0 + tot.x() / 200.0) if self.drag["axis"] != "v" else 1.0
+                fy = max(0.05, 1.0 - tot.y() / 200.0) if self.drag["axis"] != "t" else 1.0
+                vm = {}
+                for (ri, cid, i), (t0, v0) in self.drag["orig"].items():
+                    vm.setdefault((ri, cid), []).append(v0)
+                for (ri, cid, i), (t0, v0) in self.drag["orig"].items():
+                    c = s.rigs[ri].curves[cid]
+                    k = c.keys[i]
+                    mv = sum(vm[(ri, cid)]) / len(vm[(ri, cid)])
+                    k.t = round(piv_t + (t0 - piv_t) * fx)
+                    k.v = mv + (v0 - mv) * fy
+                    touched.add((ri, cid))
+                for ri, cid in touched:
+                    c = s.rigs[ri].curves[cid]
+                    c._times = [k.t for k in c.keys]
+                    c.recompute()
+                s.invalidate()
+                self.app.pose_changed(False)
+                self.update()
+                return
             for (ri, cid, i), (t0, v0) in self.drag["orig"].items():
                 c = s.rigs[ri].curves[cid]
                 ch = s.rigs[ri].rig.channels[cid]
@@ -556,6 +780,7 @@ class GraphCanvas(QtWidgets.QWidget):
                     if r.contains(QtCore.QPointF(self.tx(k.t), self.ty(self.disp(ch, k.v)))):
                         self.sel_keys.add((ri, cid, i))
             self.box = None
+        self.ed.update_stats()
         self.update()
 
     def wheelEvent(self, e):
@@ -568,7 +793,23 @@ class GraphCanvas(QtWidgets.QWidget):
         self.update()
 
     def keyPressEvent(self, e):
-        if e.key() == QtCore.Qt.Key_F:
+        if e.modifiers() & QtCore.Qt.ShiftModifier:
+            # Rumba curve editor tangent shortcuts
+            tmap = {QtCore.Qt.Key_A: "auto", QtCore.Qt.Key_S: "spline", QtCore.Qt.Key_C: "clamped",
+                    QtCore.Qt.Key_L: "linear", QtCore.Qt.Key_F: "flat", QtCore.Qt.Key_P: "step"}
+            if e.key() in tmap:
+                self.set_tangent(tmap[e.key()]); return
+            if e.key() == QtCore.Qt.Key_B:
+                self.set_broken(True); return
+            if e.key() == QtCore.Qt.Key_U:
+                self.set_broken(False); return
+        if e.key() == QtCore.Qt.Key_R and not e.isAutoRepeat():
+            self.scale_mode = True
+        if e.key() == QtCore.Qt.Key_I and not e.isAutoRepeat():
+            self.insert_mode = True
+        if e.key() == QtCore.Qt.Key_A:
+            self.frame_all(True)
+        elif e.key() == QtCore.Qt.Key_F:
             self.frame_all()
         elif e.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace):
             self.delete_selected()
@@ -578,6 +819,45 @@ class GraphCanvas(QtWidgets.QWidget):
             self.set_broken(False)
         else:
             super().keyPressEvent(e)
+
+    def keyReleaseEvent(self, e):
+        if e.key() == QtCore.Qt.Key_R and not e.isAutoRepeat():
+            self.scale_mode = False
+        if e.key() == QtCore.Qt.Key_I and not e.isAutoRepeat():
+            self.insert_mode = False
+        super().keyReleaseEvent(e)
+
+    def insert_key(self, pos):
+        """Maya 'I + MMB': key on the visible curve closest to the cursor, at the cursor frame, on the curve."""
+        t = round(self.ft(pos.x()))
+        best, bd = None, 1e9
+        for ri, cid, c, ch, col in self.curves():
+            d = abs(self.ty(self.disp(ch, c.evaluate(t))) - pos.y())
+            if d < bd:
+                best, bd = (ri, cid, c), d
+        if best is None:
+            return
+        ri, cid, c = best
+        self.app.scene.checkpoint()
+        c.set_key(t, c.evaluate(t))
+        self.sel_keys = {(ri, cid, [k.t for k in c.keys].index(t))}
+        self.app.scene.invalidate()
+        self.app.pose_changed(True)
+        self.update()
+
+    def contextMenuEvent(self, e):
+        m = QtWidgets.QMenu(self)
+        for name in ("auto", "spline", "clamped", "linear", "flat", "step"):
+            m.addAction("Tangents: " + name, lambda n=name: self.set_tangent(n))
+        m.addSeparator()
+        m.addAction("Break tangents\tB", lambda: self.set_broken(True))
+        m.addAction("Unify tangents\tU", lambda: self.set_broken(False))
+        m.addSeparator()
+        m.addAction("Frame all\tA", lambda: self.frame_all(True))
+        m.addAction("Frame selection\tF", self.frame_all)
+        m.addSeparator()
+        m.addAction("Delete keys\tDel", self.delete_selected)
+        m.exec(e.globalPos())
 
     def delete_selected(self):
         s = self.app.scene
@@ -631,36 +911,82 @@ class GraphCanvas(QtWidgets.QWidget):
         self.update()
 
 
+def axis_color(cid):
+    """Maya graph editor colours: X red, Y green, Z blue; other attributes keep a stable colour."""
+    attr = cid.split(".", 1)[-1]
+    if attr and attr[-1] in "XYZ" and attr[:-1] in ("translate", "rotate", "scale"):
+        return {"X": QtGui.QColor(230, 75, 75), "Y": QtGui.QColor(95, 215, 95), "Z": QtGui.QColor(85, 135, 250)}[attr[-1]]
+    h = sum(ord(c) for c in attr) % len(CURVE_COLORS)
+    return [QtGui.QColor(240, 200, 80), QtGui.QColor(210, 130, 240), QtGui.QColor(80, 215, 215),
+            QtGui.QColor(240, 150, 90), QtGui.QColor(170, 220, 120), QtGui.QColor(230, 120, 170)][h]
+
+
+GE_STYLE = """
+QWidget#geBar { background: #444444; }
+QWidget#geBar QToolButton { color: #dddddd; border: 1px solid transparent; padding: 1px 4px; background: transparent; }
+QWidget#geBar QToolButton:hover { border: 1px solid #777; }
+QWidget#geBar QLineEdit { background: #2b2b2b; color: #e0e0e0; border: 1px solid #222; max-width: 70px; }
+QWidget#geBar QLabel { color: #bbbbbb; }
+QTreeWidget#geTree { background: #2b2b2b; border: none; color: #d0d0d0; }
+"""
+
+
 class GraphEditor(QtWidgets.QWidget):
+    """Maya-like graph editor: outliner of the selected controls with their animated channels on the left
+    (X red / Y green / Z blue), tool bar with key stats (frame / value) and tangent types on top.
+    Canvas: LMB select / box (Shift toggle, Ctrl remove), MMB drag moves selected keys (Shift constrains),
+    Alt+MMB pan, Alt+RMB zoom, wheel zoom, F frame selection, A frame all, hold I + MMB click inserts a key,
+    right click for tangents / delete."""
     def __init__(self, app):
         super().__init__()
         self.app = app
-        lay = QtWidgets.QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        left = QtWidgets.QVBoxLayout()
-        self.list = QtWidgets.QListWidget()
-        self.list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
-        self.list.itemSelectionChanged.connect(lambda: self.canvas.update())
-        self.list.setMaximumWidth(230)
-        left.addWidget(self.list)
-        bar = QtWidgets.QHBoxLayout()
-        for name in ("auto", "spline", "linear", "flat", "step"):
-            b = QtWidgets.QPushButton(name)
-            b.setToolTip("Set %s tangents on selected keys" % name)
-            b.clicked.connect(lambda _=None, n=name: self.canvas.set_tangent(n))
-            bar.addWidget(b)
-        left.addLayout(bar)
-        bar2 = QtWidgets.QHBoxLayout()
-        for name, tip, fn in (("break", "Break tangents (in / out independent) - B", lambda: self.canvas.set_broken(True)),
-                              ("unify", "Unify tangents - U", lambda: self.canvas.set_broken(False))):
-            b = QtWidgets.QPushButton(name); b.setToolTip(tip); b.clicked.connect(fn)
-            bar2.addWidget(b)
-        left.addLayout(bar2)
-        w = QtWidgets.QWidget(); w.setLayout(left); w.setMaximumWidth(260)
-        lay.addWidget(w)
+        self.setStyleSheet(GE_STYLE)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0); outer.setSpacing(0)
+        bar = QtWidgets.QWidget(); bar.setObjectName("geBar")
+        bl = QtWidgets.QHBoxLayout(bar); bl.setContentsMargins(4, 2, 4, 2); bl.setSpacing(2)
+        bl.addWidget(QtWidgets.QLabel("Stats"))
+        self.f_edit = QtWidgets.QLineEdit(); self.f_edit.setPlaceholderText("frame"); self.f_edit.setToolTip("Frame of the selected keys")
+        self.v_edit = QtWidgets.QLineEdit(); self.v_edit.setPlaceholderText("value"); self.v_edit.setToolTip("Value of the selected keys")
+        self.f_edit.returnPressed.connect(lambda: self._apply_stats("t"))
+        self.v_edit.returnPressed.connect(lambda: self._apply_stats("v"))
+        bl.addWidget(self.f_edit); bl.addWidget(self.v_edit)
+        bl.addSpacing(10)
+
+        def tb(text, tip, fn):
+            b = QtWidgets.QToolButton(); b.setText(text); b.setToolTip(tip); b.clicked.connect(fn)
+            b.setFocusPolicy(QtCore.Qt.NoFocus); bl.addWidget(b)
+            return b
+        tb("Frame all", "Frame all curves (A)", lambda: self.canvas.frame_all(True))
+        tb("Frame sel", "Frame selected keys (F)", lambda: self.canvas.frame_all())
+        bl.addSpacing(10)
+        for name, label in (("auto", "Auto"), ("spline", "Spline"), ("clamped", "Clamped"), ("linear", "Linear"),
+                            ("flat", "Flat"), ("step", "Stepped")):
+            tb(label, "%s tangents on selected keys" % label, lambda _=None, n=name: self.canvas.set_tangent(n))
+        bl.addSpacing(10)
+        tb("Break", "Break tangents (B)", lambda: self.canvas.set_broken(True))
+        tb("Unify", "Unify tangents (U)", lambda: self.canvas.set_broken(False))
+        bl.addStretch(1)
+        outer.addWidget(bar)
+        split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.tree = QtWidgets.QTreeWidget(); self.tree.setObjectName("geTree")
+        self.tree.setHeaderHidden(True)
+        self.tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.tree.itemSelectionChanged.connect(self._tree_sel)
+        self.tree.setIndentation(12)
+        split.addWidget(self.tree)
         self.canvas = GraphCanvas(self)
-        lay.addWidget(self.canvas, 1)
+        split.addWidget(self.canvas)
+        split.setStretchFactor(1, 1)
+        split.setSizes([210, 900])
+        outer.addWidget(split, 1)
         self.cids = []
+        self._shown = None
+
+    # compatibility: old code / tests used .list
+    @property
+    def list(self):
+        return self.tree
 
     def refresh(self):
         s = self.app.scene
@@ -672,15 +998,84 @@ class GraphEditor(QtWidgets.QWidget):
                     cids.append((ri, cid))
         if cids != self.cids:
             self.cids = cids
-            self.list.clear()
+            self.tree.blockSignals(True)
+            self.tree.clear()
+            objs = {}
             for ri, cid in cids:
-                self.list.addItem(cid)
+                node, attr = cid.split(".", 1)
+                key = (ri, node)
+                if key not in objs:
+                    it = QtWidgets.QTreeWidgetItem([node])
+                    it.setForeground(0, QtGui.QBrush(QtGui.QColor(225, 225, 225)))
+                    it.setData(0, QtCore.Qt.UserRole, None)
+                    self.tree.addTopLevelItem(it)
+                    objs[key] = it
+                ch = QtWidgets.QTreeWidgetItem([attr])
+                ch.setForeground(0, QtGui.QBrush(axis_color(cid)))
+                ch.setData(0, QtCore.Qt.UserRole, (ri, cid))
+                objs[key].addChild(ch)
+            self.tree.expandAll()
+            self.tree.blockSignals(False)
+            self._shown = None
             self.canvas.sel_keys = set()
-            self.canvas.frame_all()
+            self.canvas.frame_all(True)
+        self.update_stats()
+        self.canvas.update()
+
+    def _tree_sel(self):
+        picked = []
+        for it in self.tree.selectedItems():
+            d = it.data(0, QtCore.Qt.UserRole)
+            if d is None:                      # object row: all its channels
+                for i in range(it.childCount()):
+                    picked.append(tuple(it.child(i).data(0, QtCore.Qt.UserRole)))
+            else:
+                picked.append(tuple(d))
+        self._shown = list(dict.fromkeys(picked)) or None
         self.canvas.update()
 
     def visible_cids(self):
-        rows = [self.list.row(i) for i in self.list.selectedItems()]
-        if rows:
-            return [self.cids[r] for r in sorted(rows)]
+        if self._shown:
+            return [c for c in self.cids if c in self._shown]
         return self.cids
+
+    def update_stats(self):
+        s = self.app.scene
+        ts, vs = set(), set()
+        for ri, cid, i in self.canvas.sel_keys:
+            c = s.rigs[ri].curves.get(cid)
+            if c is None or i >= len(c.keys):
+                continue
+            ch = s.rigs[ri].rig.channels[cid]
+            ts.add(round(c.keys[i].t, 3)); vs.add(round(display_value(ch, c.keys[i].v), 4))
+        for edit, vals in ((self.f_edit, ts), (self.v_edit, vs)):
+            if not edit.hasFocus():
+                edit.setText("" if not vals else ("%g" % next(iter(vals)) if len(vals) == 1 else "-"))
+
+    def _apply_stats(self, what):
+        s = self.app.scene
+        txt = (self.f_edit if what == "t" else self.v_edit).text().strip()
+        try:
+            val = float(txt)
+        except ValueError:
+            return
+        if not self.canvas.sel_keys:
+            return
+        s.checkpoint()
+        touched = set()
+        newsel = set()
+        for ri, cid, i in self.canvas.sel_keys:
+            c = s.rigs[ri].curves[cid]
+            k = c.keys[i]
+            ch = s.rigs[ri].rig.channels[cid]
+            if what == "t":
+                k.t = val
+            else:
+                k.v = math.radians(val) if ch.kind == "angle" else val
+            touched.add((ri, cid)); newsel.add((ri, cid, k))
+        for ri, cid in touched:
+            c = s.rigs[ri].curves[cid]; c._sync(); c.recompute()
+        self.canvas.sel_keys = {(ri, cid, s.rigs[ri].curves[cid].keys.index(k)) for ri, cid, k in newsel}
+        s.invalidate()
+        self.app.pose_changed(True)
+        self.canvas.update()

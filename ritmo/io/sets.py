@@ -8,6 +8,23 @@ import numpy as np
 SET_FILTER = "Sets and props (*.fbx *.abc *.usd *.usda *.usdc *.usdz)"
 
 
+def _apply_materials(meshes, side):
+    """Alembic exported from a Maya shot: colours / textures from the sidecar written next to it."""
+    if not os.path.exists(side):
+        return
+    import json
+    with open(side) as f:
+        mm = json.load(f)
+    for m in meshes:
+        mats = []
+        for mat in m["materials"]:
+            info = mm["sets"].get(mat["name"].split(":")[-1])
+            if info is None and mat["name"] == "default":
+                info = mm["meshes"].get(m["name"].split(":")[-1])
+            mats.append(dict(mat, color=info["color"], texture=info["texture"]) if info else mat)
+        m["materials"] = mats
+
+
 def load(path):
     """(meshes, cameras) in Maya units. Meshes carry a stable 'path' used to key overrides."""
     ext = os.path.splitext(path)[1].lower()
@@ -17,7 +34,9 @@ def load(path):
     if ext == ".abc":
         from .abc_scene import Scene
         sc = Scene(path)
-        return sc.meshes(None), sc.cameras()
+        meshes = sc.meshes(None)
+        _apply_materials(meshes, path + ".materials.json")
+        return meshes, sc.cameras()
     if ext in (".usd", ".usda", ".usdc", ".usdz"):
         from . import usd
         return usd.load(path)

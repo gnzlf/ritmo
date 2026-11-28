@@ -18,6 +18,9 @@ flat in float vPid;
 uniform vec4 color;
 uniform sampler2D diffTex;
 uniform int useTex;
+uniform float texGain;
+uniform float mayaGain;
+uniform float mayaLift;
 uniform vec2 tileOff;
 uniform vec3 eye;
 uniform int pickMode;
@@ -70,7 +73,7 @@ void main(){
   }
   if(pickMode == 3 || pickMode == 4){ frag = vec4(1.0); return; }   // 3 depth only, 4 white silhouette
   vec3 albedo = color.rgb;
-  if(useTex == 1) albedo = texture(diffTex, vUV - tileOff).rgb;
+  if(useTex == 1) albedo = texture(diffTex, vUV - tileOff).rgb * texGain;
   vec3 base = pow(albedo, vec3(2.2));
   vec3 c;
   if(lit == 1){
@@ -87,6 +90,9 @@ void main(){
         + vec3(spec * sh) + vec3(0.2) * rim * ao * 0.5;
     c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);   // ACES filmic
     c = pow(c, vec3(1.0 / 2.2));
+  } else if(lit == 2){
+    // Maya viewport "default lighting": one directional light from the camera, no tone mapping
+    c = clamp(albedo * mayaGain * max(dot(n, v), 0.0) + vec3(mayaLift), 0.0, 1.0);
   } else {
     float d = max(dot(n, normalize(vec3(0.4, 0.8, 0.5))), 0.0) * 0.75 + 0.25 * max(dot(n, v), 0.0);
     c = albedo * (0.25 + d) + vec3(pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.35);

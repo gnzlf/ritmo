@@ -331,3 +331,43 @@ class AudioPlayer:
     def stop(self):
         if self.ok:
             self.player.pause()
+
+
+class DisplayLayers(QtWidgets.QTreeWidget):
+    """Maya display layer editor: the shot's display layers with a V (visible) toggle.
+    Hidden layers hide their members (and children) in the sets / props of the shot."""
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.setHeaderLabels(["V", "Layer"])
+        self.setRootIsDecorated(False)
+        self.setColumnWidth(0, 28)
+        self.itemChanged.connect(self._changed)
+        self._updating = False
+
+    def _layers(self):
+        out = {}
+        for st in self.app.scene.sets:
+            for name, lay in (st.get("layers") or {}).items():
+                out.setdefault(name, lay.get("visible", True))
+        return out
+
+    def rebuild(self):
+        self._updating = True
+        self.clear()
+        for name, vis in sorted(self._layers().items()):
+            it = QtWidgets.QTreeWidgetItem(["", name])
+            it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
+            it.setCheckState(0, QtCore.Qt.Checked if vis else QtCore.Qt.Unchecked)
+            self.addTopLevelItem(it)
+        self._updating = False
+
+    def _changed(self, it, col):
+        if self._updating or col != 0:
+            return
+        on = it.checkState(0) == QtCore.Qt.Checked
+        for st in self.app.scene.sets:
+            lay = (st.get("layers") or {}).get(it.text(1))
+            if lay is not None:
+                lay["visible"] = on
+        self.app.viewport.update()

@@ -36,7 +36,8 @@ QStatusBar { background:#232428; }
 """
 
 TR = {"tx": ("translate", 0), "ty": ("translate", 1), "tz": ("translate", 2),
-      "rx": ("rotate", 0), "ry": ("rotate", 1), "rz": ("rotate", 2)}
+      "rx": ("rotate", 0), "ry": ("rotate", 1), "rz": ("rotate", 2),
+      "sx": ("scale", 0), "sy": ("scale", 1), "sz": ("scale", 2)}
 
 
 class _Bridge(QtCore.QObject):
@@ -55,11 +56,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._chan_cache = {}
 
         self.viewport = Viewport(self)
+        from .viewpanel import ViewportPanel
+        self.vpanel = ViewportPanel(self, self.viewport)
         central = QtWidgets.QWidget()
         self._central_lay = QtWidgets.QVBoxLayout(central)
         self._central_lay.setContentsMargins(0, 0, 0, 0)
         self._central_lay.setSpacing(0)
-        self._central_lay.addWidget(self.viewport, 1)
+        self._central_lay.addWidget(self.vpanel, 1)
         self.setCentralWidget(central)
         self.viewport.poseEdited.connect(self.pose_changed)
 
@@ -73,7 +76,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._dock("Channels", self.channelbox, QtCore.Qt.RightDockWidgetArea)
         self.layers_panel = LayerPanel(self)
         self.poselib = PoseLibrary(self)
-        self._dock("Layers", self.layers_panel, QtCore.Qt.RightDockWidgetArea)
+        anim_layers_dock = self._dock("Layers", self.layers_panel, QtCore.Qt.RightDockWidgetArea)
+        self.layer_editor = extras.DisplayLayers(self)
+        dl_dock = self._dock("Display Layers", self.layer_editor, QtCore.Qt.RightDockWidgetArea)
+        self.tabifyDockWidget(anim_layers_dock, dl_dock)
+        anim_layers_dock.raise_()
         lib_dock = self._dock("Pose Library", self.poselib, QtCore.Qt.LeftDockWidgetArea)
         self.tabifyDockWidget(ctrl_dock, lib_dock)
         self.picker = PickerPanel(self)
@@ -152,29 +159,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_toolbar(self):
         tb = self.addToolBar("Tools")
         tb.setObjectName("Tools")
-        grp = QtGui.QActionGroup(self)
-        self.tool_actions = {}
-        for name, key in (("select", "Q"), ("translate", "W"), ("rotate", "E")):
-            a = QtGui.QAction(name.capitalize() + " (%s)" % key, self, checkable=True)
-            a.triggered.connect(lambda _=None, n=name: self.set_tool(n))
-            grp.addAction(a); tb.addAction(a)
-            self.tool_actions[name] = a
-        self.tool_actions["rotate"].setChecked(True)
-        tb.addSeparator()
-        self.space_act = QtGui.QAction("World", self, checkable=True)
-        self.space_act.setToolTip("Manipulator space: World / Local / Gimbal (X)")
-        self.space_act.triggered.connect(self.toggle_space)
-        tb.addAction(self.space_act)
         self.autokey_act = QtGui.QAction("● Auto key", self, checkable=True, checked=True)
         self.autokey_act.toggled.connect(lambda v: setattr(self, "autokey", v))
         tb.addAction(self.autokey_act)
-        tb.addSeparator()
-        for label, attr, key in (("Ghosts", "ghosts", "G"), ("Trails", "show_trails", None), ("Joints", "show_joints", None), ("Mesh", "show_mesh", None), ("Lit", "lit", None), ("Shadows", "shadows", None), ("AO", "ssao", None), ("Floor", "floor", None)):
-            a = QtGui.QAction(label, self, checkable=True, checked=getattr(self.viewport, attr))
-            a.toggled.connect(lambda v, at=attr: (setattr(self.viewport, at, v), self.viewport.update()))
-            tb.addAction(a)
-            if attr == "ghosts":
-                self.ghost_act = a
+        self.ghost_act = self.vpanel.acts["ghosts"]
         tb.addSeparator()
         tb.addWidget(QtWidgets.QLabel(" Tween "))
         self.tween = QtWidgets.QSlider(QtCore.Qt.Horizontal)
@@ -266,6 +254,12 @@ class MainWindow(QtWidgets.QMainWindow):
         act(t, "Select tool", lambda: self.set_tool("select"), "Q")
         act(t, "Move tool", lambda: self.set_tool("translate"), "W")
         act(t, "Rotate tool", lambda: self.set_tool("rotate"), "E")
+        act(t, "Scale tool", lambda: self.set_tool("scale"), "R")
+        act(t, "Next tool", lambda: self.cycle_tool(1), "T")
+        act(t, "Previous tool", lambda: self.cycle_tool(-1), "Shift+T")
+        t.addSeparator()
+        act(t, "Insert time (1 frame at current frame)", lambda: self.shift_time(1), "Ins")
+        act(t, "Remove time (1 frame at current frame)", lambda: self.shift_time(-1), "Shift+Ins")
         act(t, "Toggle world/local", self.toggle_space, "X")
         wn = mb.addMenu("&Windows")
         act(wn, "Script…", self.open_console, "Ctrl+Shift+P")
@@ -477,18 +471,61 @@ class MainWindow(QtWidgets.QMainWindow):
     # ----------------------------------------------------------------- editing
     def set_tool(self, name):
         self.viewport.tool = name
-        self.tool_actions[name].setChecked(True)
+        self.vpanel.sync()
         self.viewport.update()
 
+    def cycle_tool(self, step):
+        order = ["select", "translate", "rotate", "scale"]
+        cur = self.viewport.tool if self.viewport.tool in order else "rotate"
+        self.set_tool(order[(order.index(cur) + step) % len(order)])
+
+    def shift_time(self, n):
+        """Rumba timeline Insert / Remove time: keys after the current frame move by n frames
+        (selected controls, or every control when nothing is selected). Removing deletes the keys in the gap."""
+        s = self.scene
+        f = s.frame
+        s.checkpoint()
+        targets = self._selected_by_rig() if self.selection else {ri: None for ri in range(len(s.rigs))}
+        for ri, names in targets.items():
+            inst = s.rigs[ri]
+            cids = None if names is None else set(names)          # _selected_by_rig gives channel ids
+            for li, layer in enumerate(inst.layer_curves):
+                for cid, c in list(layer.items()):
+                    if cids is not None and cid not in cids:
+                        continue
+                    keep = []
+                    for k in c.keys:
+                        if n < 0 and f < k.t <= f - n:
+                            continue
+                        if k.t > f:
+                            k.t += n
+                        keep.append(k)
+                    c.keys = keep
+                    c._sync(); c.recompute()
+        s.end = max(s.start + 1, s.end + n)
+        s.invalidate()
+        self.end_spin.setValue(s.end)
+        self.pose_changed(True)
+        self.status.showMessage("%s 1 frame at %d" % ("Inserted" if n > 0 else "Removed", f), 3000)
+
     def toggle_controls(self):
-        self.viewport.show_curves = not self.viewport.show_curves
+        self.vpanel.acts["controls"].toggle()
+
+    def set_space(self, space):
+        self.viewport.space = space
+        self.vpanel.sync()
         self.viewport.update()
+        self.status.showMessage("Manipulator space: %s" % {"local": "Object"}.get(space, space.capitalize()), 2000)
 
     def toggle_space(self):
         order = ["world", "local", "gimbal"]
-        self.viewport.space = order[(order.index(self.viewport.space) + 1) % 3]
-        self.space_act.setText(self.viewport.space.capitalize())
-        self.viewport.update()
+        self.set_space(order[(order.index(self.viewport.space) + 1) % 3])
+
+    def frame_all(self):
+        keep = list(self.selection)
+        self.selection = []
+        self.viewport.frame_selection()
+        self.selection = keep
 
     def _selected_by_rig(self, kind=None):
         by = {}
@@ -693,6 +730,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fps_spin.setValue(self.scene.fps)
         self.outliner.rebuild()
         self.layers_panel.rebuild()
+        self.layer_editor.rebuild()
         self.picker.rebuild()
         self.selsets.rebuild()
         self._reload_audio()
@@ -777,13 +815,15 @@ class MainWindow(QtWidgets.QMainWindow):
         return None
 
     def look_through(self, i):
-        self.viewport.look_through(None if i is None else self._scene_camera(i))
+        self.viewport.look_through(None if (i is None or i < 0) else self._scene_camera(i))
+        self._cam_changed()
 
     def _cam_changed(self):
-        pass
+        if hasattr(self, "vpanel"):
+            self.vpanel.sync()
 
-    def _fill_cam_menu(self):
-        m = self.cam_menu
+    def _fill_cam_menu(self, menu=None):
+        m = menu if menu is not None else self.cam_menu
         m.clear()
         a = m.addAction("Perspective"); a.setCheckable(True); a.setChecked(self.viewport.scene_cam is None)
         a.triggered.connect(lambda: self.look_through(None))
@@ -829,9 +869,30 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.load_rig(rig, namespace=ns)
         touched, nch, missing = self.scene.import_animation(res["anim"])
         self._after_load()
+        have = {os.path.normcase(st["path"]) for st in self.scene.sets}
+        layers = {}
+        if res.get("layers") and os.path.exists(res["layers"]):
+            import json as _json
+            with open(res["layers"]) as fh:
+                layers = _json.load(fh)
+        nsets0 = len(self.scene.sets)
+        for st in res.get("sets", []):           # referenced sets of the shot, one entry each
+            if os.path.normcase(st["abc"]) not in have:
+                self.reference_set(st["abc"])
+                if self.scene.sets:
+                    self.scene.sets[-1]["name"] = st["namespace"] or os.path.basename(st["path"])
+                    self.scene.sets[-1]["source"] = st["path"]
         if res.get("props"):
-            if not any(os.path.normcase(st["path"]) == os.path.normcase(res["props"]) for st in self.scene.sets):
+            if os.path.normcase(res["props"]) not in have:
                 self.reference_set(res["props"])
+                if self.scene.sets:
+                    self.scene.sets[-1]["name"] = "scene props"
+        for st in self.scene.sets[nsets0:]:       # Maya display layers drive what is shown, like in Maya
+            st["layers"] = {k: dict(v) for k, v in layers.items()}
+        if layers:
+            self.viewport.update()
+            if hasattr(self, "layer_editor"):
+                self.layer_editor.rebuild()
         if res.get("cameras"):
             self.import_camera_dialog(res["cameras"])
             if self.scene.cameras:

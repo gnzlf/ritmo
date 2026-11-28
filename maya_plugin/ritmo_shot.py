@@ -96,34 +96,128 @@ def references():
     return out
 
 
+def _abc_export(roots, path, start, end):
+    if not cmds.pluginInfo("AbcExport", q=True, loaded=True):
+        cmds.loadPlugin("AbcExport", quiet=True)
+    job = "-frameRange %d %d -worldSpace -uvWrite -writeFaceSets -writeVisibility -dataFormat ogawa %s -file \"%s\"" % (
+        start, end, " ".join("-root %s" % r for r in sorted(roots)), path.replace("\\", "/"))
+    cmds.AbcExport(j=job)
+
+
+def _materials(roots, path):
+    """Colours and textures per shading group and per mesh, next to an Alembic (which carries neither)."""
+    try:
+        from ritmo_export import _material_info
+    except ImportError:
+        return
+    out = {"sets": {}, "meshes": {}}
+    for r in roots:
+        for m in cmds.listRelatives(r, allDescendents=True, type="mesh", fullPath=True) or []:
+            if cmds.getAttr(m + ".intermediateObject"):
+                continue
+            sgs = cmds.listConnections(m, type="shadingEngine") or []
+            for sg in dict.fromkeys(sgs):
+                info = _material_info(sg)
+                out["sets"][sg.split(":")[-1]] = info
+            if sgs:
+                xf = cmds.listRelatives(m, parent=True)[0]
+                out["meshes"][xf.split(":")[-1]] = _material_info(sgs[0])
+    with open(path, "w") as f:
+        json.dump(out, f)
+
+
+def display_layers(path):
+    """Maya display layers: visibility and members (short names, no namespace; members hide their children)."""
+    out = {}
+    for l in cmds.ls(type="displayLayer") or []:
+        if l.split(":")[-1] == "defaultLayer":
+            continue
+        try:
+            mem = cmds.editDisplayLayerMembers(l, q=True, fullNames=True) or []
+        except Exception:
+            mem = []
+        out[l.split(":")[-1] if ":" not in l else l] = {
+            "visible": bool(cmds.getAttr(l + ".visibility")),
+            "members": sorted({m.split("|")[-1].split(":")[-1] for m in mem})}
+    with open(path, "w") as f:
+        json.dump(out, f)
+    return out
+
+
+def export_sets(out_dir, start, end):
+    """Each referenced set (a reference without rig controls) -> its own Alembic + materials, taken from the
+    shot so the animator's edits to it are kept. [{namespace, path, abc}]"""
+    res = []
+    for r in references():
+        if r["isRig"]:
+            continue
+        roots = set()
+        for m in cmds.ls(type="mesh", long=True, noIntermediate=True) or []:
+            if _ref_node(m) != r["refNode"]:
+                continue
+            xf = cmds.listRelatives(m, parent=True, fullPath=True)[0]
+            roots.add(xf.split("|")[1] if xf.count("|") >= 1 else xf)
+        roots = ["|" + x for x in roots]
+        if not roots:
+            continue
+        safe = (r["namespace"] or os.path.splitext(os.path.basename(r["path"]))[0]).replace(":", "_")
+        abc = os.path.join(out_dir, "set_%s.abc" % safe)
+        _abc_export(roots, abc, start, end)
+        _materials(roots, abc + ".materials.json")
+        res.append({"namespace": r["namespace"], "path": r["path"], "abc": abc})
+    return res
+
+
 def export_props(path, start, end):
-    """Scene geometry that is not part of a referenced rig (local props, set references) -> Alembic with its
-    animation baked in world space. Returns the root count (0: nothing written)."""
-    rig_refs = {r["refNode"] for r in references() if r["isRig"]}
+    """Scene geometry that is not in any reference (local props) -> Alembic with its animation baked in
+    world space. Returns the root count (0: nothing written)."""
+    rig_refs = {r["refNode"] for r in references()}
     roots = set()
     for m in cmds.ls(type="mesh", long=True, noIntermediate=True) or []:
         if _ref_node(m) in rig_refs:
             continue
         xf = cmds.listRelatives(m, parent=True, fullPath=True)[0]
-        if not cmds.ls(xf, visible=True):
-            continue
         # highest ancestor that is still outside the rigs (a prop parented to a rig control stops at the prop)
         top = xf
         while True:
             par = cmds.listRelatives(top, parent=True, fullPath=True)
-            if not par or _ref_node(par[0]) in rig_refs or not cmds.ls(par[0], visible=True):
+            if not par or _ref_node(par[0]) in rig_refs:
                 break
             top = par[0]
         roots.add(top)
     roots = [r for r in roots if not any(r != o and r.startswith(o + "|") for o in roots)]
     if not roots:
         return 0
-    if not cmds.pluginInfo("AbcExport", q=True, loaded=True):
-        cmds.loadPlugin("AbcExport", quiet=True)
-    job = "-frameRange %d %d -worldSpace -uvWrite -writeFaceSets -dataFormat ogawa %s -file \"%s\"" % (
-        start, end, " ".join("-root %s" % r for r in sorted(roots)), path.replace("\\", "/"))
-    cmds.AbcExport(j=job)
+    _abc_export(roots, path, start, end)
+    _materials(roots, path + ".materials.json")
     return len(roots)
+
+
+def _mesh_vis_tracks(start, end):
+    """Per referenced rig: visibility of each display mesh on every frame of the shot (keyed visibility,
+    parents, display layers), so the engine shows exactly the meshes Maya shows."""
+    try:
+        from ritmo_export import _mesh_visible
+    except ImportError:
+        return {}
+    out = {}
+    shapes = []
+    for m in cmds.ls(type="mesh", long=True, noIntermediate=True) or []:
+        if cmds.referenceQuery(m, isNodeReferenced=True):
+            ns, name = _split(m)
+            shapes.append((ns, name, m))
+    if not shapes:
+        return out
+    keep = cmds.currentTime(q=True)
+    tracks = {(ns, name): [] for ns, name, m in shapes}
+    for f in range(start, end + 1):
+        cmds.currentTime(f, edit=True, update=True)
+        for ns, name, m in shapes:
+            tracks[(ns, name)].append(1 if _mesh_visible(m) else 0)
+    cmds.currentTime(keep, edit=True)
+    for (ns, name), tr in tracks.items():
+        out.setdefault(ns, {})[name] = tr
+    return out
 
 
 def export_animation(path):
@@ -148,6 +242,15 @@ def export_animation(path):
             ro = cmds.getAttr(node + ".rotateOrder")
             if ro:
                 r["rotateOrders"][name] = ro
+    start = int(cmds.playbackOptions(q=True, minTime=True)); end = int(cmds.playbackOptions(q=True, maxTime=True))
+    try:
+        vis = _mesh_vis_tracks(start, end)
+    except Exception as e:
+        print("mesh visibility export failed:", e)
+        vis = {}
+    for ns, r in rigs.items():
+        if ns in vis:
+            r["meshVisibility"] = {"start": start, "tracks": vis[ns]}
     data = {"format": "ritmo-anim", "version": 1, "fps": _fps(),
             "start": int(cmds.playbackOptions(q=True, minTime=True)), "end": int(cmds.playbackOptions(q=True, maxTime=True)),
             "source": os.path.basename(cmds.file(q=True, sceneName=True) or ""), "rigs": list(rigs.values())}
@@ -195,9 +298,20 @@ def export_shot(out_dir):
     except Exception as e:            # props are a bonus: never lose the animation because of them
         print("props export failed:", e)
         nprops = 0
+    try:
+        sets = export_sets(out_dir, a["start"], a["end"])
+    except Exception as e:
+        print("sets export failed:", e)
+        sets = []
+    layers = os.path.join(out_dir, "layers.json")
+    try:
+        display_layers(layers)
+    except Exception as e:
+        print("layers export failed:", e)
+        layers = None
     res = {"anim": anim, "cameras": cams if c else None, "start": a["start"], "end": a["end"], "fps": a["fps"],
            "rigs": [(r["namespace"], r["rigName"], len(r["curves"])) for r in a["rigs"]],
-           "references": references(), "props": props if nprops else None,
+           "references": references(), "props": props if nprops else None, "sets": sets, "layers": layers,
            "scene": cmds.file(q=True, sceneName=True)}
     with open(os.path.join(out_dir, "shot.json"), "w") as f:
         json.dump(res, f)

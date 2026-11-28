@@ -165,6 +165,7 @@ class Camera:
 class Viewport(QOpenGLWidget):
     selectionChanged = QtCore.Signal()
     poseEdited = QtCore.Signal(bool)   # bool: drag finished
+    markingMenu = QtCore.Signal(QtCore.QPoint)   # Ctrl+Shift+click: manipulator space marking menu
 
     def __init__(self, app, parent=None):
         super().__init__(parent)
@@ -177,7 +178,10 @@ class Viewport(QOpenGLWidget):
         self.mesh_gpu = []        # list of dicts (vao, count, rig idx, mesh idx)
         self.curve_draws = []     # (ri, node, first, count, color)
         self.pick_targets = []    # id-1 -> (ri, node)
-        self.tool = "rotate"      # select / translate / rotate
+        self.tool = "rotate"      # select / translate / rotate / scale
+        self.show_sets = True
+        self.maya_lighting = False     # Shading > Maya default lighting (light from the camera, like a playblast)
+        self.maya_gain = 1.0
         self.space = "world"
         self.ghosts = False
         self.ghost_range = 3
@@ -392,6 +396,32 @@ class Viewport(QOpenGLWidget):
         self.doneCurrent()
         self.update()
 
+    def _rig_mesh_visible(self, g):
+        """Rig meshes: visibility keyed in the Maya shot (per frame), else as the rig file shows them."""
+        inst = self.app.scene.rigs[g["ri"]]
+        m = inst.rig.meshes[g["mi"]] if g["mi"] < len(inst.rig.meshes) else {}
+        mv = getattr(inst, "mesh_vis", None)
+        name = m.get("name", "")
+        if mv:
+            tr = mv["tracks"].get(name)
+            if tr:
+                i = int(round(self.app.scene.frame)) - int(mv["start"])
+                return bool(tr[min(max(i, 0), len(tr) - 1)])
+        return m.get("visible", True) is not False
+
+    def _static_visible(self, g, st):
+        """Maya display layers (hidden layer hides its members and their children) and keyed visibility."""
+        for name, lay in (st.get("layers") or {}).items():
+            if not lay.get("visible", True) and g["parts"] & set(lay.get("members", ())):
+                return False
+        vis = g.get("vis")
+        if vis is not None:
+            ts, vv = vis
+            t = float(self.app.scene.frame) / float(self.app.scene.fps or 24.0)
+            i = int(np.clip(np.searchsorted(ts, t + 1e-6) - 1, 0, len(ts) - 1))
+            return bool(vv[i])
+        return True
+
     def set_matrix(self, g):
         """Row-vector world delta of a set object (its override), identity if untouched."""
         sets = self.app.scene.sets
@@ -468,7 +498,9 @@ class Viewport(QOpenGLWidget):
         self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "dvbo": dvbo, "count": idx.size, "ri": -1, "mi": mi,
                               "set": si, "static": True, "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
                               "base_dirs": [base_dir], "path": m.get("path", m["name"]), "pid": spid,
-                              "pivot": __import__("ritmo.io.sets", fromlist=["x"]).mesh_pivot(P), "anim": m.get("anim")})
+                              "pivot": __import__("ritmo.io.sets", fromlist=["x"]).mesh_pivot(P), "anim": m.get("anim"),
+                              "vis": m.get("vis"),
+                              "parts": {x.split(":")[-1] for x in m.get("path", m["name"]).split("/") if x}})
 
     # ------------------------------------------------------------------ helpers
     def view_proj(self):
@@ -562,7 +594,9 @@ class Viewport(QOpenGLWidget):
             mode = 4
         gl.glUniform1i(self._uloc(p, "pickMode"), mode)
         if self.lighting is not None:
-            gl.glUniform1i(self._uloc(p, "lit"), 1 if (self.lit and mode == 0) else 0)
+            gl.glUniform1i(self._uloc(p, "lit"), (2 if self.maya_lighting else 1) if (self.lit and mode == 0) else 0)
+            gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain))
+            gl.glUniform1f(self._uloc(p, "mayaLift"), 0.0)
             if mode == 0 and self.lit:
                 dpr = self.devicePixelRatioF()
                 self.lighting.bind_lit_uniforms(p, self._uloc, self.cam.view(),
@@ -579,9 +613,10 @@ class Viewport(QOpenGLWidget):
         for g in self.mesh_gpu:
             if g.get("static"):
                 sets = self.app.scene.sets
-                if g["set"] >= len(sets) or not sets[g["set"]].get("visible", True) or (color is not None):
+                if g["set"] >= len(sets) or not sets[g["set"]].get("visible", True) or (color is not None) or not self.show_sets \
+                        or not self._static_visible(g, sets[g["set"]]):
                     continue
-            elif not self.app.scene.rigs[g["ri"]].visible:
+            elif not self.app.scene.rigs[g["ri"]].visible or not self._rig_mesh_visible(g):
                 continue
             gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"], g.get("set"))])
             gl.glBindVertexArray(g["vao"])
@@ -591,6 +626,11 @@ class Viewport(QOpenGLWidget):
                     c = md.get("color") or g["color"]
                     tid = self.textures.for_material(md, tile, g["base_dirs"]) if self.show_textures else 0
                     gl.glUniform1i(self._uloc(p, "useTex"), 1 if tid else 0)
+                    gl.glUniform1f(self._uloc(p, "texGain"), float(md.get("weight", 1.0) or 1.0))
+                    # Maya VP2 shades physically based materials (standardSurface) much darker than lambert/blinn
+                    pbr = bool(md.get("pbr"))
+                    gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain * (0.36 if pbr else 1.0)))
+                    gl.glUniform1f(self._uloc(p, "mayaLift"), 0.03 if pbr else 0.0)
                     if tid:
                         gl.glActiveTexture(gl.GL_TEXTURE6)
                         gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
@@ -811,7 +851,7 @@ class Viewport(QOpenGLWidget):
         c = m[3, :3].copy()
         if self.space == "gimbal" and self.tool == "rotate":
             axes = self.gimbal_axes(ri, name)
-        elif self.space in ("local", "gimbal"):
+        elif self.space in ("local", "gimbal") or self.tool == "scale":     # scale is always in object space
             axes = mu.normalize_rows(m[:3, :3].copy())
         else:
             axes = np.identity(3)
@@ -844,7 +884,7 @@ class Viewport(QOpenGLWidget):
     def _gizmo_geometry(self, gf):
         c, axes, size = gf
         segs = {}
-        if self.tool == "translate":
+        if self.tool in ("translate", "scale"):
             for i in range(3):
                 segs[i] = np.array([c, c + axes[i] * size])
         else:
@@ -867,6 +907,10 @@ class Viewport(QOpenGLWidget):
         for i, pts in segs.items():
             col = (1, 1, 0.2, 1) if self.hover_axis == i or (self.drag and self.drag.get("axis") == i) else cols[i]
             self._draw_dyn(pts, gl.GL_LINE_STRIP, col)
+            if self.tool == "scale":          # Maya scale handles: little cubes at the axis ends
+                gl.glPointSize(9.0)
+                self._draw_dyn(pts[-1:], gl.GL_POINTS, col)
+                gl.glPointSize(1.0)
         gl.glLineWidth(1.0)
         gl.glEnable(gl.GL_DEPTH_TEST)
 
@@ -973,7 +1017,9 @@ class Viewport(QOpenGLWidget):
             scene.frame, len(self.fps_hist), dt * 1000, scene.cache_ratio() * 100)
         painter.drawText(12, 20, txt)
         painter.setPen(QtGui.QColor(150, 150, 150))
-        painter.drawText(12, self.height() - 12, "tool: %s (%s)   Alt+LMB orbit · Alt+MMB pan · Alt+RMB zoom · F frame" % (self.tool, self.space))
+        painter.drawText(12, self.height() - 12, "%s (%s)   Alt+LMB orbit · Alt+MMB pan · Alt+RMB zoom · F frame · Ctrl+Shift+click: space" % (
+            {"translate": "move", "scale": "scale", "rotate": "rotate", "select": "select"}.get(self.tool, self.tool),
+            {"local": "object"}.get(self.space, self.space)))
         if self.marquee:
             a, b = self.marquee
             painter.setPen(QtGui.QPen(QtGui.QColor(120, 200, 255), 1, QtCore.Qt.DashLine))
@@ -983,13 +1029,17 @@ class Viewport(QOpenGLWidget):
     # ------------------------------------------------------------------ input
     def mousePressEvent(self, e):
         self.last_mouse = e.position()
+        mods = e.modifiers()
+        if (mods & QtCore.Qt.ControlModifier) and (mods & QtCore.Qt.ShiftModifier):
+            self.markingMenu.emit(e.globalPosition().toPoint())
+            return
         alt = e.modifiers() & QtCore.Qt.AltModifier
         if alt:
             return
         if e.button() == QtCore.Qt.LeftButton or e.button() == QtCore.Qt.MiddleButton:
             axis = self._pick_axis(e.position()) if e.button() == QtCore.Qt.LeftButton else self.hover_axis
             if e.button() == QtCore.Qt.MiddleButton and axis is None and self.gizmo_frame() is not None:
-                axis = 0 if self.tool == "translate" else 1
+                axis = 0 if self.tool in ("translate", "scale") else 1
             if axis is not None:
                 self._begin_drag(axis, e.position())
                 return
@@ -1183,6 +1233,20 @@ class Viewport(QOpenGLWidget):
         ax = axes[d["axis"]]
         m = np.array([pos.x(), pos.y()])
         scene = self.app.scene
+        if self.tool == "scale":
+            sp, _ = self.project(np.array([c, c + ax * size]))
+            sdir = sp[1] - sp[0]
+            L2 = float(np.dot(sdir, sdir))
+            if L2 < 1e-6:
+                return
+            f = max(0.01, 1.0 + float(np.dot(m - d["start"], sdir)) / L2)
+            k = ("sx", "sy", "sz")[d["axis"]]
+            for it in d["items"]:
+                if k in it["chans"]:
+                    scene.set_value(it["ri"], it["chans"][k], it["vals"][k] * f)
+            self.poseEdited.emit(False)
+            self.update()
+            return
         if self.tool == "translate":
             sp, _ = self.project(np.array([c, c + ax * size]))
             sdir = sp[1] - sp[0]

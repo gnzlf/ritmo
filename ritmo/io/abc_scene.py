@@ -183,12 +183,41 @@ class Scene:
                   "normals": None if N is None else N.astype(np.float32),
                   "uv": None if uv is None else np.asarray(uv, np.float32).reshape(-1, 2),
                   "tri_mat": face_mat[poly_rep], "materials": mats}
+            vis = self._visibility(o)
+            if vis is not None:
+                md["vis"] = vis
             if t is None:      # rigid animation of the transforms: per-sample delta from the loaded pose
                 anim = self._rigid_anim(o, W)
                 if anim is not None:
                     md["anim"] = anim
             out.append(md)
         return out
+
+    def _visibility(self, obj):
+        """(times, 0/1 array) of the object's visibility combined with its parents', or None if always visible."""
+        chain = []
+        o = obj
+        while o is not None and o.name:
+            p = (o.props or {}).get("visible")
+            if p is not None:
+                chain.append(p)
+            o = o.parent
+        if not chain:
+            return None
+        ts = self.__dict__.get("_times_cache")
+        if ts is None:
+            ts = self._times_cache = self.times()
+        ts = ts or [0.0]
+        out = np.ones(len(ts), np.int8)
+        for p in chain:
+            for k, tt in enumerate(ts):
+                v = self._sample(p, tt)
+                v = int(np.atleast_1d(v)[0]) if v is not None and np.size(v) else -1
+                if v == 0:
+                    out[k] = 0
+        if out.all():
+            return None
+        return np.asarray(ts, float), out
 
     def _rigid_anim(self, obj, W0):
         """(times in seconds, row-vector deltas D with pts_t = pts_loaded @ D) or None when it does not move."""

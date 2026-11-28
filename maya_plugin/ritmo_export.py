@@ -101,6 +101,7 @@ def _material_info(sg):
     m = mats[0]
     color = [0.6, 0.6, 0.6]
     tex = None
+    procedural = None
     for attr in ("baseColor", "color", "diffuseColor", "base_color"):
         if not cmds.attributeQuery(attr, node=m, exists=True):
             continue
@@ -109,6 +110,8 @@ def _material_info(sg):
             color = [float(v[0]), float(v[1]), float(v[2])]
         except Exception:
             pass
+        if cmds.listConnections(m + "." + attr, s=True, d=False):
+            procedural = m + "." + attr
         # follow the colour input upstream to a file texture (through ramps / layered / colorCorrect...)
         for h in (cmds.listHistory(m + "." + attr, pruneDagObjects=True) or []):
             if cmds.objectType(h) in ("file", "aiImage"):
@@ -124,7 +127,48 @@ def _material_info(sg):
                 if tex:
                     break
         break
-    return {"name": m, "color": color, "texture": tex}
+    # Maya's viewport multiplies the colour by the shader's weight: base (standardSurface) / diffuse (lambert...)
+    w = 1.0
+    for wa in ("base", "diffuse", "Kd"):
+        if cmds.attributeQuery(wa, node=m, exists=True) and not cmds.listConnections(m + "." + wa, s=True, d=False):
+            try:
+                w = float(cmds.getAttr(m + "." + wa))
+            except Exception:
+                w = 1.0
+            break
+    color = [c_ * w for c_ in color]
+    out = {"name": m, "color": color, "texture": tex, "weight": w,
+           "pbr": cmds.nodeType(m) in ("standardSurface", "aiStandardSurface", "openPBRSurface", "StingrayPBS")}
+    if tex is None and procedural:
+        out["procedural"] = procedural          # baked per mesh by mesh_shading (needs the mesh's UVs)
+    return out
+
+
+BAKE_DIR = None        # set by export_rig: procedural colours are baked to images there
+BAKE_RES = 1024
+
+
+def _bake_procedural(attr, mesh, name):
+    """Maya draws procedural textures (ramps, noise, layered...) by baking them; do the same for the engine."""
+    if BAKE_DIR is None:
+        return None
+    try:
+        os.makedirs(BAKE_DIR, exist_ok=True)
+        xf = cmds.listRelatives(mesh, parent=True, fullPath=True)[0]
+        out = os.path.join(BAKE_DIR, "%s.png" % name.replace(":", "_").replace("|", "_"))
+        if not os.path.exists(out):
+            made = cmds.convertSolidTx(attr, xf, fileImageName=out, fileFormat="png", resolutionX=BAKE_RES,
+                                       resolutionY=BAKE_RES, antiAlias=True, backgroundMode="extend",
+                                       fillTextureSeams=True, force=True) or []
+            for n_ in made:          # the file nodes convertSolidTx leaves in the scene are not needed
+                try:
+                    cmds.delete(n_)
+                except Exception:
+                    pass
+        return out if os.path.exists(out) else None
+    except Exception as e:
+        print("bake failed", attr, mesh, e)
+        return None
 
 
 def mesh_shading(mesh, blob):
@@ -133,13 +177,19 @@ def mesh_shading(mesh, blob):
         dp = om.MSelectionList().add(mesh).getDagPath(0)
         fn = om.MFnMesh(dp)
         us, vs = fn.getUVs()
-        if len(us) == 0:
-            return None
+        if len(us) == 0:                 # no UVs: keep the materials (flat colours) anyway
+            us, vs = [0.0], [0.0]
         counts, verts = fn.getVertices()
         uv_counts, uv_ids = fn.getAssignedUVs()
         tri_counts, tri_verts = fn.getTriangles()
         sgs, face_sg = fn.getConnectedShaders(dp.instanceNumber())
         mats = [_material_info(om.MFnDependencyNode(sg).name()) for sg in sgs] or [{"name": "default", "color": [0.6, 0.6, 0.6], "texture": None}]
+        for mt in mats:
+            src = mt.pop("procedural", None)
+            if src and len(us) > 1:
+                baked = _bake_procedural(src, dp.fullPathName(), "%s__%s" % (mt["name"], _short(dp.fullPathName())))
+                if baked:
+                    mt["texture"] = baked
         tri_uv = []
         tri_mat = []
         fo = 0; uo = 0; to = 0
@@ -282,6 +332,28 @@ def bake_plug_value(plug, blob):
     return v
 
 
+def _mesh_visible(shape):
+    """Shown in Maya's viewport: the shape and every parent visible, and no hidden display layer on the way."""
+    try:
+        p = cmds.ls(shape, long=True)[0]
+    except Exception:
+        return True
+    parts = p.split("|")
+    for i in range(2, len(parts) + 1):
+        q = "|".join(parts[:i])
+        try:
+            if not cmds.getAttr(q + ".visibility") or not cmds.getAttr(q + ".lodVisibility"):
+                return False
+            if cmds.getAttr(q + ".overrideEnabled") and not cmds.getAttr(q + ".overrideVisibility"):
+                return False
+            for lay in cmds.listConnections(q + ".drawOverride", type="displayLayer") or []:
+                if not cmds.getAttr(lay + ".visibility"):
+                    return False
+        except Exception:
+            pass
+    return True
+
+
 def _visible(n):
     """False only if the node or a parent is hidden by hand. Visibility the rig drives (FK/IK switches
     hiding the IK controls, face-UI toggles...) does not count: those controls are still animatable."""
@@ -319,7 +391,9 @@ def connections_of(name):
 
 
 def export_rig(roots, path, log=print):
+    global BAKE_DIR
     t0 = time.time()
+    BAKE_DIR = (path[:-10] if path.endswith(".rrig.json") else os.path.splitext(path)[0]) + "_textures"
     roots = [cmds.ls(r, long=True)[0] for r in roots if cmds.objExists(r)]
     name = roots[0].split("|")[-1].split(":")[-1]
     warnings = []
@@ -527,9 +601,31 @@ def export_rig(roots, path, log=print):
         x = _short(cmds.listRelatives(m, parent=True, fullPath=True)[0])
         g = geo_from_mobj(_mobj(m), blob, True)
         display.append({"name": m, "node": m if m in nodes else None, "transform": x if x in nodes else None,
+                        "visible": _mesh_visible(m),
                         "staticWorld": _matrix_list(om.MFnDagNode(_mobj(x)).getPath().inclusiveMatrix()),
                         "geo": g, "shading": mesh_shading(m, blob)})
 
+    # ---- outliner: the whole DAG under the rig roots as Maya shows it (type icon, outliner text colour)
+    outl = []
+    for r in roots:
+        for full in [r] + (cmds.listRelatives(r, allDescendents=True, fullPath=True, type="transform") or [])[::-1]:
+            try:
+                nm = _short(full)
+                par = cmds.listRelatives(full, parent=True, fullPath=True)
+                shapes = cmds.listRelatives(full, shapes=True, fullPath=True, noIntermediate=True) or []
+                st = {cmds.nodeType(x) for x in shapes}
+                t = cmds.nodeType(full)
+                kind = ("joint" if t == "joint" else "control" if nm in controls else "mesh" if "mesh" in st
+                        else "curve" if "nurbsCurve" in st else "ik" if t in ("ikHandle", "ikEffector")
+                        else "constraint" if t.endswith("Constraint") else "locator" if "locator" in st
+                        else "surface" if "nurbsSurface" in st else "group")
+                col = None
+                if cmds.getAttr(full + ".useOutlinerColor"):
+                    col = [round(float(x), 4) for x in cmds.getAttr(full + ".outlinerColor")[0]]
+                outl.append([nm, _short(par[0]) if par and full != r else None, kind, col,
+                             0 if cmds.getAttr(full + ".visibility") else 1])
+            except Exception:
+                pass
     base = path[:-10] if path.endswith(".rrig.json") else os.path.splitext(path)[0]
     with open(base + ".rgeo", "wb") as f:
         f.write(bytes(blob.data))
@@ -538,7 +634,7 @@ def export_rig(roots, path, log=print):
             "nodes": [nodes[n] for n in order], "connections": conns, "display": display,
             "geometry": os.path.basename(base) + ".rgeo", "geometryIndex": blob.index,
             "stats": {"reachable": len(seen), "dynamic": len(dynamic), "exported": len(E), "controls": len(controls)},
-            "warnings": warnings}
+            "outliner": outl, "warnings": warnings}
     with open(path, "w") as f:
         json.dump(data, f)
     log("toolanim: exported %d nodes / %d connections / %d meshes in %.1fs -> %s" % (

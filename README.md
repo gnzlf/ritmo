@@ -157,6 +157,15 @@ Flujo de depuración:
 - **Botones:** *Lit*, *Shadows*, *AO* y *Floor*. `Alt+A` oculta los controles.
 - El coste es de ~1–3 ms por frame en una RTX 3070.
 
+## Interfaz (estilo Maya / Rumba)
+
+- **Viewport**: menús propios del panel (*View, Shading, Show, Panels*) y barra de iconos para mostrar u ocultar controles (Alt+A), joints, mallas, sets, suelo, luces, sombras, AO, ghosts y trails, y para mirar por las cámaras del shot.
+- **Caja de herramientas vertical** a la izquierda: Select (Q), Move (W), Rotate (E), Scale (R); T / Shift+T cambian de herramienta. Debajo, un botón pequeño con el espacio del manipulador.
+- **Espacio del manipulador**: Ctrl+Shift+clic en el viewport abre un marking menu radial (World / Object / Gimbal); X los recorre.
+- **Outliner**: la jerarquía DAG completa del rig con iconos por tipo (joint, control, malla, IK, grupo…) y los **colores de texto del outliner de Maya**; buscador con comodines, filtro "solo controles" y namespaces opcionales.
+- **Graph editor**: lista de objetos y canales a la izquierda (X rojo, Y verde, Z azul), barra con *Stats* (frame / valor editables) y tangentes (Auto, Spline, Clamped, Linear, Flat, Stepped, Break, Unify). LMB selecciona o hace caja (Shift alterna, Ctrl quita), MMB arrastra las keys (Shift restringe el eje), R + MMB escala keys, I + MMB inserta una key, A encuadra todo, F la selección, Alt+MMB/Alt+RMB pan/zoom, clic derecho con menú. Atajos de Rumba: Shift+A/S/C/L/F/P para tangentes, Shift+B/U break/unify.
+- **Timeline**: Insert añade un frame en el frame actual y Shift+Insert lo quita (desplaza las keys de la selección, o de todo si no hay selección).
+
 ## Deformadores y velocidad
 
 Además de skinCluster, blendShape (incluidos los targets en tangent space), cluster, softMod, ffd/lattice, tweak, IK, constraints y folículos, el motor evalúa **wire** y **shrinkWrap**. Cuando un trozo del rig no tiene equivalente (por ejemplo, un parpadeo hecho con una esfera NURBS, wrap y deltaMush), el exportador lo muestrea en Maya en función de los controles que lo mueven y toolanim lo interpola.
@@ -185,7 +194,7 @@ Velocidad de evaluación de un shot real (154 frames, rig de producción, sin di
 | **Sets y props (FBX, Alembic, USD)** | *File → Reference set* (`Ctrl+Shift+R`) | Lectores propios de FBX (binario y ASCII) y Alembic (Ogawa, sin dependencias), y USD vía `usd-core` (`.usd/.usda/.usdc/.usdz`). Leen geometría, jerarquía, normales, UVs, materiales por cara y texturas. Coinciden con Maya en ~1e-6. |
 | **Mover objetos del set y actualizar versión** | clic en un objeto del set + `W`/`E`; *File → Set references → Update to latest version* | Lo que mueves se guarda como *override* por ruta de objeto (`/set/props/ball`), no por índice. Al cambiar a otra versión (`set_v001 → set_v002`), o al reemplazar el archivo, los objetos movidos mantienen su posición, los demás siguen a la nueva versión y aparecen los objetos nuevos. Funciona igual en FBX, Alembic y USD, y tiene undo y *Reset overrides*. `Ctrl+Shift+D` activa o desactiva la edición del set. |
 | **Cámaras** | *File → Import camera* · *View → Look through* | Cámaras animadas desde Alembic, USD o un shot de Maya, con focal, film back y film fit de Maya. El viewport mira por la cámara con su encuadre exacto. |
-| **Abrir escenas de Maya** | *File → Open* (`.ma/.mb`), arrastrar o `toolanim.exe escena.ma` | Con `mayapy` lee el shot: exporta solo los rigs referenciados (una vez, en caché en `%LOCALAPPDATA%\toolanim\maya_cache`), la animación por namespace, los props de la escena con su movimiento (Alembic) y la cámara del shot. No escribe nada en las carpetas de producción. |
+| **Abrir escenas de Maya** | *File → Open* (`.ma/.mb`), arrastrar o `toolanim.exe escena.ma` | Con `mayapy` lee el shot: exporta solo los rigs referenciados (una vez, en caché en `%LOCALAPPDATA%\toolanim\maya_cache`), la animación por namespace, los props de la escena con su movimiento, cada **set referenciado** por separado (con sus colores y texturas) y la cámara del shot. No escribe nada en las carpetas de producción. |
 | **Comparar playblasts Maya vs toolanim** | `python tests/compare_playblast.py shot.ma rig.rrig.json salida/` | Hace el playblast en Maya y en toolanim con la misma cámara y resolución, y genera `maya_vs_ritmo.mp4` con tres paneles: Maya, toolanim y siluetas superpuestas (rojo solo Maya, cian solo toolanim, blanco ambos). También da el IoU por frame. |
 | **Texturas del personaje** | automático al exportar el rig | El exportador guarda UVs, materiales por cara y texturas (con UDIM). El viewport las muestra con luces, sombras y AO. Hay que reexportar los rigs antiguos para verlas. |
 | **Selection sets** | pestaña *Selection Sets* | Grupos de controles con nombre que se guardan en la escena. |

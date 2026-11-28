@@ -37,7 +37,8 @@ class RigProgram:
         self.meshes = []
         for d in c.data["display"]:
             g = d["geo"]
-            entry = {"name": d["name"], "tris": c.blob[g["tris"]].astype(np.uint32), "n": g["n"]}
+            entry = {"name": d["name"], "tris": c.blob[g["tris"]].astype(np.uint32), "n": g["n"],
+                     "visible": d.get("visible", True)}
             sh = d.get("shading")
             if sh:
                 try:

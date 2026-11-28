@@ -21,6 +21,7 @@ class RigInstance:
         self.active = 0
         self.static = dict(rig.rest_values)    # values of un-keyed channels (base layer)
         self.rotate_orders = {}                # control -> rotate order changed in toolanim
+        self.mesh_vis = None                   # {"start": f, "tracks": {shape: [0/1 per frame]}} from a Maya shot
         self.visible = True
         self.engine = getattr(rig, "engine", False)
         self.pick_map = {} if self.engine else self._build_pick_map()
@@ -227,6 +228,8 @@ class Scene:
                         inst.static[cid] = float(v)
                         inst.layer_curves[0].pop(cid, None)
                         nch += 1
+                if rd.get("meshVisibility"):
+                    inst.mesh_vis = rd["meshVisibility"]
                 for node, ro in rd.get("rotateOrders", {}).items():
                     if node in inst.rig.nodes and hasattr(inst.rig, "set_rotate_order"):
                         inst.rig.set_rotate_order(node, int(ro)); inst.rotate_orders[node] = int(ro)

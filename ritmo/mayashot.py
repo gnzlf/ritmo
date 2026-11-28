@@ -27,7 +27,7 @@ def find_mayapy():
     return find_maya("mayapy.exe")
 
 
-RIG_EXPORT_VERSION = 9      # bump when the rig exporter changes, so cached rigs are exported again
+RIG_EXPORT_VERSION = 14      # bump when the rig exporter changes, so cached rigs are exported again
 
 
 def cache_dir(*parts):

@@ -22,10 +22,13 @@ def ritmo_playblast(win, folder, start, end, w, h, camera_name=None, clean=True)
         for i, c in enumerate(s.cameras):
             if c["name"] == camera_name:
                 win.look_through(i)
-    keep = dict(curves=vp.show_curves, trails=vp.show_trails, floor=vp.floor, ghosts=vp.ghosts, overlay=getattr(vp, "hide_overlay", False))
+    keep = dict(curves=vp.show_curves, trails=vp.show_trails, floor=vp.floor, ghosts=vp.ghosts, overlay=getattr(vp, "hide_overlay", False),
+                shadows=vp.shadows, ssao=vp.ssao, maya=vp.maya_lighting)
     keep_bg = vp.bg_color
     if clean:
         vp.show_curves = False; vp.show_trails = False; vp.ghosts = False; vp.floor = False
+        vp.shadows = False; vp.ssao = False          # Maya playblast: default lighting, no shadows / AO
+        vp.maya_lighting = True
         vp.bg_color = (0.0, 0.0, 0.0)
     vp.hide_overlay = True
     old_min, old_max = vp.minimumSize(), vp.maximumSize()
@@ -50,6 +53,7 @@ def ritmo_playblast(win, folder, start, end, w, h, camera_name=None, clean=True)
     vp.setMinimumSize(old_min); vp.setMaximumSize(old_max)
     vp.show_curves = keep["curves"]; vp.show_trails = keep["trails"]; vp.floor = keep["floor"]; vp.ghosts = keep["ghosts"]
     vp.hide_overlay = keep["overlay"]
+    vp.shadows = keep["shadows"]; vp.ssao = keep["ssao"]; vp.maya_lighting = keep["maya"]
     vp.bg_color = keep_bg
     s.set_frame(keep_f)
     vp.update()
@@ -120,8 +124,8 @@ def silhouette_frames(folder, start, end):
     for f in range(start, end + 1):
         pa = os.path.join(folder, "maya.%04d.png" % f); pb = os.path.join(folder, "ritmo.%04d.png" % f)
         ma = os.path.join(folder, "maya_mask.%04d.png" % f); mb = os.path.join(folder, "ritmo_mask.%04d.png" % f)
-        masks = os.path.exists(ma) and os.path.exists(mb)
-        if masks:
+        masks = os.path.exists(ma) and os.path.exists(mb) and _rgb(ma).max() > 4 and _rgb(mb).max() > 4
+        if masks:                       # (an empty mask pass falls back to the beauty images)
             pa, pb = ma, mb
         if not (os.path.exists(pa) and os.path.exists(pb)):
             continue
