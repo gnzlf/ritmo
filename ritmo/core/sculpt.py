@@ -29,20 +29,20 @@ class MeshTopo:
         missing = first < 0
         first[missing] = np.nonzero(missing)[0]
         self.first_nb = first
+        self.ring_ptr = np.searchsorted(self.ring_src, np.arange(nv + 1))      # CSR rows of the 1-ring
 
     def normals(self, P):
-        t = self.tris
-        fn = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]])
-        N = np.zeros_like(P)
-        for k in range(3):
-            np.add.at(N, t[:, k], fn)
-        N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
-        return N
+        from ..engine.adapter import vertex_normals            # numba: ~1 ms for a 50k-vertex mesh
+        return vertex_normals(np.ascontiguousarray(P, np.float64), np.ascontiguousarray(self.tris))
 
-    def frames(self, P):
-        """(nv, 3, 3) rows = tangent, bitangent, normal."""
-        N = self.normals(P)
-        T = P[self.first_nb] - P
+    def frames(self, P, idx=None, N=None):
+        """(nv, 3, 3) rows = tangent, bitangent, normal (only the vertices idx when given)."""
+        N = self.normals(P) if N is None else N
+        if idx is not None:
+            N = N[idx]
+            T = P[self.first_nb[idx]] - P[idx]
+        else:
+            T = P[self.first_nb] - P
         T -= (T * N).sum(1, keepdims=True) * N
         bad = np.linalg.norm(T, axis=1) < 1e-12
         if bad.any():
@@ -52,10 +52,22 @@ class MeshTopo:
         B = np.cross(N, T)
         return np.stack([T, B, N], axis=1)
 
-    def ring_mean(self, P):
-        acc = np.zeros_like(P)
-        np.add.at(acc, self.ring_src, P[self.ring_dst])
-        return acc / np.maximum(self.ring_count, 1.0)[:, None]
+    def ring_mean(self, P, idx=None):
+        """Mean of each vertex's neighbours (only for the vertices idx when given)."""
+        if idx is None:
+            idx = np.arange(self.nv)
+        idx = np.asarray(idx, np.int64)
+        cnt = (self.ring_ptr[idx + 1] - self.ring_ptr[idx]).astype(np.int64)
+        tot = int(cnt.sum())
+        seg = np.repeat(np.arange(len(idx)), cnt)
+        start = np.repeat(self.ring_ptr[idx] - np.concatenate([[0], np.cumsum(cnt)[:-1]]), cnt)
+        nb = P[self.ring_dst[start + np.arange(tot)]]
+        acc = np.stack([np.bincount(seg, nb[:, k], minlength=len(idx)) for k in range(3)], 1)
+        out = acc / np.maximum(cnt, 1)[:, None]
+        lone = cnt == 0
+        if lone.any():
+            out[lone] = P[idx[lone]]
+        return out
 
 
 def interp(keys, frame):
@@ -75,8 +87,15 @@ def interp(keys, frame):
 
 
 def to_world(topo, P, local):
-    F = topo.frames(P)
-    return np.einsum("vk,vkj->vj", local, F)
+    """Local deltas -> world offsets; frames are only built for the vertices that carry a delta."""
+    nz = np.nonzero(np.abs(local).sum(1) > 0.0)[0]
+    out = np.zeros((len(P), 3))
+    if len(nz) == 0:
+        return out
+    if len(nz) > 0.6 * len(P):
+        return np.einsum("vk,vkj->vj", local, topo.frames(P))
+    out[nz] = np.einsum("vk,vkj->vj", local[nz], topo.frames(P, nz))
+    return out
 
 
 def to_local(topo, P, world):

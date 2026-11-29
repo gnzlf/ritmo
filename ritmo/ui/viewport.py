@@ -9,6 +9,10 @@ import OpenGL
 OpenGL.ERROR_CHECKING = False
 OpenGL.ERROR_LOGGING = False
 from OpenGL import GL as gl
+# raw entry points (no PyOpenGL argument wrapping) for the per-object draw loop
+from OpenGL.raw.GL.VERSION.GL_1_1 import glDrawElements as _rDrawElements
+from OpenGL.raw.GL.VERSION.GL_2_0 import glUniform1i as _rUniform1i, glUniform1f as _rUniform1f,     glUniform4f as _rUniform4f
+from OpenGL.raw.GL.VERSION.GL_3_0 import glBindVertexArray as _rBindVertexArray
 from PySide6 import QtCore, QtGui
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
@@ -647,9 +651,8 @@ class Viewport(QOpenGLWidget):
                               "set": si, "static": True, "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
                               "base_dirs": [base_dir], "path": m.get("path", m["name"]), "pid": spid,
                               "pivot": __import__("ritmo.io.sets", fromlist=["x"]).mesh_pivot(P), "anim": m.get("anim"),
-                              "vis": m.get("vis"), "cpu": (stat, pos, nrm, np.asarray(idx, np.uint32).reshape(-1)),
+                              "vis": m.get("vis"),
                               "parts": {x.split(":")[-1] for x in m.get("path", m["name"]).split("/") if x}})
-        self._batch_key = None
 
     # ------------------------------------------------------------------ helpers
     def view_proj(self):
@@ -894,170 +897,71 @@ class Viewport(QOpenGLWidget):
         gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain))
         gl.glUniform1f(self._uloc(p, "mayaLift"), 0.0)
         cur = (0, 1.0, False, 0, 0, None, None, None)     # uniform state already set (useTex, gain, pbr, tex, tile, rgb)
-        covered = set()
-        if color is None:
-            # set objects merged into a few buffers: one draw per material instead of one per object
-            batches, covered = self._set_batches(vis, bases)
-            for b in batches:
-                if mode == 5:
-                    gl.glUniform1f(self._uloc(p, "meshId"), 0.0)
-                gl.glUniform1i(self._uloc(p, "base"), b["base"])
-                gl.glBindVertexArray(b["vao"])
-                if mode == 0:
-                    cur = self._draw_groups(p, b, self._group_states(b), cur, alpha)
-                else:
-                    gl.glDrawElements(gl.GL_TRIANGLES, b["count"], gl.GL_UNSIGNED_INT, None)
+        # every object keeps its own buffers (nothing is merged): the per-object loop uses PyOpenGL's raw entry
+        # points, so hundreds of set objects cost a few milliseconds
+        l_base = self._uloc(p, "base"); l_mid = self._uloc(p, "meshId")
+        l_tex = self._uloc(p, "useTex"); l_col = self._uloc(p, "color")
+        TRI, UINT = gl.GL_TRIANGLES, gl.GL_UNSIGNED_INT
         for k, g in enumerate(self.mesh_gpu):
-            if not vis[k] or (color is not None and g.get("static")) or k in covered:
+            if not vis[k] or (color is not None and g.get("static")):
                 continue
-            gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"], g.get("set"))])
-            gl.glBindVertexArray(g["vao"])
+            _rUniform1i(l_base, bases[(g["ri"], g["mi"], g.get("set"))])
+            _rBindVertexArray(g["vao"])
             if mode == 5:
-                gl.glUniform1f(self._uloc(p, "meshId"), 0.0 if g.get("static") else float(k + 1))
+                _rUniform1f(l_mid, 0.0 if g.get("static") else float(k + 1))
             if g.get("groups") and color is None and mode == 0:
                 cur = self._draw_groups(p, g, self._group_states(g), cur, alpha)
                 continue
             c = color or g["color"]
             if cur[0] != 0:
-                gl.glUniform1i(self._uloc(p, "useTex"), 0)
+                _rUniform1i(l_tex, 0)
             cur = (0, cur[1], cur[2], 0, 0, None, None, None)
-            gl.glUniform4f(self._uloc(p, "color"), c[0], c[1], c[2], alpha)
-            gl.glDrawElements(gl.GL_TRIANGLES, g["count"], gl.GL_UNSIGNED_INT, None)
-        gl.glBindVertexArray(0)
+            _rUniform4f(l_col, c[0], c[1], c[2], alpha)
+            _rDrawElements(TRI, g["count"], UINT, None)
+        _rBindVertexArray(0)
 
     def _group_states(self, g):
-        """Draw list built once per mesh / batch: (first, count, uniform state) per material group."""
+        """Draw list built once per mesh: (first, count, uniform state) per material group."""
         dl = g.get("_dl")
         if dl is None or dl[0] != self.show_textures:
             items = []
             for grp in g["groups"]:
                 first, count, mat, tile = grp[:4]
-                if len(grp) > 4:                      # batch group: (first, count, material dict, tile, base dirs)
-                    md, dirs = mat, grp[4]
-                else:
-                    md, dirs = (g["materials"][mat] if mat < len(g["materials"]) else {}), g["base_dirs"]
+                md, dirs = (g["materials"][mat] if mat < len(g["materials"]) else {}), g["base_dirs"]
                 c = md.get("color") or g["color"]
                 tid = self.textures.for_material(md, tile, dirs) if self.show_textures else 0
                 # Maya VP2 shades physically based materials (standardSurface) much darker than lambert/blinn
                 pbr = bool(md.get("pbr"))
-                items.append((first, count, (1 if tid else 0, float(md.get("weight", 1.0) or 1.0), pbr, tid,
+                items.append((ctypes.c_void_p(first * 4), count, (1 if tid else 0, float(md.get("weight", 1.0) or 1.0), pbr, tid,
                                              tile if tid else 0, c[0], c[1], c[2])))
             dl = g["_dl"] = (self.show_textures, items)
         return dl[1]
 
     def _draw_groups(self, p, g, items, cur, alpha):
+        TRI, UINT = gl.GL_TRIANGLES, gl.GL_UNSIGNED_INT
+        l_col = self._uloc(p, "color")
         for first, count, st in items:
             # uniforms only when they change: hundreds of material groups per frame in a crowd shot
-            pbr = st[2]; tid = st[3]; tile = st[4]; c = st[5:]
             if st != cur:
+                pbr = st[2]; tid = st[3]; tile = st[4]
                 if st[0] != cur[0]:
-                    gl.glUniform1i(self._uloc(p, "useTex"), st[0])
+                    _rUniform1i(self._uloc(p, "useTex"), st[0])
                 if st[1] != cur[1]:
-                    gl.glUniform1f(self._uloc(p, "texGain"), st[1])
+                    _rUniform1f(self._uloc(p, "texGain"), st[1])
                 if pbr != cur[2]:
-                    gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain * (0.36 if pbr else 1.0)))
-                    gl.glUniform1f(self._uloc(p, "mayaLift"), 0.03 if pbr else 0.0)
+                    _rUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain * (0.36 if pbr else 1.0)))
+                    _rUniform1f(self._uloc(p, "mayaLift"), 0.03 if pbr else 0.0)
                 if tid and (tid != cur[3] or tile != cur[4]):
                     gl.glActiveTexture(gl.GL_TEXTURE6)
                     gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
-                    gl.glUniform1i(self._uloc(p, "diffTex"), 6)
+                    _rUniform1i(self._uloc(p, "diffTex"), 6)
                     gl.glUniform2f(self._uloc(p, "tileOff"), float((tile - 1001) % 10), float((tile - 1001) // 10))
                     gl.glActiveTexture(gl.GL_TEXTURE0)
                 if st[5:] != cur[5:]:
-                    gl.glUniform4f(self._uloc(p, "color"), c[0], c[1], c[2], alpha)
+                    _rUniform4f(l_col, st[5], st[6], st[7], alpha)
                 cur = st
-            gl.glDrawElements(gl.GL_TRIANGLES, count, gl.GL_UNSIGNED_INT, ctypes.c_void_p(first * 4))
+            _rDrawElements(TRI, count, UINT, first)        # first: byte offset (c_void_p) of the group
         return cur
-
-    # ------------------------------------------------------------------ set batching
-    def _free_batches(self):
-        for b in getattr(self, "_batches", None) or []:
-            gl.glDeleteVertexArrays(1, [b["vao"]])
-            gl.glDeleteBuffers(3, [b["vbo"], b["dvbo"], b["ebo"]])
-        self._batches = []
-
-    def _set_batches(self, vis, bases):
-        """Visible set objects without keyed visibility, merged per set in palette order. Each vertex keeps the
-        palette row of its object, so set dressing and animated props still move. Rebuilt when visibility changes."""
-        # visibility that only changes with layers / outliner / show menu (keyed-visibility objects are never batched)
-        key = (getattr(self, "_vis_base_key", None), tuple(self._vis_base) if hasattr(self, "_vis_base") else tuple(vis))
-        if getattr(self, "_batch_key", None) == key:
-            return self._batches, self._batch_covered
-        self._free_batches()
-        covered = set()
-        if os.environ.get("RITMO_NO_SET_BATCH") != "1":
-            run = []
-            nverts = 0
-            for k, g in enumerate(self.mesh_gpu):
-                ok = bool(g.get("static")) and self._vis_base[k] and g.get("vis") is None and g.get("cpu") is not None
-                if ok and run:
-                    prev = run[-1][1]
-                    if (g["set"] != prev["set"]
-                            or bases[(g["ri"], g["mi"], g["set"])] != bases[(prev["ri"], prev["mi"], prev["set"])] + 1
-                            or nverts + len(g["cpu"][1]) > 4000000):
-                        self._flush_batch(run, bases, covered)
-                        run = []; nverts = 0
-                if ok:
-                    run.append((k, g)); nverts += len(g["cpu"][1])
-                else:
-                    self._flush_batch(run, bases, covered)
-                    run = []; nverts = 0
-            self._flush_batch(run, bases, covered)
-        self._batch_key = key
-        self._batch_covered = covered
-        return self._batches, covered
-
-    def _flush_batch(self, run, bases, covered):
-        if len(run) >= 2:
-            self._batches.append(self._make_batch(run, bases))
-            covered.update(k for k, _g in run)
-
-    def _make_batch(self, run, bases):
-        g0 = run[0][1]
-        base0 = bases[(g0["ri"], g0["mi"], g0["set"])]
-        stats, poss, nrms = [], [], []
-        by_mat = {}
-        voff = 0
-        for i, (k, g) in enumerate(run):
-            stat, pos, nrm, idx = g["cpu"]
-            st = stat.copy()
-            st[:, 0] = float(i)                    # palette row of this object, relative to the batch base
-            stats.append(st); poss.append(pos); nrms.append(nrm)
-            for first, count, mat, tile in g["groups"]:
-                md = g["materials"][mat] if mat < len(g["materials"]) else {}
-                sig = (md.get("name"), md.get("texture"), tuple(md.get("color") or g["color"]), md.get("weight"),
-                       bool(md.get("pbr")), tile, tuple(g["base_dirs"]))
-                e = by_mat.setdefault(sig, [md, tile, g["base_dirs"], []])
-                e[3].append(idx[first:first + count] + np.uint32(voff))
-            voff += len(pos)
-        groups, chunks, first = [], [], 0
-        for md, tile, dirs, parts in by_mat.values():
-            ix = np.concatenate(parts).astype(np.uint32)
-            groups.append((first, len(ix), md, tile, dirs))
-            chunks.append(ix)
-            first += len(ix)
-        idx = np.ascontiguousarray(np.concatenate(chunks) if chunks else np.zeros(0, np.uint32))
-        stat = np.ascontiguousarray(np.vstack(stats), np.float32)
-        dyn = np.ascontiguousarray(np.concatenate([np.vstack(poss).reshape(-1), np.vstack(nrms).reshape(-1)]), np.float32)
-        nv = voff
-        vao = gl.glGenVertexArrays(1); vbo = gl.glGenBuffers(1); ebo = gl.glGenBuffers(1); dvbo = gl.glGenBuffers(1)
-        gl.glBindVertexArray(vao)
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
-        gl.glBufferData(gl.GL_ARRAY_BUFFER, stat.nbytes, stat, gl.GL_STATIC_DRAW)
-        for loc, size, off in ((2, 4, 0), (3, 4, 16), (4, 1, 32), (5, 2, 36)):
-            gl.glEnableVertexAttribArray(loc)
-            gl.glVertexAttribPointer(loc, size, gl.GL_FLOAT, False, 44, ctypes.c_void_p(off))
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, dvbo)
-        gl.glBufferData(gl.GL_ARRAY_BUFFER, dyn.nbytes, dyn, gl.GL_STATIC_DRAW)
-        gl.glEnableVertexAttribArray(0)
-        gl.glVertexAttribPointer(0, 3, gl.GL_FLOAT, False, 0, ctypes.c_void_p(0))
-        gl.glEnableVertexAttribArray(1)
-        gl.glVertexAttribPointer(1, 3, gl.GL_FLOAT, False, 0, ctypes.c_void_p(nv * 12))
-        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, ebo)
-        gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, idx.nbytes, idx, gl.GL_STATIC_DRAW)
-        gl.glBindVertexArray(0)
-        return {"vao": vao, "vbo": vbo, "dvbo": dvbo, "ebo": ebo, "count": int(idx.size), "base": base0,
-                "groups": groups, "color": g0["color"], "n": len(run)}
 
     def paintGL(self):
         t0 = time.perf_counter()
@@ -1074,6 +978,8 @@ class Viewport(QOpenGLWidget):
         scene = self.app.scene
         vp = self.view_proj()
         snaps = scene.snapshot(scene.frame, live=self.drag is not None) if scene.rigs else []
+        if self.stroke is not None:
+            snaps = self._stroke_snaps(snaps)
         self.snaps = snaps
         dof = self._dof_target()          # depth of field: render the scene offscreen, then blur by depth
         target = dof if dof else self.defaultFramebufferObject()
@@ -2167,7 +2073,7 @@ void main() {
             grease.release(self, e)
             return
         if self.stroke is not None:
-            self.stroke = None
+            self._sculpt_end()
             self.poseEdited.emit(True)
             self.update()
             return
@@ -2212,19 +2118,51 @@ void main() {
             self.update()
 
     # ------------------------------------------------------------------ sculpt layer
+    # A stroke never re-evaluates the rig per dab: the pose is fixed while painting, so the surface without the
+    # sculpt layer and its local frames are taken once per touched mesh, every dab only touches the vertices under
+    # the brush, and the viewport shows the stroke's meshes directly. The rig's frame cache is refreshed at the end.
     def _sculpt_begin(self, pos, invert):
         if not self.app.scene.rigs:
             return
-        self.app.scene.checkpoint()
-        self.stroke = {"last": pos, "invert": invert, "depth": self.mesh_depth()}
+        self._sculpt_end()
+        scene = self.app.scene
+        scene.checkpoint()
+        self.stroke = {"last": pos, "invert": invert, "depth": self.mesh_depth(), "f": int(round(scene.frame)),
+                       "rigs": {}, "meshes": {}, "bbox": {}, "show": {}, "changed": set()}
         self._sculpt_apply(pos)
 
-    def _sculpt_apply(self, pos):
-        from ..core.sculpt import interp, to_local
-        scene = self.app.scene
-        f = int(round(scene.frame))
+    def _sculpt_end(self):
         st = self.stroke
-        snaps = scene.snapshot(f)          # cached frame; only the rigs the brush touches are re-evaluated
+        self.stroke = None
+        if st and st.get("changed"):
+            # sculpt keys interpolate: every frame of the touched rigs can change
+            self.app.scene.invalidate(rigs=sorted(st["changed"]))
+
+    def _stroke_mesh(self, ri, mi, P_shown):
+        """Stroke data of one mesh: surface without the sculpt layer, its frames / normals, the shown points."""
+        st = self.stroke
+        e = st["meshes"].get((ri, mi))
+        if e is None:
+            scene = self.app.scene
+            inst = scene.rigs[ri]
+            raw = st["rigs"].get(ri)
+            if raw is None:                                # one evaluation per rig per stroke
+                inst.apply(st["f"], scene.pending_for(ri), True)
+                raw = st["rigs"][ri] = [np.array(m, float) for m in inst.rig.snapshot()["mesh"]]
+            topo = inst.topo(mi)
+            P0 = raw[mi]
+            e = st["meshes"][(ri, mi)] = {"P0": P0, "F0": topo.frames(P0), "topo": topo,
+                                          "cur": np.array(P_shown, float), "N": None}
+        return e
+
+    def _sculpt_apply(self, pos):
+        from ..core.sculpt import interp
+        scene = self.app.scene
+        st = self.stroke
+        if st is None:
+            return
+        f = st["f"]
+        snaps = scene.snapshot(f)          # cached frame (the stroke's own meshes replace the touched ones)
         VP = self.view_proj()
         iVP = np.linalg.inv(VP)
         W, H = max(1, self.width()), max(1, self.height())
@@ -2233,25 +2171,42 @@ void main() {
         R = float(self.brush["radius"])
         typ = self.brush["type"]
         s = float(self.brush["strength"]) * (-1.0 if st["invert"] else 1.0)
-        # brush size in world units at the target distance (for push / inflate step size)
         tan_half = 1.0 / max(abs(float(self.cam.proj(W / H)[1, 1])), 1e-6)
         eye = np.asarray(self.cam.eye(), float)
         dmouse = np.array([pos.x() - st["last"].x(), pos.y() - st["last"].y()])
         st["last"] = pos
         px, py = pos.x(), pos.y()
-        changed = set()
+        touched = False
         for ri, inst in enumerate(scene.rigs):
-            if not inst.visible:
+            if not inst.visible or ri >= len(snaps) or snaps[ri] is None:
                 continue
-            raw = None                                 # deformed, without the sculpt layer (frames)
+            wgt = float(inst.sculpt_weight) if inst.sculpt_on else 0.0
             for mi, m in enumerate(inst.rig.meshes):
-                g = next((x for x in self.mesh_gpu if not x.get("static") and x.get("ri") == ri and x.get("mi") == mi), None)
-                if g is not None and not self._rig_mesh_visible(g):
-                    continue
-                P = np.asarray(snaps[ri]["mesh"][mi], float)
-                if P.ndim != 2 or len(P) != m["n"]:
-                    continue
-                hom = np.c_[P, np.ones(len(P))] @ VP
+                e = st["meshes"].get((ri, mi))
+                if e is not None:
+                    P = e["cur"]
+                else:
+                    P = np.asarray(snaps[ri]["mesh"][mi])
+                    if P.ndim != 2 or len(P) != m["n"]:
+                        continue
+                    g = next((x for x in self.mesh_gpu if not x.get("static") and x.get("ri") == ri and x.get("mi") == mi), None)
+                    if g is not None and not self._rig_mesh_visible(g):
+                        continue
+                    # quick reject: the mesh's screen box against the brush circle
+                    bb = st["bbox"].get((ri, mi))
+                    if bb is None:
+                        lo, hi = P.min(0), P.max(0)
+                        pad = float((hi - lo).max()) * 0.1
+                        bb = st["bbox"][(ri, mi)] = np.array([[x, y, z, 1.0] for x in (lo[0] - pad, hi[0] + pad)
+                                                              for y in (lo[1] - pad, hi[1] + pad)
+                                                              for z in (lo[2] - pad, hi[2] + pad)])
+                    hb = bb @ VP
+                    if (hb[:, 3] > 1e-6).all():
+                        bx = ((hb[:, 0] / hb[:, 3]) * 0.5 + 0.5) * W
+                        by = (1 - ((hb[:, 1] / hb[:, 3]) * 0.5 + 0.5)) * H
+                        if bx.max() < px - R or bx.min() > px + R or by.max() < py - R or by.min() > py + R:
+                            continue
+                hom = P @ VP[:3] + VP[3]
                 front = hom[:, 3] > 1e-6
                 ndc = np.zeros((len(P), 3))
                 ndc[front] = hom[front, :3] / hom[front, 3:4]
@@ -2271,48 +2226,73 @@ void main() {
                     idx = np.nonzero(sel)[0]
                 if len(idx) == 0:
                     continue
+                e = self._stroke_mesh(ri, mi, P)
+                P = e["cur"]
                 w = (1.0 - d2[idx] / (R * R)) ** 2
                 world_px = 2.0 * float(np.linalg.norm(P[idx] - eye, axis=1).mean()) * tan_half / H
-                topo = inst.topo(mi)
                 keys = inst.sculpt.setdefault(mi, {})
                 if f not in keys:
                     cur = interp(keys, f)
                     keys[f] = cur.copy() if cur is not None else np.zeros((m["n"], 3))
+                F0 = e["F0"][idx]
                 if typ == "erase":
                     keys[f][idx] *= (1.0 - np.clip(abs(s) * w, 0, 1))[:, None]
-                    changed.add(ri)
-                    continue
-                N = topo.normals(P)
-                if typ == "push":
-                    avg = (N[idx] * w[:, None]).sum(0); avg /= max(np.linalg.norm(avg), 1e-12)
-                    dW = np.outer(w, avg) * s * world_px * R * 0.08
-                elif typ == "inflate":
-                    dW = N[idx] * (w * s * world_px * R * 0.08)[:, None]
-                elif typ == "smooth":
-                    M = topo.ring_mean(P)
-                    dW = (M[idx] - P[idx]) * np.clip(abs(s) * w * 1.5, 0, 1)[:, None]
-                elif typ == "grab":
-                    # move along the view plane at each vertex depth, following the mouse
-                    a = np.c_[ndc[idx, 0], ndc[idx, 1], ndc[idx, 2], np.ones(len(idx))]
-                    b = a.copy()
-                    b[:, 0] += dmouse[0] / W * 2.0
-                    b[:, 1] -= dmouse[1] / H * 2.0
-                    wa = a @ iVP; wb = b @ iVP
-                    wa = wa[:, :3] / wa[:, 3:4]; wb = wb[:, :3] / wb[:, 3:4]
-                    dW = (wb - wa) * w[:, None]
                 else:
-                    continue
-                full = np.zeros((m["n"], 3)); full[idx] = dW
-                if raw is None:
-                    inst.apply(f, scene.pending_for(ri), True)
-                    raw = inst.rig.snapshot()["mesh"]
-                P0 = np.asarray(raw[mi], float)
-                keys[f] += to_local(topo, P0, full)
-                changed.add(ri)
-        if changed:
-            scene.invalidate([f], rigs=sorted(changed))
+                    if e["N"] is None:
+                        e["N"] = e["topo"].normals(P)
+                    Nn = e["N"][idx]
+                    if typ == "push":
+                        avg = (Nn * w[:, None]).sum(0)
+                        avg /= max(np.linalg.norm(avg), 1e-12)
+                        dW = np.outer(w, avg) * s * world_px * R * 0.08
+                    elif typ == "inflate":
+                        dW = Nn * (w * s * world_px * R * 0.08)[:, None]
+                    elif typ == "smooth":
+                        dW = (e["topo"].ring_mean(P, idx) - P[idx]) * np.clip(abs(s) * w * 1.5, 0, 1)[:, None]
+                    elif typ == "grab":
+                        a = np.c_[ndc[idx, 0], ndc[idx, 1], ndc[idx, 2], np.ones(len(idx))]
+                        b = a.copy()
+                        b[:, 0] += dmouse[0] / W * 2.0
+                        b[:, 1] -= dmouse[1] / H * 2.0
+                        wa = a @ iVP
+                        wb = b @ iVP
+                        wa = wa[:, :3] / wa[:, 3:4]
+                        wb = wb[:, :3] / wb[:, 3:4]
+                        dW = (wb - wa) * w[:, None]
+                    else:
+                        continue
+                    keys[f][idx] += np.einsum("vj,vkj->vk", dW, F0)
+                # shown surface: raw + weighted sculpt, rewritten only where the brush was
+                P[idx] = e["P0"][idx] + np.einsum("vk,vkj->vj", keys[f][idx], F0) * wgt
+                e["N"] = e["topo"].normals(P)
+                st["show"][(ri, mi)] = (P.astype(np.float32), e["N"].astype(np.float32))
+                st["changed"].add(ri)
+                touched = True
+        if touched:
             self.poseEdited.emit(False)
         self.update()
+
+    def _stroke_snaps(self, snaps):
+        """The frame's snapshots with the meshes of the stroke in progress."""
+        st = self.stroke
+        if not st or not st.get("show") or int(round(self.app.scene.frame)) != st["f"]:
+            return snaps
+        out = list(snaps)
+        done = {}
+        for (ri, mi), (P, N) in st["show"].items():
+            if ri >= len(out) or out[ri] is None:
+                continue
+            sn = done.get(ri)
+            if sn is None:
+                sn = done[ri] = dict(out[ri])
+                sn.pop("_gpu", None)
+                sn["mesh"] = list(sn["mesh"])
+                sn["nrm"] = list(sn.get("nrm") or [])
+                out[ri] = sn
+            sn["mesh"][mi] = P
+            if mi < len(sn["nrm"]):
+                sn["nrm"][mi] = N
+        return out
 
     def _persp_from_scene_cam(self):
         sc = self.scene_cam

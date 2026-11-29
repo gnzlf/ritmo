@@ -34,8 +34,14 @@ def run():
     vp._sculpt_begin(pos, False)
     for k in range(5):
         vp._sculpt_apply(pos + QtCore.QPointF(k, 0))
-    vp.stroke = None; w.pose_changed(True)
+    shown = {mi: np.asarray(P, float).copy() for (ri, mi), (P, N) in vp.stroke["show"].items()}
+    vp._sculpt_end(); w.pose_changed(True)
     snap1 = [np.asarray(m, float) for m in s.evaluate(s.frame)[0]["mesh"]]
+    dshow = max(float(np.abs(snap1[mi] - P).max()) for mi, P in shown.items())
+    check("stroke preview matches the evaluated rig", dshow < 1e-3, "max %.2e on %d meshes" % (dshow, len(shown)))
+    cached = s.snapshot(s.frame)[0]["mesh"]
+    dc = max(float(np.abs(np.asarray(cached[mi], float) - snap1[mi]).max()) for mi in shown)
+    check("frame cache refreshed after the stroke", dc < 1e-3, "max %.2e" % dc)
     moved = max(float(np.abs(a - b).max()) for a, b in zip(snap0, snap1))
     check("push brush moves the surface", moved > 1e-4, "max %.4f" % moved)
     check("sculpt key created on this frame", any(s.frame in k for k in inst.sculpt.values()))
@@ -51,7 +57,7 @@ def run():
     # other brushes run
     for typ in ("inflate", "smooth", "grab", "erase"):
         vp.brush["type"] = typ
-        vp._sculpt_begin(pos, False); vp._sculpt_apply(pos + QtCore.QPointF(6, 4)); vp.stroke = None
+        vp._sculpt_begin(pos, False); vp._sculpt_apply(pos + QtCore.QPointF(6, 4)); vp._sculpt_end()
     check("all brushes run", True)
     # save / load keeps it
     path = os.path.join(tempfile.mkdtemp(), "sculpt_test.toolanim")
