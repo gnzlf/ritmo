@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.9.11). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.10.0). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -39,6 +39,7 @@ Outside the program (no window) the same commands work on a scene of their own:
 - [Keys](#keys)
 - [Animation layers](#animation-layers)
 - [World space](#world-space)
+- [Constraints](#constraints)
 - [Tools](#tools)
 - [Poses](#poses)
 - [Viewport and UI](#viewport-and-ui)
@@ -345,6 +346,27 @@ World distance between two controls.
 ### `ta.world_position(control, frame=None)`
 
 (x, y, z) world position of a control.
+
+
+## Constraints
+
+### `ta.bake_constraint(name, start=None, end=None)`
+
+Key the constrained channels on every frame (default: playback range) and remove the constraint.
+
+### `ta.constraints()`
+
+Constraints in the scene: [{"name", "type", "driven", "targets"}].
+
+### `ta.create_constraint(type, targets, driven, maintain_offset=True)`
+
+Maya-style constraint (parent, point, orient, scale): `driven` ("rig:control") follows `targets`
+(["rig:control_or_joint", ...]). Returns the constraint node ("constraints:NAME") with keyable weights
+w0, w1... and blend.
+
+### `ta.delete_constraint(name)`
+
+Remove a constraint (the control goes back to its own animation).
 
 
 ## Tools

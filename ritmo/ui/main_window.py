@@ -100,6 +100,17 @@ class MainWindow(QtWidgets.QMainWindow):
         ctrl_dock.raise_()
         gd = self._dock("Graph Editor", self.graph, QtCore.Qt.BottomDockWidgetArea)
         gd.setMinimumHeight(220)
+        from .crowd_panel import CrowdPanel
+        self.crowd_panel = CrowdPanel(self)
+        crd = self._dock("Crowd", self.crowd_panel, QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(ctrl_dock, crd)
+        crd.hide()
+        from .node_editor import NodeEditor
+        self.node_editor = NodeEditor(self)
+        nd = self._dock("Node Editor", self.node_editor, QtCore.Qt.BottomDockWidgetArea)
+        self.tabifyDockWidget(gd, nd)
+        nd.hide()
+        gd.raise_()
 
         # Maya: the left side shows the Outliner (and the Reference Editor); the other tools are windows you open
         # from Windows / the shelf (Sculpt and Grease Pencil open themselves with their tool)
@@ -279,6 +290,8 @@ class MainWindow(QtWidgets.QMainWindow):
         act(wn, "Channel Box / Layer Editor", lambda: self.toggle_dock("Channel Box", True))
         act(wn, "Outliner", lambda: self.toggle_dock("Outliner", True))
         act(wn, "Graph Editor", lambda: self.toggle_dock("Graph Editor"))
+        act(wn, "Node Editor", self.open_node_editor)
+        act(wn, "Crowd", lambda: self.toggle_dock("Crowd", True))
         act(wn, "Reference Editor", lambda: (self.toggle_dock("Reference Editor", True), self.ref_editor.rebuild()))
         act(wn, "Camera Attributes", self.camera_attributes)
         wn.addSeparator()
@@ -350,6 +363,23 @@ class MainWindow(QtWidgets.QMainWindow):
         act(self.deform_menu, "Select Deformer Handles", self.select_deformer_handles)
         act(self.deform_menu, "Delete Selected Deformers", self.delete_selected_deformers)
 
+        cm = mb.addMenu("C&rowd")
+        act(cm, "Crowd Panel (variants, clips, scatter)", lambda: self.toggle_dock("Crowd", True))
+        act(cm, "Edit Agents (select / move / turn)", lambda: (self.toggle_dock("Crowd", True), self.crowd_panel.edit_b.setChecked(True)))
+        act(cm, "Scatter", lambda: (self.toggle_dock("Crowd", True), self.crowd_panel.scatter()))
+        act(cm, "Show / Hide Crowd", lambda: self.crowd_panel.toggle_visible())
+
+        self.constrain_menu = mb.addMenu("&Constrain")
+        for typ, label in (("parent", "Parent"), ("point", "Point"), ("orient", "Orient"), ("scale", "Scale")):
+            act(self.constrain_menu, label, lambda t=typ: self.create_constraint(t))
+        self.mo_act = QtGui.QAction("Maintain Offset", self, checkable=True)
+        self.mo_act.setChecked(True)
+        self.constrain_menu.addAction(self.mo_act)
+        self.constrain_menu.addSeparator()
+        act(self.constrain_menu, "Select Constraint Nodes (weights / blend)", self.select_constraint_nodes)
+        act(self.constrain_menu, "Bake Constraints of Selected", self.bake_selected_constraints)
+        act(self.constrain_menu, "Delete Constraints of Selected", self.delete_selected_constraints)
+
         h = mb.addMenu("&Help")
         act(h, "Scripting Reference (docs/API.md)", self.open_api_docs)
         act(h, "Rig Report", self.rig_report)
@@ -391,6 +421,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.set_selection(sel)
 
     def set_selection(self, sel, from_outliner=False):
+        self._inspected = None
         self.selection = list(dict.fromkeys(sel))
         if self.selection:
             self._last_sel_kind = "ctrl"
@@ -597,13 +628,71 @@ class MainWindow(QtWidgets.QMainWindow):
             self.attr_editor.refresh(force=True)
         self.viewport.update()
 
+    # ----------------------------------------------------------------- constraints (Constrain menu)
+    def _helper_rig(self, ri):
+        r = self.scene.rigs[ri].rig
+        return getattr(r, "is_deformer_rig", False) or getattr(r, "is_constraint_rig", False)
+
+    def create_constraint(self, typ):
+        """Maya order: select the target(s), then the control to constrain last."""
+        sel = [x for x in self.selection if not self._helper_rig(x[0])]
+        if len(sel) < 2:
+            self.status.showMessage("Select the target(s), then the control to constrain (last)", 4000)
+            return None
+        try:
+            name = self.scene.add_constraint(typ, sel[-1], sel[:-1], maintain_offset=self.mo_act.isChecked())
+        except ValueError as e:
+            self.status.showMessage(str(e), 5000)
+            return None
+        self._after_constraints()
+        self.status.showMessage("%s: %s follows %s (weights / blend in the Channel Box: Constrain > Select "
+                                "Constraint Nodes)" % (name, sel[-1][1], ", ".join(n for _r, n in sel[:-1])), 6000)
+        return name
+
+    def _after_constraints(self):
+        self._chan_cache = {}
+        self.viewport.rebuild()
+        self.outliner.rebuild()
+        self.pose_changed(True)
+
+    def _constraints_of_selection(self):
+        sel = {(self.scene.rigs[ri].namespace, n) for ri, n in self.selection}
+        cr = self.scene.constraint_rig()
+        cri = self.scene.rigs.index(cr) if cr is not None else None
+        out = []
+        for c in self.scene.constraints:
+            if tuple(c["driven"]) in sel or (cri is not None and (cri, c["name"]) in self.selection):
+                out.append(c["name"])
+        return out
+
+    def select_constraint_nodes(self):
+        cr = self.scene.constraint_rig()
+        if cr is None:
+            return
+        names = self._constraints_of_selection() or [c["name"] for c in self.scene.constraints]
+        self.set_selection([(self.scene.rigs.index(cr), n) for n in names])
+
+    def bake_selected_constraints(self):
+        names = self._constraints_of_selection()
+        for n in names:
+            self.scene.bake_constraint(n)
+        self._after_constraints()
+        self.status.showMessage("Baked %d constraint(s) to keys" % len(names), 4000)
+
+    def delete_selected_constraints(self):
+        names = self._constraints_of_selection()
+        for n in names:
+            self.scene.delete_constraint(n)
+        self.selection = [x for x in self.selection if x[0] < len(self.scene.rigs)]
+        self._after_constraints()
+
     # ----------------------------------------------------------------- deformers (Deform menu)
     def _deformer_targets(self):
         geo = [g for g in (getattr(self, "geo_selection", []) or [])
-               if not getattr(self.scene.rigs[g[0]].rig, "is_deformer_rig", False)]
+               if not self._helper_rig(g[0])]
         if geo:
             return geo
-        ris = sorted({ri for ri, _n in self.selection if not getattr(self.scene.rigs[ri].rig, "is_deformer_rig", False)})
+        ris = sorted({ri for ri, _n in self.selection if not self._helper_rig(ri)})
         return [(ri, mi) for ri in ris for mi, m in enumerate(self.scene.rigs[ri].rig.meshes) if m.get("dynamic")]
 
     def create_deformer(self, typ):
@@ -677,6 +766,21 @@ class MainWindow(QtWidgets.QMainWindow):
         d.setVisible(vis)
         if vis:
             d.raise_()
+
+    def open_node_editor(self):
+        self.toggle_dock("Node Editor", True)
+        self.node_editor.graph_selection()
+
+    def inspect_node(self, ri, name):
+        """Show any rig node in the Attribute Editor (controls also become the selection)."""
+        inst = self.scene.rigs[ri]
+        if name in {n.name for n in inst.rig.controls}:
+            self._inspected = None
+            if (ri, name) not in self.selection:
+                self.set_selection([(ri, name)])
+        else:
+            self._inspected = (ri, name)
+        self.attr_editor.refresh(force=True)
 
     def show_attribute_editor(self):
         """Maya Ctrl+A: Attribute Editor (again: back to the Channel Box)."""
@@ -983,16 +1087,30 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pose_changed(True)
 
     def undo(self):
+        n = len(self.scene.rigs)
         if self.scene.undo():
-            self.layers_panel.rebuild(); self.layer_editor.rebuild()
-            self.viewport._vis_key = None; self.viewport._vis_base_key = None; self.viewport._cb_data_key = None
-            self.pose_changed(True)
+            self._after_history(n)
 
     def redo(self):
+        n = len(self.scene.rigs)
         if self.scene.redo():
-            self.layers_panel.rebuild(); self.layer_editor.rebuild()
-            self.viewport._vis_key = None; self.viewport._vis_base_key = None; self.viewport._cb_data_key = None
-            self.pose_changed(True)
+            self._after_history(n)
+
+    def _after_history(self, nrigs_before):
+        s = self.scene
+        # helper rigs (deformers / constraints) can come and go with the history: keep a valid selection
+        self.selection = [(ri, n) for ri, n in self.selection if ri < len(s.rigs) and n in s.rigs[ri].rig.nodes]
+        self.geo_selection = [g for g in (getattr(self, "geo_selection", []) or []) if g[0] < len(s.rigs)]
+        if len(s.rigs) != nrigs_before:
+            self._chan_cache = {}
+            self.viewport.rebuild(); self.outliner.rebuild()
+        self.layers_panel.rebuild(); self.layer_editor.rebuild()
+        if hasattr(self, "crowd_panel"):
+            ids = {a["id"] for a in (self.scene.crowd or {}).get("agents", [])}
+            self.crowd_sel = [i for i in getattr(self, "crowd_sel", []) if i in ids]
+            self.crowd_panel.refresh()
+        self.viewport._vis_key = None; self.viewport._vis_base_key = None; self.viewport._cb_data_key = None
+        self.pose_changed(True)
 
     # ----------------------------------------------------------------- animation tools
     def _selected_controls(self):
@@ -1131,6 +1249,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _after_load(self):
         self._chan_cache = {}
         self.selection = []
+        self.crowd_sel = []
+        if hasattr(self, "crowd_panel"):
+            self.crowd_panel.refresh()
+            if getattr(self.scene, "crowd", None) and self.scene.crowd.get("agents"):
+                self.crowd_panel.ensure_baked()
         self.anim_start.setValue(self.scene.start)
         self.anim_end.setValue(self.scene.end)
         self.start_spin.setValue(self.scene.start)
@@ -1316,8 +1439,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.reference_set(res["props"])
                 if self.scene.sets:
                     self.scene.sets[-1]["name"] = "scene props"
-        for st in self.scene.sets[nsets0:]:       # Maya display layers drive what is shown, like in Maya
-            st["layers"] = {k: dict(v) for k, v in layers.items()}
+        for k, v in layers.items():                # Maya display layers drive what is shown, like in Maya
+            self.scene.shot_layers.setdefault(k, dict(v))
+        for st in self.scene.sets[nsets0:]:
+            st["layers"] = self.scene.shot_layers
+        self.scene.apply_display_layers(False)
         if layers:
             self.viewport.update()
             if hasattr(self, "layer_editor"):

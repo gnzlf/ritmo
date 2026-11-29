@@ -34,23 +34,25 @@ class Timeline(QtWidgets.QWidget):
         self.clipboard = None      # {(ri, cid): [(dt, value, itype, otype, islope, oslope, broken)]}
 
     # ------------------------------------------------------------------ mapping
+    # Maya: frame f is the cell [f, f + 1); its tick, number, key and the current-frame block start at the
+    # cell's left edge
     def _x(self, f):
         s = self.app.scene
         w = self.width() - 20
-        return 10 + (f - s.start) / max(1, s.end - s.start) * w
+        return 10 + (f - s.start) / max(1, s.end + 1 - s.start) * w
 
     def _f(self, x):
         s = self.app.scene
         w = self.width() - 20
-        return s.start + (x - 10) / max(1, w) * (s.end - s.start)
+        return s.start + (x - 10) / max(1, w) * (s.end + 1 - s.start)
 
     def _frame_px(self):
         s = self.app.scene
-        return (self.width() - 20) / max(1, s.end - s.start)
+        return (self.width() - 20) / max(1, s.end + 1 - s.start)
 
     def _rf(self, x):
         s = self.app.scene
-        return int(max(s.start, min(s.end, round(self._f(x)))))
+        return int(max(s.start, min(s.end, math.floor(self._f(x)))))
 
     # ------------------------------------------------------------------ targets
     def targets(self):
@@ -91,12 +93,12 @@ class Timeline(QtWidgets.QWidget):
         s = self.app.scene
         p.fillRect(self.rect(), QtGui.QColor(68, 68, 68))           # Maya time slider grey
         h = self.height()
-        p.fillRect(QtCore.QRectF(self._x(s.start - 0.5), 0, self._x(s.end + 0.5) - self._x(s.start - 0.5), h),
+        p.fillRect(QtCore.QRectF(self._x(s.start), 0, self._x(s.end + 1) - self._x(s.start), h),
                    QtGui.QColor(82, 82, 82))
         cached = getattr(s, "cache", {})
         for f in range(s.start, s.end + 1):                         # cache bar
             if f in cached:
-                x0 = self._x(f - 0.5); x1 = self._x(f + 0.5)
+                x0 = self._x(f); x1 = self._x(f + 1)
                 p.fillRect(QtCore.QRectF(x0, h - 3, x1 - x0 + 0.5, 3), QtGui.QColor(70, 150, 90))
         span = max(1, s.end - s.start)
         step = 1
@@ -117,7 +119,7 @@ class Timeline(QtWidgets.QWidget):
         self._draw_audio(p, s, h)
         for bm in getattr(s, "bookmarks", []) or []:                # time slider bookmarks
             c = QtGui.QColor(*bm.get("color", (90, 140, 220)))
-            x0 = self._x(bm["start"] - 0.5); x1 = self._x(bm.get("end", bm["start"]) + 0.5)
+            x0 = self._x(bm["start"]); x1 = self._x(bm.get("end", bm["start"]) + 1)
             band = QtGui.QColor(c); band.setAlpha(70)
             p.fillRect(QtCore.QRectF(x0, 0, max(3.0, x1 - x0), h), band)
             p.fillRect(QtCore.QRectF(x0, 0, max(3.0, x1 - x0), 4), c)
@@ -131,11 +133,11 @@ class Timeline(QtWidgets.QWidget):
                 col = QtGui.QColor.fromRgbF(*lay.get("color", [1, 0.55, 0.1])[:3])
                 for k in lay.get("frames", {}):
                     x = self._x(int(float(k)))
-                    p.fillRect(QtCore.QRectF(x - 3, 0, 6, 5), col)
+                    p.fillRect(QtCore.QRectF(x, 0, max(3.0, self._frame_px()), 5), col)
         fpx = self._frame_px()
         if self.range:                                              # selected range (red band, Maya)
             a, b = self.range
-            x0 = self._x(a - 0.5); x1 = self._x(b + 0.5)
+            x0 = self._x(a); x1 = self._x(b + 1)
             p.fillRect(QtCore.QRectF(x0, 0, x1 - x0, h), RANGE)
             p.setPen(QtGui.QPen(RANGE_EDGE, 1))
             p.drawRect(QtCore.QRectF(x0, 0, x1 - x0, h - 1))
@@ -145,19 +147,19 @@ class Timeline(QtWidgets.QWidget):
         cur = s.frame
         for t in self.key_times():
             x = self._x(t)
-            p.fillRect(QtCore.QRectF(x - kw / 2, 2, kw, h - 6), KEY_CUR if abs(t - cur) < 1e-6 else KEY)
+            p.fillRect(QtCore.QRectF(x, 2, kw, h - 6), KEY_CUR if abs(t - cur) < 1e-6 else KEY)
         x = self._x(cur)                                            # current frame block + number
         bw = max(3.0, fpx)
-        p.fillRect(QtCore.QRectF(x - bw / 2, 0, bw, h), QtGui.QColor(200, 200, 200, 120))
+        p.fillRect(QtCore.QRectF(x, 0, bw, h), QtGui.QColor(200, 200, 200, 120))
         p.setPen(QtGui.QColor(20, 20, 20))
         f_ = p.font(); f_.setBold(True); p.setFont(f_)
-        p.drawText(QtCore.QPointF(x + bw / 2 + 3, 13), str(int(cur)))
+        p.drawText(QtCore.QPointF(x + bw + 3, 13), str(int(cur)))
         if self.range and self.range[0] != self.range[1]:          # range frame numbers
             p.setPen(QtGui.QColor(255, 220, 220))
             f_.setBold(False); p.setFont(f_)
-            p.drawText(QtCore.QPointF(self._x(self.range[0] - 0.5) + 2, h - 26), str(self.range[0]))
+            p.drawText(QtCore.QPointF(self._x(self.range[0]) + 2, h - 26), str(self.range[0]))
             t = str(self.range[1])
-            p.drawText(QtCore.QPointF(self._x(self.range[1] + 0.5) - 4 - p.fontMetrics().horizontalAdvance(t), h - 26), t)
+            p.drawText(QtCore.QPointF(self._x(self.range[1] + 1) - 4 - p.fontMetrics().horizontalAdvance(t), h - 26), t)
         p.end()
 
     def _draw_handles(self, p, x0, x1, h):
@@ -196,7 +198,7 @@ class Timeline(QtWidgets.QWidget):
     def _zone(self, x):
         if not self.range:
             return None
-        x0 = self._x(self.range[0] - 0.5); x1 = self._x(self.range[1] + 0.5)
+        x0 = self._x(self.range[0]); x1 = self._x(self.range[1] + 1)
         tol = 6
         if abs(x - x0) <= tol and x1 - x0 > 2 * tol:
             return "scale-l"

@@ -269,6 +269,9 @@ class Viewport(QOpenGLWidget):
         self.bg_color = (0.27, 0.28, 0.30)
         self.silhouette = False        # comparison masks: meshes drawn flat white
         self.frustum_culling = True    # skip objects whose bounding box is outside the camera (Display menu)
+        from .crowd_draw import CrowdRenderer
+        self.crowd = CrowdRenderer(self)   # crowd agents (GPU instancing)
+        self._crowd_drag = None
         self.cull_stats = (0, 0)       # (drawn, visible) objects in the last camera pass
         self.set_dressing = False     # sets are locked unless set dressing is on
         self.set_sel = None           # (set index, object path) selected in set dressing
@@ -554,6 +557,8 @@ class Viewport(QOpenGLWidget):
         """Rig meshes: visibility keyed in the Maya shot (per frame), else as the rig file shows them."""
         inst = self.app.scene.rigs[g["ri"]]
         m = inst.rig.meshes[g["mi"]] if g["mi"] < len(inst.rig.meshes) else {}
+        if m.get("layer_hidden"):                   # a hidden display layer wins over keyed visibility (Maya)
+            return False
         mv = getattr(inst, "mesh_vis", None)
         name = m.get("name", "")
         if mv:
@@ -1079,6 +1084,12 @@ class Viewport(QOpenGLWidget):
             g = self._grid_lines.copy()
             g[:, :3] *= cell
             self._draw_dyn(g, gl.GL_LINES, (1, 1, 1, 1), vertex_color=True)
+        if self.show_mesh and getattr(self.app.scene, "crowd", None):
+            if self.wire:
+                gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
+            self.crowd.draw(vp, self.app.scene.frame, getattr(self.app, "crowd_sel", ()), self.frustum_culling)
+            if self.wire:
+                gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
         if snaps:
             if self.show_mesh:
                 if self.wire:
@@ -1936,6 +1947,15 @@ void main() {
         grease.draw(self, gp)                # grease pencil (also in playblasts unless turned off)
         if not getattr(self, "hide_overlay", False):
             self._draw_gates(gp)
+            cd = self._crowd_drag
+            if cd and "box" in cd:            # crowd agents box select
+                gp.setPen(QtGui.QPen(QtGui.QColor(120, 200, 255), 1, QtCore.Qt.DashLine)); gp.setBrush(QtCore.Qt.NoBrush)
+                gp.drawRect(QtCore.QRectF(cd["box"][0], cd["box"][1]).normalized())
+            if self.tool == "crowd":
+                st = self.crowd.stats
+                gp.setPen(QtGui.QColor(150, 220, 255))
+                gp.drawText(QtCore.QPointF(12, self.height() - 34), "Crowd edit: %d agents (%d drawn) · %d selected · "
+                            "click / box select · drag moves · Ctrl+drag turns" % (st[1], st[0], len(getattr(self.app, "crowd_sel", []))))
         gp.end()
         if self.scene_cam is not None and not getattr(self, "hide_overlay", False):
             pg = QtGui.QPainter(self)
@@ -2043,6 +2063,9 @@ void main() {
         from . import grease
         if grease.press(self, e):            # grease pencil: draw / erase on the current frame
             return
+        if self.tool == "crowd" and e.button() == QtCore.Qt.LeftButton and not (mods & QtCore.Qt.AltModifier):
+            self._crowd_press(e)
+            return
         if (mods & QtCore.Qt.ControlModifier) and (mods & QtCore.Qt.ShiftModifier):
             self.markingMenu.emit(e.globalPosition().toPoint())
             return
@@ -2065,6 +2088,9 @@ void main() {
     def mouseMoveEvent(self, e):
         if self._pz is not None:
             self._panzoom_move(e)
+            return
+        if self._crowd_drag is not None:
+            self._crowd_move(e)
             return
         pos = e.position()
         if self.last_mouse is None:
@@ -2121,6 +2147,9 @@ void main() {
     def mouseReleaseEvent(self, e):
         if self._pz is not None:
             self._pz = None
+            return
+        if self._crowd_drag is not None:
+            self._crowd_release(e)
             return
         if self.tool == "pencil":
             from . import grease
@@ -2347,6 +2376,112 @@ void main() {
             if mi < len(sn["nrm"]):
                 sn["nrm"][mi] = N
         return out
+
+    # ------------------------------------------------------------------ crowd edit (Crowd panel: Edit agents)
+    def _ground_hit(self, x, y, height):
+        """Point under the cursor on the horizontal plane y = height."""
+        W, H = max(1, self.width()), max(1, self.height())
+        iVP = np.linalg.inv(self.view_proj())
+        nx, ny = x / W * 2 - 1, 1 - y / H * 2
+        a = np.array([nx, ny, -1.0, 1.0]) @ iVP; b = np.array([nx, ny, 1.0, 1.0]) @ iVP
+        a = a[:3] / a[3]; b = b[:3] / b[3]
+        d = b - a
+        if abs(d[1]) < 1e-9:
+            return None
+        t = (height - a[1]) / d[1]
+        return a + d * t if t > 0 else None
+
+    def _crowd_press(self, e):
+        app = self.app
+        p = e.position()
+        hit = self.crowd.pick(p.x(), p.y())
+        sel = list(getattr(app, "crowd_sel", []))
+        if e.modifiers() & QtCore.Qt.ShiftModifier:
+            if hit is not None:
+                sel = [x for x in sel if x != hit] if hit in sel else sel + [hit]
+        elif hit is not None and hit not in sel:
+            sel = [hit]
+        elif hit is None:
+            sel = []
+            self._crowd_drag = {"box": (p, p)}
+            app.crowd_sel = sel
+            self.update()
+            return
+        app.crowd_sel = sel
+        if hit is not None:
+            from ..core import crowd as cr
+            c = cr.data(app.scene)
+            ag = {a["id"]: a for a in c["agents"]}
+            M0 = {i: np.asarray(ag[i]["M"], float).reshape(4, 4) for i in sel if i in ag}
+            y0 = M0[hit][3, 1]
+            app.scene.checkpoint()
+            self._crowd_drag = {"ids": sel, "M0": M0, "start": self._ground_hit(p.x(), p.y(), y0), "y0": y0,
+                                "rotate": bool(e.modifiers() & QtCore.Qt.ControlModifier), "x0": p.x()}
+        if hasattr(app, "crowd_panel"):
+            app.crowd_panel.refresh_selection()
+        self.update()
+
+    def _crowd_move(self, e):
+        d = self._crowd_drag
+        p = e.position()
+        if "box" in d:
+            d["box"] = (d["box"][0], p)
+            self.update()
+            return
+        from ..core import crowd as cr
+        c = cr.data(self.app.scene)
+        ag = {a["id"]: a for a in c["agents"]}
+        if d["rotate"]:                              # Ctrl + drag: turn the agents around their own position
+            ang = (p.x() - d["x0"]) * 0.01
+            R = mu.compose((0, 0, 0), (0, ang, 0), (1, 1, 1), 0)
+            for i, M in d["M0"].items():
+                M2 = M.copy(); t = M[3, :3].copy()
+                M2[3, :3] = 0; M2 = M2 @ R; M2[3, :3] = t
+                ag[i]["M"] = M2.reshape(-1).tolist()
+        else:
+            q = self._ground_hit(p.x(), p.y(), d["y0"])
+            if q is None or d["start"] is None:
+                return
+            dv = q - d["start"]
+            for i, M in d["M0"].items():
+                M2 = M.copy(); M2[3, :3] += dv
+                ag[i]["M"] = M2.reshape(-1).tolist()
+        self.update()
+
+    def _crowd_release(self, e):
+        d = self._crowd_drag
+        self._crowd_drag = None
+        if "box" in d:
+            a, b = d["box"]
+            r = QtCore.QRectF(a, b).normalized()
+            if r.width() > 3 and r.height() > 3:
+                self.app.crowd_sel = self.crowd.pick_rect(r)
+                if hasattr(self.app, "crowd_panel"):
+                    self.app.crowd_panel.refresh_selection()
+        self.update()
+
+    def tabletEvent(self, e):
+        """Pen tablets (Wacom, Windows Ink, Linux evdev through Qt): the pencil gets real pressure; other tools
+        take the synthesized mouse events Qt sends when the tablet event is not accepted."""
+        if self.tool != "pencil":
+            e.ignore()
+            return
+        from . import grease
+        self._gp_tablet = True
+        t = e.type()
+        if t == QtCore.QEvent.TabletPress:
+            ok = grease.press(self, e)
+        elif t == QtCore.QEvent.TabletMove:
+            ok = grease.move(self, e)
+        elif t == QtCore.QEvent.TabletRelease:
+            ok = grease.release(self, e)
+            self._gp_tablet = False
+        else:
+            ok = False
+        if ok:
+            e.accept()
+        else:
+            e.ignore()
 
     def _persp_from_scene_cam(self):
         sc = self.scene_cam

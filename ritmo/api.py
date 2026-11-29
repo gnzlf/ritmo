@@ -30,7 +30,7 @@ _REGISTRY = {}          # name -> (category, function)
 _STATE = {"app": None, "scene": None, "chunk": 0}
 
 CATEGORIES = ["Scene", "Rigs and controls", "Selection", "Time", "Attributes", "Keys", "Animation layers",
-              "World space", "Tools", "Poses", "Viewport and UI", "Undo", "Help"]
+              "World space", "Constraints", "Tools", "Poses", "Viewport and UI", "Undo", "Help"]
 
 SHORT = {"tx": "translateX", "ty": "translateY", "tz": "translateZ", "rx": "rotateX", "ry": "rotateY",
          "rz": "rotateZ", "sx": "scaleX", "sy": "scaleY", "sz": "scaleZ", "v": "visibility"}
@@ -391,6 +391,49 @@ def create_deformer(type, targets=None, name=None):
         a._chan_cache = {}
         a.viewport.rebuild(); a.outliner.rebuild()
     return "deformers:" + _n
+
+
+@command("Constraints")
+def create_constraint(type, targets, driven, maintain_offset=True):
+    """Maya-style constraint (parent, point, orient, scale): `driven` ("rig:control") follows `targets`
+    (["rig:control_or_joint", ...]). Returns the constraint node ("constraints:NAME") with keyable weights
+    w0, w1... and blend."""
+    s = _scene()
+    if isinstance(targets, str):
+        targets = [targets]
+    dr = _ctrl(driven)
+    tg = [_ctrl(t) for t in targets]
+    _n = s.add_constraint(type, dr, tg, maintain_offset=maintain_offset)
+    a = _app()
+    if a is not None:
+        a._after_constraints()
+    return "constraints:" + _n
+
+
+@command("Constraints")
+def constraints():
+    """Constraints in the scene: [{"name", "type", "driven", "targets"}]."""
+    return [{"name": "constraints:" + c["name"], "type": c["type"], "driven": "%s:%s" % tuple(c["driven"]),
+             "targets": ["%s:%s" % tuple(t) for t in c["targets"]]} for c in _scene().constraints]
+
+
+@command("Constraints")
+def delete_constraint(name):
+    """Remove a constraint (the control goes back to its own animation)."""
+    _scene().delete_constraint(name.split(":")[-1])
+    a = _app()
+    if a is not None:
+        a._after_constraints()
+
+
+@command("Constraints")
+def bake_constraint(name, start=None, end=None):
+    """Key the constrained channels on every frame (default: playback range) and remove the constraint."""
+    keys = _scene().bake_constraint(name.split(":")[-1], start, end)
+    a = _app()
+    if a is not None:
+        a._after_constraints()
+    return keys
 
 
 @command("Tools")

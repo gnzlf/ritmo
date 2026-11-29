@@ -1,5 +1,6 @@
 """python tests/ui_grease_test.py rig.rrig.json outdir : grease pencil drawing, hold, onion, erase, undo, save."""
 import os, sys
+import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["RITMO_NO_UPDATE_CHECK"] = "1"; os.environ["RITMO_LAYOUT_PROFILE"] = "toolanim_test"
 os.environ["RITMO_NO_STARTUP_SCRIPTS"] = "1"
@@ -56,6 +57,36 @@ def run():
     check("drawings saved with the scene", grease.held_key(lay2, 7) == 5 and len(lay2["frames"][9]) == 1)
     ta.clear_grease(5)
     check("clear_grease(frame)", ta.grease_frames() == [9])
+    # pen tablet: real pressure from QTabletEvent (light -> heavy), brush width follows it, taper at the ends
+    dev = QtGui.QPointingDevice("test pen", 77, QtGui.QInputDevice.DeviceType.Stylus, QtGui.QPointingDevice.PointerType.Pen,
+                                QtGui.QInputDevice.Capability.Position | QtGui.QInputDevice.Capability.Pressure, 1, 3)
+    def tab(t, x, y, pr, buttons=QtCore.Qt.LeftButton):
+        e = QtGui.QTabletEvent(t, dev, QtCore.QPointF(x, y), QtCore.QPointF(x, y), pr, 0, 0, 0, 0, 0,
+                               QtCore.Qt.NoModifier, QtCore.Qt.LeftButton, buttons)
+        vp.tabletEvent(e)
+        return e.isAccepted()
+    ta.set_frame(12)
+    g = grease.data(w.scene); g["brush"] = "pen"; g["stabilizer"] = 0.0; g["taper"] = 0.0
+    acc = tab(QtCore.QEvent.TabletPress, 200, 400, 0.1)
+    for i in range(1, 30):
+        tab(QtCore.QEvent.TabletMove, 200 + i * 12, 400, 0.1 + 0.9 * i / 29)
+    tab(QtCore.QEvent.TabletRelease, 200 + 29 * 12, 400, 1.0, QtCore.Qt.NoButton)
+    st = grease.layer(w.scene)["frames"][12][0]
+    wd, pr, _ = grease.stroke_widths(st)
+    check("tablet events reach the pencil", acc)
+    check("pen pressure stored per point", abs(pr[0] - 0.1) < 1e-3 and abs(pr[-1] - 1.0) < 1e-3, "%.2f..%.2f" % (pr[0], pr[-1]))
+    check("width follows the pressure", wd[-1] > 3 * wd[0], "%.2f -> %.2f px" % (wd[0], wd[-1]))
+    # StreamLine smooths a shaky hand; taper thins both ends
+    g["stabilizer"] = 0.8; g["taper"] = 0.6; g["brush"] = "pen"
+    ta.set_frame(14)
+    shaky = [(200 + i * 8, 500 + (7 if i % 2 else -7)) for i in range(40)]
+    stroke(vp, shaky)
+    st2 = grease.layer(w.scene)["frames"][14][0]
+    yy = grease.to_panel(vp, st2["pts"])[:, 1]
+    check("StreamLine smooths the jitter", float(np.std(yy[5:-5])) < 4.0, "std %.2f px (input 7)" % float(np.std(yy[5:-5])))
+    wd2, _, _ = grease.stroke_widths(st2)
+    check("taper thins the ends", wd2[0] < 0.5 * wd2[len(wd2) // 2] and wd2[-1] < 0.5 * wd2[len(wd2) // 2])
+    vp.repaint(); app.processEvents(); vp.grabFramebuffer().save(os.path.join(OUT, "grease_pressure.png"))
     ta.grease_tool(False)
     print("ALL OK" if not fails else "FAILED %s" % fails)
     app.exit(0)

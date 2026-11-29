@@ -374,6 +374,8 @@ class Outliner(QtWidgets.QWidget):
                     made[name] = it
                     if key:
                         self.items[key] = it
+                    else:
+                        it.setData(0, QtCore.Qt.UserRole + 7, (ri, name))     # any node: Attribute Editor
                 for name, par, kind, col, hidden in outl:
                     (made.get(par) or top).addChild(made[name])
             else:
@@ -447,9 +449,11 @@ class Outliner(QtWidgets.QWidget):
         if self._updating:
             return
         ctrls, geo = [], []
+        node = None
         for it in self.tree.selectedItems():
             key = it.data(0, QtCore.Qt.UserRole)
             if not key:
+                node = it.data(0, QtCore.Qt.UserRole + 7) or node
                 continue
             if key[0] == "mesh":
                 geo.append((key[1], key[2]))
@@ -458,6 +462,8 @@ class Outliner(QtWidgets.QWidget):
         if geo:
             self.app.select_geometry(geo)
         self.app.set_selection(ctrls, from_outliner=True)
+        if node is not None and not ctrls and not geo and hasattr(self.app, "inspect_node"):
+            self.app.inspect_node(*node)            # groups, joints, deformers...: their attributes
 
     # ------------------------------------------------------------------ eye / references (Maya outliner)
     def eventFilter(self, obj, e):

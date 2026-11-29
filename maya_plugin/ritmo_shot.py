@@ -173,9 +173,14 @@ def display_layers(path):
             mem = cmds.editDisplayLayerMembers(l, q=True, fullNames=True) or []
         except Exception:
             mem = []
-        out[l.split(":")[-1] if ":" not in l else l] = {
-            "visible": bool(cmds.getAttr(l + ".visibility")),
-            "members": sorted({m.split("|")[-1].split(":")[-1] for m in mem})}
+        e = {"visible": bool(cmds.getAttr(l + ".visibility")),
+             "members": sorted({m.split("|")[-1].split(":")[-1] for m in mem})}
+        try:
+            e["display"] = int(cmds.getAttr(l + ".displayType"))
+            e["playback"] = not bool(cmds.getAttr(l + ".hideOnPlayback"))
+        except Exception:
+            pass
+        out[l.split(":")[-1] if ":" not in l else l] = e
     with open(path, "w") as f:
         json.dump(out, f)
     return out

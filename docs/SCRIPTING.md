@@ -71,6 +71,10 @@ print(ta.keyframes("hero:FKShoulder_L.rz"))   # [(12.0, 45.0, 'auto', 'auto')]
 | `cmds.cluster("body_geo")` / `cmds.deltaMush(...)` | `ta.create_deformer("cluster", ...)` / `ta.create_deformer("deltaMush", ...)` |
 | `cmds.setAttr("bend1.curvature", 45)` | `ta.set_attr("deformers:bend1.curvature", 45)` |
 | `cmds.delete("bend1")` | `ta.delete_deformer("bend1")` |
+| `cmds.parentConstraint("hand", "prop", mo=True)` | `ta.create_constraint("parent", ["hero:FKWrist_L"], "prop:Main")` |
+| `cmds.orientConstraint` / `pointConstraint` / `scaleConstraint` | `ta.create_constraint("orient" / "point" / "scale", targets, driven)` |
+| `cmds.bakeResults(...)` sobre un constraint | `ta.bake_constraint("constraints:Main_parentConstraint1")` |
+| `cmds.delete("Main_parentConstraint1")` | `ta.delete_constraint("Main_parentConstraint1")` |
 | `cmds.file("x.ma", o=True)` | `ta.open_scene("x.ma")` (abre la escena de Maya con sus rigs) |
 
 ## Ejemplos

@@ -414,6 +414,30 @@
   "doc": "(x, y, z) world position of a control."
  },
  {
+  "name": "bake_constraint",
+  "category": "Constraints",
+  "signature": "ta.bake_constraint(name, start=None, end=None)",
+  "doc": "Key the constrained channels on every frame (default: playback range) and remove the constraint."
+ },
+ {
+  "name": "constraints",
+  "category": "Constraints",
+  "signature": "ta.constraints()",
+  "doc": "Constraints in the scene: [{\"name\", \"type\", \"driven\", \"targets\"}]."
+ },
+ {
+  "name": "create_constraint",
+  "category": "Constraints",
+  "signature": "ta.create_constraint(type, targets, driven, maintain_offset=True)",
+  "doc": "Maya-style constraint (parent, point, orient, scale): `driven` (\"rig:control\") follows `targets`\n([\"rig:control_or_joint\", ...]). Returns the constraint node (\"constraints:NAME\") with keyable weights\nw0, w1... and blend."
+ },
+ {
+  "name": "delete_constraint",
+  "category": "Constraints",
+  "signature": "ta.delete_constraint(name)",
+  "doc": "Remove a constraint (the control goes back to its own animation)."
+ },
+ {
   "name": "create_deformer",
   "category": "Tools",
   "signature": "ta.create_deformer(type, targets=None, name=None)",

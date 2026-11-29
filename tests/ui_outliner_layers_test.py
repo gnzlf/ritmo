@@ -72,6 +72,31 @@ def body():
     s.display_layers[0]["visible"] = True; s.display_layers[0]["display"] = 2; w.layer_editor._apply()
     check("layer R: visible but not selectable", vp.control_visible(0, ctrl) and (0, ctrl) in s.layer_locked_ctrls)
     w.undo(); app.processEvents()
+    # layers of the Maya shot: "<ns>:GEO_LAYER" with member "Geometry" hides every mesh under it,
+    # "<ns>:CTRLs_LAYER" with the top group hides the controls; T/R locks
+    ns = inst.namespace
+    data = inst.rig.prog.data
+    top = next(e[0] for e in data["outliner"] if not e[1])
+    s.shot_layers = {ns + ":GEO_LAYER": {"visible": False, "members": ["Geometry"]},
+                     ns + ":CTRLs_LAYER": {"visible": True, "members": [top]}}
+    w.layer_editor.rebuild(); w.layer_editor._apply(); app.processEvents()
+    vis = vp._mesh_visibility()
+    rig_meshes = [k for k, g in enumerate(vp.mesh_gpu) if not g.get("static") and g["ri"] == 0]
+    check("shot GEO_LAYER off hides the character's meshes", rig_meshes and not any(vis[k] for k in rig_meshes),
+          "%d of %d visible" % (sum(vis[k] for k in rig_meshes), len(rig_meshes)))
+    check("shot layers listed in the layer editor", len(w.layer_editor._shot_layers()) == 2)
+    s.shot_layers[ns + ":GEO_LAYER"]["visible"] = True
+    s.shot_layers[ns + ":CTRLs_LAYER"]["visible"] = False
+    w.layer_editor._apply(); app.processEvents()
+    vis = vp._mesh_visibility()
+    check("GEO_LAYER on keeps them visible (closest layer wins, like Maya)", all(vis[k] for k in rig_meshes if inst.rig.meshes[vp.mesh_gpu[k]["mi"]].get("visible", True) is not False))
+    check("shot CTRLs_LAYER off hides every control", not any(vp.control_visible(0, n.name) for n in inst.rig.controls))
+    s.shot_layers[ns + ":CTRLs_LAYER"].update(visible=True, display=2)
+    w.layer_editor._apply()
+    check("shot layer R: controls visible, not selectable", vp.control_visible(0, ctrl) and (0, ctrl) in s.layer_locked_ctrls)
+    ex = s.export_display_layers()
+    check("layer states exported for Maya", ex["shot"][ns + ":CTRLs_LAYER"]["display"] == 2)
+    s.shot_layers = {}; w.layer_editor.rebuild(); w.layer_editor._apply()
     # animation layers: lock
     w.layers_panel.add(); app.processEvents()
     s.layers[0]["lock"] = True

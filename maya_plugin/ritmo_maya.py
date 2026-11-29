@@ -824,9 +824,146 @@ def import_animation(path=None, namespace=None):
             count += 1
     cmds.playbackOptions(minTime=data.get("start", 1), maxTime=data.get("end", 100))
     made = import_deformers(data.get("deformers") or [], namespace)
+    import_display_layers(data.get("displayLayers") or {}, namespace)
+    cons = import_constraints(data.get("constraints") or [], namespace)
+    if data.get("crowd"):
+        import_crowd(data["crowd"])
+    if cons:
+        print("toolanim: constraints: %s" % ", ".join(cons))
     print("toolanim: applied %d curves%s%s" % (count, (", missing: %s" % missing[:10]) if missing else "",
                                                 (", deformers: %s" % ", ".join(made)) if made else ""))
     return count
+
+
+# ----------------------------------------------------------------------------- crowds made in toolanim
+def _bulk_keys(node, attr, times, values):
+    """One anim curve with every key at once (OpenMaya: fast for big crowds)."""
+    plug = om.MSelectionList().add(node + "." + attr).getPlug(0)
+    fn = oma.MFnAnimCurve()
+    fn.create(plug)
+    if fn.animCurveType == oma.MFnAnimCurve.kAnimCurveTA:      # angles: OpenMaya works in radians
+        values = [math.radians(v) for v in values]
+    fn.addKeys([om.MTime(t, om.MTime.uiUnit()) for t in times], list(values),
+               oma.MFnAnimCurve.kTangentLinear, oma.MFnAnimCurve.kTangentLinear)
+
+
+def import_crowd(d):
+    """Crowd agents made in toolanim: each one a reference of its variant's Maya rig, placed by a group, with the
+    clip's values keyed on every frame (time offsets and loops already applied)."""
+    made = 0
+    for a in d.get("agents", []):
+        src = d["sources"][a["source"]]
+        path = src.get("maya")
+        if not path or not os.path.exists(path):
+            print("toolanim: crowd agent %d skipped (no Maya file for %s)" % (a["id"], src["name"]))
+            continue
+        ns = "crowd_%s_%04d" % (src["name"].replace(":", "_"), a["id"])
+        grp = ns + "_grp"
+        cmds.file(path, reference=True, namespace=ns, groupReference=True, groupName=grp)
+        cmds.xform(grp, matrix=a["matrix"], worldSpace=True)
+        for cid, vals in a["keys"].items():
+            node, attr = cid.split(".", 1)
+            full = "%s:%s" % (ns, node)
+            if not cmds.objExists(full + "." + attr):
+                continue
+            try:
+                _bulk_keys(full, attr, a["frames"], vals)
+            except Exception:
+                for t, v in zip(a["frames"], vals):
+                    cmds.setKeyframe(full, attribute=attr, time=t, value=v)
+        made += 1
+    print("toolanim: %d crowd agents referenced" % made)
+    return made
+
+
+# ----------------------------------------------------------------------------- constraints made in toolanim
+def _find_node(ns, name, namespace=None):
+    for cand in ([namespace + ":" + name] if namespace else []) + ([ns + ":" + name] if ns else []) + [name]:
+        if cmds.objExists(cand):
+            return cand
+    hits = cmds.ls("*:" + name, "*:*:" + name) or []
+    return hits[0] if len(hits) == 1 else None
+
+
+def import_constraints(defs, namespace=None):
+    """Maya parent / point / orient / scale constraints made in toolanim, created with maintainOffset on the frame
+    they were made (same pose there), with their keyed weights and blend (pairBlend blendParent / blendPoint...)."""
+    fns = {"parent": cmds.parentConstraint, "point": cmds.pointConstraint, "orient": cmds.orientConstraint,
+           "scale": cmds.scaleConstraint}
+    made = []
+    now = cmds.currentTime(q=True)
+    for e in defs:
+        drv = _find_node(e["driven"][0], e["driven"][1], None)
+        tgs = [_find_node(ns, n, None) for ns, n in e["targets"]]
+        if drv is None or any(t is None for t in tgs):
+            print("toolanim: constraint %s skipped (nodes not found)" % e["name"])
+            continue
+        cmds.currentTime(e.get("frame", now), edit=True)
+        before = set(cmds.listAttr(drv) or [])
+        try:
+            con = fns[e["type"]](tgs + [drv], maintainOffset=bool(e.get("mo", True)), name=e["name"])[0]
+        except RuntimeError as err:
+            # Maya cannot constrain some keyed channels (scale): key the values toolanim solved instead
+            for attr, kv in (e.get("baked") or {}).items():
+                for t, v in kv:
+                    cmds.setKeyframe(drv, attribute=attr, time=t, value=v)
+            print("toolanim: %s baked to keys (%s)" % (e["name"], str(err).splitlines()[0]))
+            for junk in cmds.ls(e["name"] + "*", type="constraint") or []:
+                cmds.delete(junk)
+            continue
+        new = [a for a in (cmds.listAttr(drv) or []) if a not in before and a.startswith("blend")]
+        aliases = fns[e["type"]](con, q=True, weightAliasList=True) or []
+        for i, al in enumerate(aliases):
+            _set_channel(con, al, {"curves": {al: e["curves"]["w%d" % i]} if "w%d" % i in e["curves"] else {},
+                                   "static": {al: e["static"]["w%d" % i]} if "w%d" % i in e["static"] else {}})
+        if new:
+            b = new[0]
+            _set_channel(drv, b, {"curves": {b: e["curves"]["blend"]} if "blend" in e["curves"] else {},
+                                  "static": {b: e["static"]["blend"]} if "blend" in e["static"] else {}})
+        made.append(con)
+    cmds.currentTime(now, edit=True)
+    return made
+
+
+# ----------------------------------------------------------------------------- display layers
+def _layer_node(name):
+    if cmds.objExists(name) and cmds.nodeType(name) == "displayLayer":
+        return name
+    hits = [l for l in cmds.ls(type="displayLayer") or [] if l.split(":")[-1] == name.split(":")[-1]]
+    return hits[0] if len(hits) == 1 else None
+
+
+def import_display_layers(d, namespace=None):
+    """Layer states set in toolanim: the shot's layers (V / P / T-R) and the layers made there."""
+    for name, st in (d.get("shot") or {}).items():
+        l = _layer_node(name)
+        if l is None:
+            continue
+        for attr, v in (("visibility", st.get("visible", True)), ("hideOnPlayback", not st.get("playback", True)),
+                        ("displayType", st.get("display", 0))):
+            try:
+                cmds.setAttr(l + "." + attr, v)
+            except Exception:
+                pass
+    for lay in d.get("own") or []:
+        nodes = []
+        for ns, nm in lay.get("members", []):
+            for cand in ([namespace + ":" + nm] if namespace else []) + ([ns + ":" + nm] if ns else []) + [nm]:
+                if cmds.objExists(cand):
+                    nodes.append(cand)
+                    break
+        name = lay["name"]
+        l = _layer_node(name) or cmds.createDisplayLayer(name=name, empty=True)
+        if nodes:
+            cmds.editDisplayLayerMembers(l, nodes, noRecurse=True)
+        cmds.setAttr(l + ".visibility", bool(lay.get("visible", True)))
+        cmds.setAttr(l + ".hideOnPlayback", not lay.get("playback", True))
+        cmds.setAttr(l + ".displayType", int(lay.get("display", 0)))
+        c = lay.get("color")
+        if c:
+            cmds.setAttr(l + ".enabled", True) if cmds.attributeQuery("enabled", node=l, exists=True) else None
+            cmds.setAttr(l + ".overrideRGBColors", 1)
+            cmds.setAttr(l + ".overrideColorRGB", *c[:3])
 
 
 # ----------------------------------------------------------------------------- deformers made in toolanim

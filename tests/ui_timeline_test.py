@@ -62,17 +62,17 @@ def body():
     w.goto(1); app.processEvents()
     check("keys of the selection on the slider", tl.key_times() == [1, 10, 20], str(tl.key_times()))
     # shift + drag: range
-    drag(tl, tl._x(8), tl._x(12), mods=SH)
+    drag(tl, tl._x(8.5), tl._x(12.5), mods=SH)
     check("shift-drag selects a range", tl.range == (8, 12), str(tl.range))
     # drag the middle of the range: keys move by whole frames
-    xm = (tl._x(8) + tl._x(12)) / 2
+    xm = (tl._x(8) + tl._x(13)) / 2
     drag(tl, xm, xm + 5 * tl._frame_px())
     check("dragging the range moves its keys", tl.key_times() == [1, 15, 20] and tl.range == (13, 17), "%s %s" % (tl.key_times(), tl.range))
     c = s.rigs[0].curves[cid]
     check("moved key keeps its value", abs(c.key_at(15).v - 0.5) < 1e-6)
     # scale: right end of (1, 20) dragged so the range doubles
     tl.range = (1, 20)
-    xr = tl._x(20.5)
+    xr = tl._x(21)
     drag(tl, xr, xr + 20 * tl._frame_px())
     check("dragging a range end scales the keys", tl.key_times() == [1, 30, 40], str(tl.key_times()))
     w.undo(); app.processEvents()
@@ -97,15 +97,18 @@ def body():
     # MMB: carry the pose to another frame
     tl.range = None
     w.goto(1); v1 = s.current_value(0, cid)
-    drag(tl, tl._x(1), tl._x(50), button=M)
+    drag(tl, tl._x(1.5), tl._x(50.5), button=M)
     check("MMB drag changes the frame", int(s.frame) == 50, str(s.frame))
     check("MMB keeps the pose (pending, S keys it)", abs(s.current_value(0, cid) - v1) < 1e-6 and (0, cid) in s.pending,
           "%.3f vs %.3f" % (s.current_value(0, cid), v1))
     # double click: whole range
-    QTest.mouseDClick(tl, L, NO, pt(tl, tl._x(30)))
+    QTest.mouseDClick(tl, L, NO, pt(tl, tl._x(30.5)))
     check("double click selects the whole range", tl.range == (1, 60), str(tl.range))
     tl.range = (15, 15); tl.set_tangents("linear")
     check("tangents from the slider", s.rigs[0].curves[cid].key_at(15).otype == "linear")
+    # Maya layout: the current frame block starts at the frame's tick
+    w.goto(20); app.processEvents()
+    check("frame f maps to the start of its cell", tl._rf(tl._x(20) + 1) == 20 and tl._rf(tl._x(20) - 1) == 19)
     w.grab().save(os.path.join(OUT, "timeline.png"))
 
 

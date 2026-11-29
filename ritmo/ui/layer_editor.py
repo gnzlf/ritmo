@@ -59,9 +59,12 @@ class DisplayLayerEditor(QtWidgets.QWidget):
     # shot layers (from the Maya sets / props) and layers made here
     def _shot_layers(self):
         out = {}
+        for name, l in (getattr(self.app.scene, "shot_layers", None) or {}).items():
+            out[name] = [l]
         for st in self.app.scene.sets:
             for name, l in (st.get("layers") or {}).items():
-                out.setdefault(name, []).append(l)
+                if all(x is not l for x in out.setdefault(name, [])):
+                    out[name].append(l)
         return out
 
     def rebuild(self):
@@ -133,8 +136,10 @@ class DisplayLayerEditor(QtWidgets.QWidget):
         self.app.scene.apply_display_layers(getattr(self.app, "playing", False))
         vp = self.app.viewport
         vp._vis_key = None; vp._vis_base_key = None; vp._cb_data_key = None
+        vp._pal_layout = None if hasattr(vp, "_pal_layout") else None
         vp.update()
         self.app.outliner.rebuild()
+        self.app.graph.refresh() if hasattr(self.app, "graph") else None
 
     def _selection_members(self):
         s = self.app.scene

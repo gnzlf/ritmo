@@ -78,6 +78,10 @@ class AttributeEditor(QtWidgets.QWidget):
         lay.addLayout(top)
         self.tabs = QtWidgets.QTabBar()
         self.tabs.setDocumentMode(True)
+        self.tabs.setUsesScrollButtons(True)              # tabs never widen the dock (Maya's AE scrolls them)
+        self.tabs.setElideMode(QtCore.Qt.ElideRight)
+        self.tabs.setExpanding(False)
+        self.tabs.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         lay.addWidget(self.tabs)
         self.scroll = QtWidgets.QScrollArea(); self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
@@ -101,7 +105,12 @@ class AttributeEditor(QtWidgets.QWidget):
             return
         sel = self.app.selection
         geo = list(getattr(self.app, "geo_selection", []) or [])
-        key = ("geo", tuple(geo[-1])) if geo and getattr(self.app, "_last_sel_kind", "") == "geo" else             (tuple(sel[-1]) if sel else None)
+        ins = getattr(self.app, "_inspected", None)
+        if ins is not None and ins[0] < len(self.app.scene.rigs):
+            key = ("node",) + tuple(ins)
+        else:
+            key = ("geo", tuple(geo[-1])) if geo and getattr(self.app, "_last_sel_kind", "") == "geo" else \
+                (tuple(sel[-1]) if sel else None)
         if force or key != self._key:
             self._key = key
             self.rebuild(force=True)
@@ -116,6 +125,16 @@ class AttributeEditor(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(1)
+        if isinstance(self._key, tuple) and self._key and self._key[0] == "node":
+            ri, nm = self._key[1], self._key[2]
+            self.name.setText(nm)
+            while self.tabs.count():
+                self.tabs.removeTab(0)
+            self._node_view(lay, ri, nm)
+            lay.addStretch(1)
+            self.scroll.setWidget(w)
+            self._updating = False
+            return
         if isinstance(self._key, tuple) and self._key and self._key[0] == "geo":
             self._geometry_view(lay, *self._key[1])
             lay.addStretch(1)
@@ -137,7 +156,7 @@ class AttributeEditor(QtWidgets.QWidget):
         inst = self.app.scene.rigs[ri]
         node = inst.rig.nodes[name]
         self.name.setText(name)
-        names = [name, name + "Shape", "materials"]
+        names = [name, name + "Shape", "materials", "all attributes"]
         self.tabs.blockSignals(True)
         if [self.tabs.tabText(i) for i in range(self.tabs.count())] != names:
             cur = self.tabs.currentIndex()
@@ -145,19 +164,57 @@ class AttributeEditor(QtWidgets.QWidget):
                 self.tabs.removeTab(0)
             for n in names:
                 self.tabs.addTab(n)
-            self.tabs.setCurrentIndex(max(0, min(cur, 2)))
+            self.tabs.setCurrentIndex(max(0, min(cur, 3)))
         self.tabs.blockSignals(False)
         tab = self.tabs.currentIndex()
         if tab == 0:
             self._transform_tab(lay, ri, inst, node)
         elif tab == 1:
             self._shape_tab(lay, ri, inst, node)
-        else:
+        elif tab == 2:
             self._materials_tab(lay, ri, inst)
+        else:
+            self._node_view(lay, ri, name)
         lay.addStretch(1)
         self.scroll.setWidget(w)
         self._updating = False
         self.refresh_values()
+
+    def _node_view(self, lay, ri, name):
+        """Every attribute of a rig node (live values of compiled plugs, authored values) and its connections;
+        connected plugs jump to their source node."""
+        from .node_editor import node_attributes, graph_data
+        inst = self.app.scene.rigs[ri]
+        g = graph_data(inst)
+        typ = g["nodes"].get(name, "?")
+        head = QtWidgets.QLabel("%s  —  %s   (%s)" % (name, typ, inst.namespace))
+        head.setStyleSheet("color: #dcdcdc; font-weight: bold; padding: 4px;")
+        lay.addWidget(head)
+        b = QtWidgets.QPushButton("Show in Node Editor")
+        b.clicked.connect(lambda: (self.app.toggle_dock("Node Editor", True),
+                                   setattr(self.app.node_editor, "ri", ri), self.app.node_editor.show_node(name)))
+        lay.addWidget(b)
+        rows = node_attributes(inst, name)
+        sec = Section("Attributes (%d)" % len(rows))
+        for attr, val, src in rows:
+            row = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(row); h.setContentsMargins(0, 0, 0, 0)
+            v = QtWidgets.QLineEdit(val); v.setReadOnly(True)
+            h.addWidget(v, 1)
+            if src:
+                sb = QtWidgets.QToolButton(); sb.setText("← " + src); sb.setToolTip("connected from %s (click: go there)" % src)
+                sb.setStyleSheet("color: #e8c070;")
+                sb.clicked.connect(lambda _=False, n=src.split(".")[0]: self.app.inspect_node(ri, n))
+                h.addWidget(sb)
+            sec.add(attr, row)
+        lay.addWidget(sec)
+        outs = g["outs"].get(name, [])
+        if outs:
+            sec2 = Section("Outgoing connections (%d)" % len(outs), expanded=len(outs) < 40)
+            for dn, dp, sp in outs[:400]:
+                bt = QtWidgets.QToolButton(); bt.setText("→ %s.%s" % (dn, dp))
+                bt.clicked.connect(lambda _=False, n=dn: self.app.inspect_node(ri, n))
+                sec2.add(sp, bt)
+            lay.addWidget(sec2)
 
     def _chan(self, inst, cid):
         return inst.rig.channels.get(cid)

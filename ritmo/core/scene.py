@@ -2,6 +2,7 @@
 import copy
 import json
 import math
+import re
 import os
 import time
 
@@ -235,10 +236,15 @@ class Scene:
         # Maya display layers made in toolanim: {"name", "visible", "playback", "display": 0 normal / 1 template /
         # 2 reference, "color": [r, g, b] or None, "members": [["rig", ns] | ["ctrl", ns, name] | ["mesh", ns, mesh]]}
         self.display_layers = []
+        self.shot_layers = {}          # Maya display layers of the shot {name: {visible, playback, display, members}}
         # deformers made in toolanim (ritmo.core.deformers): {"name", "type", "targets": [[ns, mesh]], "handle":
         # {"t", "r", "s"}, "params", "rest": handle world matrix at creation (cluster), "restFrame" (delta mush)}
         self.deformers = []
         self._dm_cache = {}
+        # constraints made in toolanim (ritmo.core.constraints): {"name", "type", "driven": [ns, node],
+        # "targets": [[ns, node]], "offset", "frame", "mo"}
+        self.constraints = []
+        self.crowd = {}                # crowds (ritmo.core.crowd): sources, clips, agents
         self.camera_overrides = {} # camera name -> {Maya camera attribute: value} edited in toolanim
         self.grease = None         # grease pencil drawings (ritmo.ui.grease)
         self.maya_reference = None # {"scene": Maya .ma/.mb, "anim": exported animation}: the shot this scene references
@@ -438,8 +444,15 @@ class Scene:
                 out[ri] = c[f]
             else:
                 todo.append(ri)
+        if self.constraints and todo:
+            todo = self._with_constrained(todo)
+            live = live | {ri for ri in todo if ri in self._constraint_deps() and
+                           any(d in live for d in self._constraint_deps()[ri])}
         if todo:
-            for ri, sn in self._eval_rigs(frame, todo, use_pending, settle).items():
+            res = self._eval_rigs(frame, todo, use_pending, settle)
+            if self.constraints:
+                res = self._solve_constraints(frame, out, res, use_pending, settle)
+            for ri, sn in res.items():
                 out[ri] = sn
                 if whole and ri not in live:
                     self._rig_cache(self.rigs[ri])[f] = sn
@@ -450,6 +463,281 @@ class Scene:
                             pass
         if self.deformers:
             out = self._apply_deformers(frame, out)
+        return out
+
+    # ------------------------------------------------------------- constraints
+    def constraint_rig(self):
+        for r in self.rigs:
+            if getattr(r.rig, "is_constraint_rig", False):
+                return r
+        return None
+
+    def _rig_index(self, ns):
+        for ri, r in enumerate(self.rigs):
+            if r.namespace == ns:
+                return ri
+        return None
+
+    def _constraint_deps(self):
+        """{driven rig index: {rig indices it depends on}} (targets and the constraint helper rig)."""
+        key = (id(self.constraints), len(self.constraints), len(self.rigs), tuple(r.namespace for r in self.rigs))
+        if getattr(self, "_cdeps_key", None) == key:
+            return self._cdeps
+        deps = {}
+        cr = self.constraint_rig()
+        cri = self.rigs.index(cr) if cr is not None else None
+        for c in self.constraints:
+            di = self._rig_index(c["driven"][0])
+            if di is None:
+                continue
+            d = deps.setdefault(di, set())
+            for tns, _n in c["targets"]:
+                ti = self._rig_index(tns)
+                if ti is not None and ti != di:
+                    d.add(ti)
+            if cri is not None:
+                d.add(cri)
+        self._cdeps, self._cdeps_key = deps, key
+        return deps
+
+    def _with_constrained(self, ris):
+        deps = self._constraint_deps()
+        out = set(ris)
+        changed = True
+        while changed:
+            changed = False
+            for di, ds in deps.items():
+                if di not in out and ds & out:
+                    out.add(di); changed = True
+        return sorted(out)
+
+    def _node_world(self, sn, name):
+        if sn is None:
+            return None
+        W = sn.get("ctrl", {}).get(name)
+        if W is None:
+            W = (sn.get("joints") or {}).get(name)
+        return None if W is None else np.asarray(W, float)
+
+    def _solve_constraints(self, frame, out, res, use_pending, settle):
+        """Constrained controls of the rigs just evaluated: solve, then evaluate those rigs again with the
+        constrained channel values (incremental evaluation makes the second pass cheap)."""
+        from . import constraints as cn
+        from . import mathutil as mu
+        cr = self.constraint_rig()
+        if cr is None:
+            return res
+        cri = self.rigs.index(cr)
+        psn = res.get(cri) if cri in res else out[cri]
+        params = (psn or {}).get("params") or {}
+        deps = self._constraint_deps()
+        order = [ri for ri in res if ri in deps]
+        # targets first (a constrained rig can be the target of another one)
+        order.sort(key=lambda ri: sum(1 for d in deps[ri] if d in deps))
+        by_rig = {}
+        for c in self.constraints:
+            di = self._rig_index(c["driven"][0])
+            if di is not None:
+                by_rig.setdefault(di, []).append(c)
+        for ri in order:
+            inst = self.rigs[ri]
+            sn = res[ri]
+            over = {}
+            for c in by_rig.get(ri, ()):
+                node = c["driven"][1]
+                prm = params.get(c["name"])
+                if prm is None or float(prm.get("blend", 1.0)) <= 0.0:
+                    continue
+                W = self._node_world(sn, node)
+                tws, ws = [], []
+                for k, (tns, tn) in enumerate(c["targets"]):
+                    ti = self._rig_index(tns)
+                    tsn = res.get(ti) if ti in res else (out[ti] if ti is not None else None)
+                    Wt = self._node_world(tsn, tn)
+                    if Wt is not None:
+                        tws.append(Wt); ws.append(float(prm.get("w%d" % k, 1.0)))
+                if W is None or not tws:
+                    continue
+                ch = inst.rig.channels
+                def val(a, d):
+                    x = ch.get("%s.%s" % (node, a))
+                    return x.get() if x is not None else d
+                t = [val(a, 0.0) for a in cn._T]; r = [val(a, 0.0) for a in cn._R]; sc = [val(a, 1.0) for a in cn._S]
+                ro = int(getattr(inst, "rotate_orders", {}).get(node, getattr(inst.rig.nodes.get(node), "values", {}).get("rotateOrder", 0) or 0))
+                want = cn.solve(c, W, t, r, sc, ro, tws, ws)
+                b = float(prm.get("blend", 1.0))
+                for a, v in want.items():
+                    cid = "%s.%s" % (node, a)
+                    if cid in ch:
+                        cur = ch[cid].get()
+                        over[cid] = cur + (v - cur) * b
+            if over:
+                merged = dict(self.pending_for(ri)) if use_pending else {}
+                merged.update(over)
+                inst.apply(frame, merged, settle)
+                res[ri] = inst.apply_sculpt(inst.rig.snapshot(), frame)
+                res[ri]["constrained"] = over
+        return res
+
+    def rebuild_constraint_rig(self):
+        from . import constraints as cn
+        old = self.constraint_rig()
+        if not self.constraints:
+            if old is not None:
+                self.rigs.remove(old)
+                self.invalidate()
+            return None
+        rig = cn.make_rig(self.constraints)
+        inst = RigInstance(rig, "constraints")
+        inst.path = None
+        inst.layers_meta = self.layers
+        inst.layer_curves = [{} for _ in range(len(self.layers) + 1)]
+        if old is not None:
+            inst.layer_curves = [{cid: c for cid, c in lc.items() if cid in rig.channels} for lc in old.layer_curves]
+            inst.static.update({cid: v for cid, v in old.static.items() if cid in rig.channels})
+            self.rigs[self.rigs.index(old)] = inst
+        else:
+            self.rigs.append(inst)
+        while len(inst.layer_curves) < len(self.layers) + 1:
+            inst.layer_curves.append({})
+        inst.active = self.active_layer
+        self._cdeps_key = None
+        self.invalidate()
+        return inst
+
+    def add_constraint(self, typ, driven, targets, maintain_offset=True, name=None):
+        """Maya-style constraint: driven = (rig index, control), targets = [(rig index, node)] (controls or
+        joints). Returns its name (the node holding its weights and blend in the "constraints" rig)."""
+        from . import constraints as cn
+        if typ not in cn.TYPES:
+            raise ValueError("constraint types: %s" % ", ".join(cn.TYPES))
+        di, node = driven
+        inst = self.rigs[di]
+        if node not in getattr(inst.rig, "nodes", {}) or not any(c.startswith(node + ".") for c in inst.rig.channels):
+            raise ValueError("%s is not a control with channels" % node)
+        f = self.frame
+        snaps = self.snapshot(f)
+        W = self._node_world(snaps[di], node)
+        tws = [self._node_world(snaps[ti], tn) for ti, tn in targets]
+        if W is None or any(x is None for x in tws) or not tws:
+            raise ValueError("targets must be controls or joints of loaded characters")
+        ch = inst.rig.channels
+        def val(a, d):
+            cid = "%s.%s" % (node, a)
+            return self.current_value(di, cid) if cid in ch else d
+        t = [val(a, 0.0) for a in cn._T]; r = [val(a, 0.0) for a in cn._R]; sc = [val(a, 1.0) for a in cn._S]
+        ro = int(getattr(inst, "rotate_orders", {}).get(node, getattr(inst.rig.nodes.get(node), "values", {}).get("rotateOrder", 0) or 0))
+        used = {c["name"] for c in self.constraints}
+        base = name or "%s_%sConstraint" % (node, typ)
+        k = 1
+        while "%s%d" % (base, k) in used:
+            k += 1
+        c = {"name": "%s%d" % (base, k), "type": typ, "driven": [inst.namespace, node],
+             "targets": [[self.rigs[ti].namespace, tn] for ti, tn in targets], "frame": f,
+             "mo": bool(maintain_offset)}
+        c["offset"] = cn.offsets(c, W, t, r, sc, ro, tws) if maintain_offset else {}
+        self.checkpoint()
+        self.constraints.append(c)
+        self._cdeps_key = None
+        self.rebuild_constraint_rig()
+        self.invalidate()
+        return c["name"]
+
+    def delete_constraint(self, name):
+        self.checkpoint()
+        self.constraints = [c for c in self.constraints if c["name"] != name]
+        self._cdeps_key = None
+        self.rebuild_constraint_rig()
+        self.invalidate()
+
+    def bake_constraint(self, name, start=None, end=None):
+        """Key the constrained channels on every frame of the range, then remove the constraint (Maya: Bake)."""
+        c = next(x for x in self.constraints if x["name"] == name)
+        di = self._rig_index(c["driven"][0])
+        a0 = self.start if start is None else int(start)
+        a1 = self.end if end is None else int(end)
+        vals = {}
+        for f in range(a0, a1 + 1):
+            sn = self.snapshot(f)[di]
+            for cid, v in (sn.get("constrained") or {}).items():
+                if cid.split(".")[0] == c["driven"][1]:
+                    vals.setdefault(cid, []).append((f, v))
+        self.checkpoint()
+        inst = self.rigs[di]
+        from .animation import AnimCurve
+        for cid, kv in vals.items():
+            cur = inst.layer_curves[0].get(cid)
+            if cur is None:
+                cur = inst.layer_curves[0][cid] = AnimCurve()
+            for f, v in kv:
+                cur.set_key(f, inst.to_layer_value(cid, f, v, 0))
+        self.constraints = [x for x in self.constraints if x["name"] != name]
+        self._cdeps_key = None
+        self.rebuild_constraint_rig()
+        self.invalidate()
+        return sorted(vals)
+
+    def export_crowd(self):
+        """Crowd for Maya (ritmo_maya.import_crowd): per agent its variant's Maya file, placement (with the clip's
+        origin) and the clip values on every frame of the playback range (loops and time offsets applied)."""
+        from . import crowd as cr
+        c = self.crowd
+        out = {"sources": [], "agents": []}
+        for src in c["sources"]:
+            out["sources"].append({"name": src["name"], "maya": src.get("maya"), "rig": src["rig"]})
+        types = {}
+        for clip in c["clips"]:
+            ri = self._rig_index(clip.get("from"))
+            if ri is not None:
+                for cid, ch in self.rigs[ri].rig.channels.items():
+                    types[cid] = getattr(ch, "kind", "double")
+        frames = list(range(self.start, self.end + 1))
+        for a in c["agents"]:
+            src, clip = c["sources"][a["source"]], c["clips"][a["clip"]]
+            b = cr.bake(src, clip)
+            O = np.identity(4); O[3, :3] = -np.asarray(b.get("origin", (0, 0, 0)), float)
+            M = O @ np.asarray(a["M"], float).reshape(4, 4)
+            idx = [cr.agent_frame(a, clip, f) for f in frames]
+            keys = {}
+            for cid, vs in clip["values"].items():
+                v = np.asarray(vs, float)[idx]
+                if types.get(cid) == "angle":
+                    v = np.degrees(v)
+                keys[cid] = np.round(v, 5).tolist()
+            out["agents"].append({"id": a["id"], "source": a["source"], "matrix": M.reshape(-1).tolist(),
+                                  "frames": frames, "keys": keys})
+        return out
+
+    def export_constraints(self):
+        """Constraints with their weight / blend animation for Maya (ritmo_maya.import_constraints)."""
+        cr = self.constraint_rig()
+        out = []
+        for c in self.constraints:
+            e = {"name": c["name"], "type": c["type"], "driven": c["driven"], "targets": c["targets"],
+                 "frame": c.get("frame", self.start), "mo": c.get("mo", True), "curves": {}, "static": {}}
+            for cid in (cr.rig.channels if cr is not None else []):
+                node, attr = cid.split(".", 1)
+                if node != c["name"]:
+                    continue
+                cv = cr.layer_curves[0].get(cid)
+                if cv is not None and cv.keys:
+                    e["curves"][attr] = [[k.t, k.v, k.itype, k.otype] for k in cv.keys]
+                else:
+                    e["static"][attr] = cr.channel_value(cid, self.frame)
+            # the solved values on every frame: Maya falls back to them when it cannot constrain a channel
+            di = self._rig_index(c["driven"][0])
+            if di is not None:
+                from . import constraints as cn
+                inst = self.rigs[di]
+                baked = {}
+                for f in range(self.start, self.end + 1):
+                    for cid, v in (self.snapshot(f)[di].get("constrained") or {}).items():
+                        node, attr = cid.split(".", 1)
+                        if node == c["driven"][1] and attr in cn.DRIVES[c["type"]]:
+                            ch = inst.rig.channels[cid]
+                            baked.setdefault(attr, []).append([f, math.degrees(v) if attr.startswith("rotate") else v])
+                e["baked"] = baked
+            out.append(e)
         return out
 
     def snapshot(self, frame, live=False):
@@ -509,6 +797,8 @@ class Scene:
             for ri in rigs:
                 self.rigs[ri]._fp = self._fingerprint(self.rigs[ri])
         self._layers_fp = layers_fp
+        if self.constraints:
+            rigs = self._with_constrained(rigs)
         for ri in rigs:
             c = self._rig_cache(self.rigs[ri])
             if frames is None:
@@ -546,7 +836,13 @@ class Scene:
                 "sculpt": [{mi: {f: d.copy() for f, d in keys.items()} for mi, keys in r.sculpt.items()} for r in self.rigs],
                 "layers": copy.deepcopy(self.layers), "active": self.active_layer,
                 "grease": copy.deepcopy(self.grease), "displayLayers": copy.deepcopy(self.display_layers),
+                "shotLayers": copy.deepcopy(self.shot_layers),
                 "deformers": copy.deepcopy(self.deformers),
+                "constraints": copy.deepcopy(self.constraints),
+                # clips never change once made: shared; agents / sources copied
+                "crowd": ({"sources": copy.deepcopy(self.crowd.get("sources", [])), "clips": list(self.crowd.get("clips", [])),
+                           "agents": copy.deepcopy(self.crowd.get("agents", [])), "seed": self.crowd.get("seed", 1),
+                           "visible": self.crowd.get("visible", True)} if self.crowd else {}),
                 "sets": copy.deepcopy(self.sets)}
 
     def checkpoint(self):
@@ -560,9 +856,20 @@ class Scene:
         self.layers[:] = state["layers"]
         if "grease" in state:
             self.grease = copy.deepcopy(state["grease"])
+        if "crowd" in state:
+            st = state["crowd"]
+            self.crowd = ({"sources": copy.deepcopy(st["sources"]), "clips": list(st["clips"]),
+                           "agents": copy.deepcopy(st["agents"]), "seed": st.get("seed", 1),
+                           "visible": st.get("visible", True)} if st else {})
+        if "constraints" in state and state["constraints"] != self.constraints:
+            self.constraints = copy.deepcopy(state["constraints"])
+            self._cdeps_key = None
+            self._restore_constraint_rig = True
         if "deformers" in state and state["deformers"] != self.deformers:
             self.deformers = copy.deepcopy(state["deformers"])
             self._restore_deformer_rig = True
+        if "shotLayers" in state:
+            self.shot_layers.clear(); self.shot_layers.update(copy.deepcopy(state["shotLayers"]))
         if "displayLayers" in state:
             self.display_layers = copy.deepcopy(state["displayLayers"])
             self.apply_display_layers(False)
@@ -571,6 +878,9 @@ class Scene:
         if getattr(self, "_restore_deformer_rig", False):
             self._restore_deformer_rig = False
             self.rebuild_deformer_rig()
+        if getattr(self, "_restore_constraint_rig", False):
+            self._restore_constraint_rig = False
+            self.rebuild_constraint_rig()
         for r, st in zip(self.rigs, state["rigs"]):
             lcs, static = st[0], st[1]
             if len(st) > 2 and self._fingerprint(r) == st[2]:
@@ -698,8 +1008,61 @@ class Scene:
             # additive layer without keys on this channel: the edit stays pending until keyed
             self.pending[(ri, cid)] = value
 
+    def _rig_subtree(self, inst, name):
+        """Controls and mesh indices under a DAG node of a rig (Maya: a layer member hides its children)."""
+        cache = inst.__dict__.setdefault("_subtree", {})
+        if name in cache:
+            return cache[name]
+        if "_kids" not in inst.__dict__:
+            kids = {}
+            data = getattr(getattr(inst.rig, "prog", None), "data", None) or {}
+            for e in data.get("outliner") or []:
+                kids.setdefault(e[1], []).append(e[0])
+            if not kids:                                   # v1 rigs: their node tree
+                for n in getattr(inst.rig, "nodes", {}).values():
+                    par = getattr(getattr(n, "parent", None), "name", None)
+                    kids.setdefault(par, []).append(n.name)
+            inst._kids = kids
+            mesh_of = {}
+            for mi, m in enumerate(inst.rig.meshes):
+                nm = m.get("name", "")
+                mesh_of.setdefault(re.sub(r"_?Shape(Deformed)?\d*$", "", nm), []).append(mi)
+                mesh_of.setdefault(nm, []).append(mi)
+            inst._mesh_of = mesh_of
+        ctrl_names = {n.name for n in inst.rig.controls}
+        ctrls, meshes = set(), set()
+        stack = [name]
+        seen = set()
+        while stack:
+            x = stack.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            if x in ctrl_names:
+                ctrls.add(x)
+            meshes.update(inst._mesh_of.get(x, ()))
+            stack.extend(inst._kids.get(x, ()))
+        cache[name] = (ctrls, meshes)
+        return cache[name]
+
+    def _layer_rigs(self, layer_name):
+        """Rigs a Maya layer belongs to: its namespace ("Hero_Rigging:GEO_LAYER"), else every rig."""
+        lns = layer_name.rpartition(":")[0]
+        if not lns:
+            return list(range(len(self.rigs)))
+        exact = [ri for ri, r in enumerate(self.rigs) if (r.namespace or "") == lns]
+        if exact:
+            return exact
+        out = []
+        for ri, r in enumerate(self.rigs):
+            ns = r.namespace or ""
+            if ns.endswith(":" + lns) or lns.endswith(":" + ns):
+                out.append(ri)
+        return out
+
     def apply_display_layers(self, playing=False):
-        """Rig / control / mesh visibility and selectability from the display layers (Maya: V, P, T/R)."""
+        """Rig / control / mesh visibility and selectability from the display layers (Maya: V, P, T/R): the
+        animator's layers and the layers of the Maya shot (members hide everything under them)."""
         hidden_ctrls, locked_ctrls = set(), set()
         by_ns = {r.namespace: i for i, r in enumerate(self.rigs)}
         for r in self.rigs:
@@ -707,6 +1070,39 @@ class Scene:
             r.layer_locked = False
             for m in r.rig.meshes:
                 m.pop("layer_hidden", None)
+        # Maya: a node's display layer is the closest layered node above it (itself included)
+        per_rig = {}
+        for lname, lay in (self.shot_layers or {}).items():
+            for ri in self._layer_rigs(lname):
+                d = per_rig.setdefault(ri, {})
+                for mem in lay.get("members", ()):
+                    d[mem] = lay
+        for ri, owner in per_rig.items():
+            inst = self.rigs[ri]
+            self._rig_subtree(inst, "")                    # builds the child / mesh maps
+            ctrl_names = {n.name for n in inst.rig.controls}
+            kids = inst._kids
+            roots = list(kids.get(None, ())) + list(kids.get("", ()))
+            stack = [(r, None) for r in roots]
+            seen = set()
+            while stack:
+                x, lay = stack.pop()
+                if x in seen:
+                    continue
+                seen.add(x)
+                lay = owner.get(x, lay)
+                if lay is not None:
+                    off = (not lay.get("visible", True)) or (playing and not lay.get("playback", True))
+                    lock = int(lay.get("display", 0)) in (1, 2)
+                    if x in ctrl_names:
+                        if off:
+                            hidden_ctrls.add((ri, x))
+                        if lock:
+                            locked_ctrls.add((ri, x))
+                    if off:
+                        for mi in inst._mesh_of.get(x, ()):
+                            inst.rig.meshes[mi]["layer_hidden"] = True
+                stack.extend((k, lay) for k in kids.get(x, ()))
         for lay in self.display_layers:
             off = (not lay.get("visible", True)) or (playing and not lay.get("playback", True))
             lock = int(lay.get("display", 0)) in (1, 2)
@@ -727,8 +1123,45 @@ class Scene:
                     for m in inst.rig.meshes:
                         if m.get("name") == mem[2] and off:
                             m["layer_hidden"] = True
+                elif mem[0] == "node" and len(mem) > 2:          # a group: everything under it
+                    ctrls, meshes = self._rig_subtree(inst, mem[2])
+                    for c in ctrls:
+                        if off:
+                            hidden_ctrls.add((ri, c))
+                        if lock:
+                            locked_ctrls.add((ri, c))
+                    if off:
+                        for mi in meshes:
+                            inst.rig.meshes[mi]["layer_hidden"] = True
         self.layer_hidden_ctrls = hidden_ctrls
         self.layer_locked_ctrls = locked_ctrls
+
+    def export_display_layers(self):
+        """Layer states for Maya: the shot's layers (visibility, playback, T/R) and the layers made in toolanim
+        with their members as Maya node names."""
+        out = {"shot": {}, "own": []}
+        for name, l in (self.shot_layers or {}).items():
+            out["shot"][name] = {"visible": bool(l.get("visible", True)), "playback": bool(l.get("playback", True)),
+                                 "display": int(l.get("display", 0))}
+        for l in self.display_layers:
+            mem = []
+            for m in l.get("members", []):
+                inst = next((r for r in self.rigs if r.namespace == (m[1] if len(m) > 1 else None)), None)
+                if inst is None or getattr(inst.rig, "is_deformer_rig", False):
+                    continue
+                ns = inst.namespace
+                if m[0] == "rig":
+                    data = getattr(getattr(inst.rig, "prog", None), "data", None) or {}
+                    tops = [e[0] for e in data.get("outliner") or [] if not e[1]]
+                    mem += [[ns, t] for t in tops]
+                elif m[0] in ("ctrl", "node"):
+                    mem.append([ns, m[2]])
+                elif m[0] == "mesh":
+                    mem.append([ns, re.sub(r"Deformed$", "", m[2])])
+            out["own"].append({"name": l["name"], "visible": bool(l.get("visible", True)),
+                               "playback": bool(l.get("playback", True)), "display": int(l.get("display", 0)),
+                               "color": l.get("color"), "members": mem})
+        return out
 
     # ------------------------------------------------------------- deformers made in toolanim
     def deformer_rig(self):
@@ -978,8 +1411,8 @@ class Scene:
         if self.maya_reference:
             data["mayaReference"] = self.maya_reference
         for r in self.rigs:
-            if getattr(r.rig, "is_deformer_rig", False):
-                continue                              # saved with the deformers (data["deformerAnim"])
+            if getattr(r.rig, "is_deformer_rig", False) or getattr(r.rig, "is_constraint_rig", False):
+                continue                              # saved with the deformers / constraints
             ref = self.maya_reference and r._import_state is not None
             if ref:      # only what changed since the Maya shot was read: the file stays small
                 orig_c, orig_s = r._import_state
@@ -1001,7 +1434,16 @@ class Scene:
         data["selectionSets"] = self.selection_sets
         data["bookmarks"] = self.bookmarks
         data["displayLayers"] = self.display_layers
+        data["shotLayers"] = self.shot_layers
         data["deformers"] = self.deformers
+        data["constraints"] = self.constraints
+        if self.crowd:
+            data["crowd"] = self.crowd
+        cr = self.constraint_rig()
+        if cr is not None:
+            data["constraintAnim"] = {"curves": {k: c.to_dict() for k, c in cr.layer_curves[0].items()},
+                                      "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in cr.layer_curves[1:]],
+                                      "static": cr.static}
         dr = self.deformer_rig()
         if dr is not None:
             data["deformerAnim"] = {"curves": {k: c.to_dict() for k, c in dr.layer_curves[0].items()},
@@ -1084,7 +1526,18 @@ class Scene:
         self.selection_sets = data.get("selectionSets", [])
         self.bookmarks = data.get("bookmarks", [])
         self.display_layers = data.get("displayLayers", [])
+        self.shot_layers = data.get("shotLayers") or {}
+        if not self.shot_layers:                      # older scenes: the layers were kept on the sets
+            for st in self.sets:
+                for k, v in (st.get("layers") or {}).items():
+                    self.shot_layers.setdefault(k, v)
+        for st in self.sets:
+            if st.get("layers"):
+                st["layers"] = self.shot_layers       # one dict: toggling a layer affects sets and rigs
         self.deformers = data.get("deformers", [])
+        self.constraints = data.get("constraints", [])
+        self.crowd = data.get("crowd") or {}
+        self._cdeps_key = None
         self._dm_cache = {}
         self.camera_overrides = data.get("cameraOverrides", {})
         self.grease = data.get("grease")
@@ -1155,6 +1608,15 @@ class Scene:
         self.path = path
         self.undo_stack.clear(); self.redo_stack.clear()
         self.invalidate()
+        if self.constraints:
+            cr_ = self.rebuild_constraint_rig()
+            ca = data.get("constraintAnim") or {}
+            cr_.layer_curves = [{k: AnimCurve.from_dict(c) for k, c in ca.get("curves", {}).items()}] + \
+                [{k: AnimCurve.from_dict(c) for k, c in lc.items()} for lc in ca.get("layerCurves", [])]
+            while len(cr_.layer_curves) < len(self.layers) + 1:
+                cr_.layer_curves.append({})
+            cr_.static.update({k: v for k, v in ca.get("static", {}).items() if k in cr_.rig.channels})
+            self.invalidate()
         if self.deformers:
             dr = self.rebuild_deformer_rig()
             da = data.get("deformerAnim") or {}
@@ -1174,8 +1636,13 @@ class Scene:
         data = {"format": "ritmo-anim", "version": 1, "fps": self.fps, "start": self.start, "end": self.end, "rigs": []}
         if self.deformers:
             data["deformers"] = self.export_deformers()
+        data["displayLayers"] = self.export_display_layers()
+        if self.constraints:
+            data["constraints"] = self.export_constraints()
+        if self.crowd and self.crowd.get("agents"):
+            data["crowd"] = self.export_crowd()
         for r in self.rigs:
-            if getattr(r.rig, "is_deformer_rig", False):
+            if getattr(r.rig, "is_deformer_rig", False) or getattr(r.rig, "is_constraint_rig", False):
                 continue
             chans = {cid: {"type": ch.kind} for cid, ch in r.rig.channels.items()}
             curves = {k: c.to_dict() for k, c in r.layer_curves[0].items() if c.keys}

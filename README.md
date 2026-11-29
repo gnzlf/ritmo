@@ -236,6 +236,7 @@ Los scripts se ejecutan desde *Windows → Script* (con un menú *Examples*), de
 - **Onion skin:** dibujos anteriores en rojo y siguientes en verde, con número y opacidad configurables.
 - **Organización:** capas con color, modo aditivo y marcas en el time slider.
 - **Persistencia:** sale en los playblasts (opcional), se guarda con la escena y tiene undo.
+- **Pinceles como en una app de dibujo (Procreate):** lee la presión del lápiz (Wacom, Windows Ink y tabletas en Linux, a través de Qt). Con el mouse, la presión sale de la velocidad. *Pen* e *Ink* cambian el grosor con la presión, *Pencil* cambia grosor y opacidad, y *Marker* traza con grosor constante. *StreamLine* suaviza la mano mientras dibujas y vuelve a suavizar el trazo al terminar. *Taper* afina las puntas. Cada trazo se rellena como un único contorno, así que con transparencia no aparecen zonas más oscuras donde se superpone.
 
 **Comodidades de Maya:**
 - *Pickwalk* con las flechas (padre, hijo, hermanos).
@@ -261,7 +262,8 @@ Cada panel se arrastra por su título para moverlo o apilarlo en pestañas con o
 - **Espacio del manipulador**: Ctrl+Shift+clic en el viewport abre un marking menu radial (World / Object / Gimbal); X los recorre.
 - **Outliner**: la jerarquía DAG completa del rig con iconos por tipo (joint, control, malla, IK, grupo…) y los **colores de texto del outliner de Maya**; buscador con comodines, filtro "solo controles" y namespaces opcionales.
 - **Graph editor**: lista de objetos y canales a la izquierda (X rojo, Y verde, Z azul), barra con *Stats* (frame / valor editables) y tangentes (Auto, Spline, Clamped, Linear, Flat, Stepped, Break, Unify). LMB selecciona o hace caja (Shift alterna, Ctrl quita), MMB arrastra las keys (Shift restringe el eje), R + MMB escala keys, I + MMB inserta una key, A encuadra todo, F la selección, Alt+MMB/Alt+RMB pan/zoom, clic derecho con menú. Atajos de Rumba: Shift+A/S/C/L/F/P para tangentes, Shift+B/U break/unify.
-- **Time slider como el de Maya**: muestra las keys de los controles seleccionados (o solo las de los canales seleccionados en el Channel Box) como marcas rojas. *Shift + arrastrar* selecciona un rango (banda roja con flechas); arrastrar el centro mueve sus keys por frames enteros (las keys que quedan debajo se reemplazan), y arrastrar un extremo las escala. Doble clic selecciona todo el rango. El clic derecho tiene *Set Key, Cut, Copy, Paste, Paste Insert, Delete, Snap*, tangentes, *Select All* y *Set Range to Selection*. Arrastrar con el botón del medio cambia de frame manteniendo la pose, que queda lista para guardarla con S.
+- **Display layers del shot de Maya**: las layers que vienen del shot (`GEO_LAYER`, `CTRLs_LAYER` de cada personaje y las del set) se listan en el Layer Editor. Al apagarlas ocultan todo lo que cuelga de sus miembros (mallas y controles), y *T/R* deja los controles visibles pero no seleccionables. Como en Maya, manda la layer más cercana: `Geometry` en `GEO_LAYER` no se oculta con la layer de su grupo padre. Una layer apagada gana sobre la visibilidad animada. Al devolver la escena, Maya recibe el estado de esas layers (V/P/T-R) y las layers creadas en toolanim con sus miembros.
+- **Time slider como el de Maya**: cada frame ocupa la celda que empieza en su línea; el número, las keys y el bloque del frame actual arrancan en esa línea. Muestra las keys de los controles seleccionados (o solo las de los canales seleccionados en el Channel Box) como marcas rojas. *Shift + arrastrar* selecciona un rango (banda roja con flechas); arrastrar el centro mueve sus keys por frames enteros (las keys que quedan debajo se reemplazan), y arrastrar un extremo las escala. Doble clic selecciona todo el rango. El clic derecho tiene *Set Key, Cut, Copy, Paste, Paste Insert, Delete, Snap*, tangentes, *Select All* y *Set Range to Selection*. Arrastrar con el botón del medio cambia de frame manteniendo la pose, que queda lista para guardarla con S.
 - **Timeline**: Insert añade un frame en el frame actual y Shift+Insert lo quita (desplaza las keys de la selección, o de todo si no hay selección).
 
 ## Para animadores que vienen de Maya
@@ -321,6 +323,35 @@ Velocidad de evaluación de un shot real (154 frames, rig de producción, sin di
 |---|---|---|---|
 | 1 rig | 101 ms (9.9 fps) | 61 ms (16.3 fps) | 42–48 ms (21–24 fps) |
 | 4 rigs | 412 ms (2.4 fps) | 125 ms (8.0 fps) | 89 ms (11.3 fps) |
+
+## Constraints (menú *Constrain*), compatibles con Maya
+
+Como en Maya: selecciona el o los *targets* y al final el control que va a seguirlos, y elige *Constrain > Parent / Point / Orient / Scale*. *Maintain Offset* viene activado por defecto. Los targets pueden ser controles o joints de cualquier personaje.
+- Cada constraint tiene un nodo en el grupo `constraints` del outliner, con un peso por target (`w0`, `w1`…) y un `blend`, igual al *blendParent* de Maya (0 = la animación propia del control, 1 = constrained). Se animan en el Channel Box como cualquier canal.
+- *Bake Constraints of Selected* convierte el resultado en keys y quita el constraint. Todo tiene undo y se guarda con la escena.
+- Al devolver la escena a Maya, el plugin crea constraints reales con *maintainOffset* en el mismo frame y con los pesos y el blend keyeados. Si Maya no puede constrainear un canal con keys (por ejemplo, la escala), pone como keys los valores que resolvió toolanim.
+- La matemática coincide con Maya hasta ~1e-15 en los cuatro tipos y en todos los órdenes de rotación, con el target y el padre animados (`tests/test_constraints_maya.py`).
+
+## Node Editor y Attribute Editor completo
+
+*Windows > Node Editor* (o *Show in Node Editor* desde el Attribute Editor) muestra el grafo real del rig alrededor del nodo seleccionado: conexiones de entrada, de salida o ambas, con la profundidad que elijas. Cada nodo va coloreado por tipo y muestra sus plugs conectados. Doble clic hace un nuevo grafo alrededor de ese nodo; botón del medio desplaza, la rueda hace zoom y F encuadra. Es de solo lectura: el rig de Maya está compilado, como una referencia en Maya.
+
+El Attribute Editor tiene la pestaña *all attributes*, con **todos** los atributos del nodo: valores en vivo de lo que el motor calcula, valores del archivo y, en cada plug conectado, de dónde viene (clic para ir a ese nodo), además de las conexiones de salida. En el outliner, un clic en cualquier nodo (grupos, joints, deformadores) lo muestra en el Attribute Editor.
+
+## Crowds (menú *Crowd*)
+
+Sirve para llenar un plano con muchos personajes hechos a partir de pocas variantes y animaciones:
+1. **Variantes:** selecciona controles de los personajes del shot y pulsa *+ Selected characters*, o carga otro rig.
+2. **Clips:** *+ Clip from selected character* toma la animación de ese personaje en el rango de reproducción. Un clip lo puede usar cualquier variante de la misma familia de rig (mismos nombres de controles).
+3. **Scatter:**
+   - **Sobre pivotes de objetos del set:** por nombre (por ejemplo `*seat*, *chair*` para todas las sillas de un estadio). *Place at* elige el pivote, la base o la parte de arriba de cada objeto.
+   - **En un área:** con cantidad y distancia mínima.
+   - **Orientación y variación:** mirando a un punto, al azar o con la dirección del objeto. Admite variación de giro, de posición y de escala, y desfase de tiempo aleatorio. La semilla hace el resultado reproducible.
+4. **Editar e intercambiar:**
+   - *Edit agents* permite seleccionar agentes con clic o caja, moverlos arrastrando sobre el suelo y girarlos con Ctrl + arrastrar.
+   - *Random variant / clip / time offset*, o *Use list variant / clip*, cambian los agentes seleccionados (o todos).
+
+Cada par variante × clip se hornea una vez (el rig evaluado con el clip, unos segundos) y se dibuja con **GPU instancing**: un agente es solo una matriz y un frame, y los que quedan fuera de cámara no se dibujan. 30 agentes cuestan ~8 ms de viewport. El crowd se guarda con la escena y tiene undo. Al exportar a Maya, cada agente se crea como una **referencia del rig original**, dentro de un grupo con su ubicación y con el clip keyeado en cada frame (el desfase y el loop ya aplicados).
 
 ## Herramientas de animación (estilo Rumba)
 
