@@ -194,6 +194,23 @@ Los scripts se ejecutan desde *Windows → Script* (con un menú *Examples*), de
 - **Panel *Camera Attributes*:** edita cualquier parámetro de la cámara actual (incluida la persp) y la resolución de render. Los cambios se guardan con la escena y se ven en amarillo; *Reset* vuelve a lo que exportó Maya.
 - **Playblasts:** siempre usan la región de render exacta.
 
+**Ordenado como Maya.**
+- **Menús:** *File, Edit, Select, Modify, Display, Windows, Key, Playback, Visualize, Deform, Help*, con los mismos atajos.
+- **Paneles:** a la izquierda quedan el Outliner y el Reference Editor; las demás herramientas se abren desde *Windows* o la shelf.
+- **Outliner:**
+  - icono por tipo de objeto (control, joint, malla, grupo, IK, constraint, cámara, set) y el tipo en el tooltip;
+  - marca **R** azul en las referencias, con "(unloaded)" si están descargadas;
+  - ojo para mostrar u ocultar personajes, controles, mallas y sets;
+  - menú contextual para cargar, descargar o recargar referencias, aislar y seleccionar.
+- **Controles ocultos por el rig:** los que oculta el propio rig (el switch FK/IK, los toggles de detalle, los grupos ocultos) no se dibujan ni se seleccionan, frame a frame, igual que en Maya.
+- **Joints:** *Display → Show/Hide Joints* muestra los joints que el rig deja visibles.
+- **Geometría:** con *Select → Select Geometry* (o desde el Outliner), al hacer clic se selecciona la malla del rig: se ve su wireframe verde y el Attribute Editor muestra sus datos y materiales.
+- **Display Layers:**
+  - filas con **V** (visible), **P** (visible al reproducir) y **T/R** (template/referencia: no seleccionable), color y número de miembros;
+  - *From selection* crea una capa con los controles, la geometría o los personajes seleccionados;
+  - las capas que vienen del plano de Maya aparecen también.
+- **Anim Layers:** filas con **M** (mute), **S** (solo) y **L** (lock: la capa no recibe keys), slider de peso y *BaseAnimation* abajo, como en Maya.
+
 **Referencias como en Maya.** Una escena abierta desde Maya sigue siendo una referencia al plano y a los archivos de Maya.
 - **Archivo pequeño:** el `.toolanim` guarda las referencias (plano, rigs y sets) y solo lo que cambiaste en toolanim (curvas editadas, nuevas o borradas, y statics), comprimido. Con 18 personajes pasa de 88 MB a 25 KB y se guarda en 0,04 s.
 - **Al abrir:** se lee la animación del plano de Maya y encima se aplican tus cambios. Si la caché se borró, se vuelve a leer de Maya.

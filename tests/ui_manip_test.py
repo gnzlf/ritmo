@@ -2,7 +2,7 @@
 import math, os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["RITMO_NO_UPDATE_CHECK"] = "1"; os.environ["RITMO_LAYOUT_PROFILE"] = "toolanim_test"
-os.environ["RITMO_NO_STARTUP_SCRIPTS"] = "1"
+os.environ["RITMO_NO_STARTUP_SCRIPTS"] = "1"; os.environ["RITMO_DEFAULT_LAYOUT"] = "1"
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 from ritmo.ui import main_window as mw
@@ -29,6 +29,8 @@ def run():
     rig = w.scene.rigs[0].rig
     ctrl = next(n.name for n in rig.controls if all(k in w.channel_map(0, n.name) for k in ("rx", "ry", "rz")))
     w.set_selection([(0, ctrl)]); vp.tool = "rotate"; vp.space = "world"
+    for _ in range(5):                                  # let the window settle its layout before measuring
+        app.processEvents()
     vp.frame_selection(); vp.repaint(); app.processEvents()
     vp.snaps = w.scene.snapshot(w.scene.frame)
     gf = vp.gizmo_frame()
@@ -45,12 +47,14 @@ def run():
     # drag along the ring tangent: the grabbed point must follow the mouse
     vp._begin_drag(0, P(*sp[k]))
     st = vp.drag["rot"]
-    target = sp[k] + st["tdir"] * 40.0
+    r_now = float(np.linalg.norm(sp[k] - cs))
+    drag = max(4.0, 0.25 * r_now)                 # a small turn: the grabbed point follows almost linearly
+    target = sp[k] + st["tdir"] * drag
     vp._update_drag(P(*target)); app.processEvents()
     D, ang = vp._rotation_delta(P(*target))
     newp = (ring[k] - gf[0]) @ D + gf[0]
     moved = vp.project(newp[None])[0][0] - sp[k]
-    check("dragging along a ring turns it that way", float(np.dot(moved, st["tdir"])) > 20.0,
+    check("dragging along a ring turns it that way", float(np.dot(moved, st["tdir"])) > 0.7 * drag,
           "moved %.1f px along the drag" % float(np.dot(moved, st["tdir"])))
     vp._end_drag()
     w.undo()

@@ -119,11 +119,78 @@ class EngineRig:
                                 "base_dir": os.path.dirname(os.path.abspath(path))})
         self.order = list(range(self.prog.nops))
         self.ctrl_slots = [(n.name, n.wslot) for n in self.controls if n.wslot is not None]
+        self.joint_slots = [(n.name, n.wslot) for n in self.nodes.values() if n.type == "joint" and n.wslot is not None]
+        try:
+            self._vis_setup()
+        except Exception as e:                 # never lose the rig over display information
+            self.warnings.append("visibility: %s" % e)
+            self._vis = None
         self.pick_map = self._pick_map()
         try:
             self._mesh_picks()
         except Exception as e:
             self.warnings.append("pick map: %s" % e)
+
+    # ------------------------------------------------------------------ visibility (Maya: hidden by the rig)
+    def _own_vis(self, name):
+        """Visibility of one node: a V slot when the rig drives it (FK/IK switch, toggles...), else a constant."""
+        c = self.prog.compiler
+        nV = len(self.prog.V)
+        node = c.nodes.get(name)
+        if node is None:
+            return 1.0
+        if (name, "visibility", -1) in c.incoming:
+            kind, a, b, comp = c.resolve(name, "visibility", -1)
+            k = max(comp, 0)
+            if kind == "out":
+                s = c.oslots.get((a, b))
+                return s[0] + k if s is not None and s[0] + k < nV else 1.0
+            if kind == "val":
+                s = c.vslots.get((a, b))
+                if s is not None and s[0] + k < nV:
+                    return s[0] + k
+                v = c.nodes[a]["values"].get(b, 1.0)
+                v = v[k] if isinstance(v, list) and len(v) > k else v
+                return float(v) if not isinstance(v, (list, dict)) else 1.0
+            if kind == "const":
+                return float(np.asarray(a, float).reshape(-1)[k])
+            return 1.0
+        s = c.vslots.get((name, "visibility"))           # animatable visibility channel
+        if s is not None and s[0] < nV:
+            return s[0]
+        v = node["values"].get("visibility", 1.0)
+        return float(v) if not isinstance(v, (list, dict)) else 1.0
+
+    def _vis_table(self, names):
+        """(constant ok per item, slots, owner of each slot) over each item and all its parents."""
+        own = {}
+        ok = np.ones(len(names), bool)
+        slots, owners = [], []
+        for i, name in enumerate(names):
+            n = self.nodes.get(name)
+            while n is not None:
+                if n.name not in own:
+                    own[n.name] = self._own_vis(n.name)
+                v = own[n.name]
+                if isinstance(v, float):
+                    if v < 0.5:
+                        ok[i] = False
+                else:
+                    slots.append(v); owners.append(i)
+                n = n.parent
+        return ok, np.asarray(slots, np.int64), np.asarray(owners, np.int64)
+
+    def _vis_setup(self):
+        self._vis = (self._vis_table([n for n, s in self.ctrl_slots]), self._vis_table([n for n, s in self.joint_slots]))
+
+    @staticmethod
+    def _vis_eval(V, table):
+        ok, slots, owners = table
+        vis = ok.copy()
+        if len(slots):
+            hidden = V[slots] < 0.5
+            vis[owners[hidden]] = False
+        return vis
 
     def _mesh_picks(self):
         c = self.prog.compiler
@@ -212,6 +279,17 @@ class EngineRig:
         arr = V[self._ctrl_idx].reshape(-1, 4, 4)           # every control world matrix in one array
         snap = {"ctrl": dict(zip(self._ctrl_names, arr)), "ctrl_arr": arr, "ctrl_names": self._ctrl_names,
                 "mesh": [], "joints": {}}
+        if getattr(self, "_vis", None) is not None:
+            # what the rig itself hides (FK/IK switch, detail toggles, hidden groups) is hidden here too
+            snap["ctrl_vis"] = self._vis_eval(V, self._vis[0])
+            jv = self._vis_eval(V, self._vis[1])
+            if getattr(self, "_jidx", None) is None:
+                self._jnames = [n for n, s in self.joint_slots]
+                self._jidx = (np.concatenate([np.arange(s, s + 16) for n, s in self.joint_slots])
+                              if self.joint_slots else np.zeros(0, np.int64))
+            if len(self._jidx):
+                jarr = V[self._jidx].reshape(-1, 4, 4)
+                snap["joints"] = {n: m for n, m, v in zip(self._jnames, jarr, jv) if v}
         snap["nrm"] = []
         for m in self.meshes:
             p64 = np.ascontiguousarray(self.prog.mesh_points(m["src"]), np.float64)

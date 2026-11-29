@@ -28,13 +28,23 @@ class RigInstance:
         self.sculpt_on = True
         self.sculpt_weight = 1.0
         self._topo = {}
-        self.visible = True
+        self._visible = True
+        self.layer_hidden = False              # hidden by a display layer (V off, or P off while playing)
+        self.layer_locked = False              # display layer in template / reference mode: not selectable
         self.source = None                     # Maya rig file this rig references (Reference Editor)
         self.loaded = True                     # unloaded references are not evaluated (lighter scene)
         self._frozen = None                    # snapshot shown while unloaded
         self._import_state = None              # curves / statics as read from the Maya shot (save keeps only edits)
         self.engine = getattr(rig, "engine", False)
         self.pick_map = {} if self.engine else self._build_pick_map()
+
+    @property
+    def visible(self):
+        return self._visible and not self.layer_hidden
+
+    @visible.setter
+    def visible(self, v):
+        self._visible = bool(v)
 
     def topo(self, mi):
         if mi not in self._topo:
@@ -222,6 +232,9 @@ class Scene:
         self.sets = []             # referenced environments / props: {path, name, visible}
         self.snapshot_hooks = []   # fn(rig index, snapshot) called when a frame enters the cache
         self.bookmarks = []        # time slider bookmarks (Maya / Rumba): {"name", "start", "end", "color"}
+        # Maya display layers made in toolanim: {"name", "visible", "playback", "display": 0 normal / 1 template /
+        # 2 reference, "color": [r, g, b] or None, "members": [["rig", ns] | ["ctrl", ns, name] | ["mesh", ns, mesh]]}
+        self.display_layers = []
         self.camera_overrides = {} # camera name -> {Maya camera attribute: value} edited in toolanim
         self.grease = None         # grease pencil drawings (ritmo.ui.grease)
         self.maya_reference = None # {"scene": Maya .ma/.mb, "anim": exported animation}: the shot this scene references
@@ -521,7 +534,7 @@ class Scene:
         return {"rigs": [self._rig_state(r) for r in self.rigs],
                 "sculpt": [{mi: {f: d.copy() for f, d in keys.items()} for mi, keys in r.sculpt.items()} for r in self.rigs],
                 "layers": copy.deepcopy(self.layers), "active": self.active_layer,
-                "grease": copy.deepcopy(self.grease),
+                "grease": copy.deepcopy(self.grease), "displayLayers": copy.deepcopy(self.display_layers),
                 "sets": copy.deepcopy(self.sets)}
 
     def checkpoint(self):
@@ -535,6 +548,9 @@ class Scene:
         self.layers[:] = state["layers"]
         if "grease" in state:
             self.grease = copy.deepcopy(state["grease"])
+        if "displayLayers" in state:
+            self.display_layers = copy.deepcopy(state["displayLayers"])
+            self.apply_display_layers(False)
         if "sets" in state:
             self.sets[:] = state["sets"]
         for r, st in zip(self.rigs, state["rigs"]):
@@ -643,6 +659,8 @@ class Scene:
         if ch.maxv is not None:
             value = min(ch.maxv, value)
         c = inst.curves.get(cid)
+        if self.layer_locked():
+            autokey = False
         if c is not None and c.keys:
             if autokey:
                 c.set_key(self.frame, inst.to_layer_value(cid, self.frame, value))
@@ -662,7 +680,45 @@ class Scene:
             # additive layer without keys on this channel: the edit stays pending until keyed
             self.pending[(ri, cid)] = value
 
+    def apply_display_layers(self, playing=False):
+        """Rig / control / mesh visibility and selectability from the display layers (Maya: V, P, T/R)."""
+        hidden_ctrls, locked_ctrls = set(), set()
+        by_ns = {r.namespace: i for i, r in enumerate(self.rigs)}
+        for r in self.rigs:
+            r.layer_hidden = False
+            r.layer_locked = False
+            for m in r.rig.meshes:
+                m.pop("layer_hidden", None)
+        for lay in self.display_layers:
+            off = (not lay.get("visible", True)) or (playing and not lay.get("playback", True))
+            lock = int(lay.get("display", 0)) in (1, 2)
+            for mem in lay.get("members", []):
+                ri = by_ns.get(mem[1]) if len(mem) > 1 else None
+                if ri is None:
+                    continue
+                inst = self.rigs[ri]
+                if mem[0] == "rig":
+                    inst.layer_hidden = inst.layer_hidden or off
+                    inst.layer_locked = inst.layer_locked or lock
+                elif mem[0] == "ctrl":
+                    if off:
+                        hidden_ctrls.add((ri, mem[2]))
+                    if lock:
+                        locked_ctrls.add((ri, mem[2]))
+                elif mem[0] == "mesh":
+                    for m in inst.rig.meshes:
+                        if m.get("name") == mem[2] and off:
+                            m["layer_hidden"] = True
+        self.layer_hidden_ctrls = hidden_ctrls
+        self.layer_locked_ctrls = locked_ctrls
+
+    def layer_locked(self):
+        li = self.active_layer
+        return li > 0 and li <= len(self.layers) and bool(self.layers[li - 1].get("lock"))
+
     def set_key(self, ri, cids, frame=None, tangent=None):
+        if self.layer_locked():                # Maya: a locked animation layer does not take keys
+            return
         frame = self.frame if frame is None else frame
         inst = self.rigs[ri]
         for cid in cids:
@@ -744,6 +800,7 @@ class Scene:
         data["sets"] = self.sets
         data["selectionSets"] = self.selection_sets
         data["bookmarks"] = self.bookmarks
+        data["displayLayers"] = self.display_layers
         data["cameraOverrides"] = self.camera_overrides
         data["grease"] = self.grease
         data["renderResolution"] = self.render_resolution
@@ -820,6 +877,7 @@ class Scene:
         self.layers[:] = data.get("layers", [])
         self.selection_sets = data.get("selectionSets", [])
         self.bookmarks = data.get("bookmarks", [])
+        self.display_layers = data.get("displayLayers", [])
         self.camera_overrides = data.get("cameraOverrides", {})
         self.grease = data.get("grease")
         self.render_resolution = data.get("renderResolution", [1920, 1080, 16 / 9.0, 1.0])

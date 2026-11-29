@@ -37,11 +37,12 @@ def run():
     check("layer offset keyed", abs(s.rigs[0].curves[cid].evaluate(20) - 0.3) < 1e-9)
     check("total value", abs(s.rigs[0].channel_value(cid, 20) - 0.9) < 1e-9)
     w.layers_panel.rebuild()
-    check("panel rows", w.layers_panel.table.rowCount() == 2)
-    # select Base row (bottom) and back
-    w.layers_panel.table.selectRow(1)
+    rows = w.layers_panel.scroll.widget().findChildren(QtWidgets.QFrame, "lyrRow")
+    check("panel rows (layer + BaseAnimation)", len(rows) == 2)
+    # click BaseAnimation (bottom row, like Maya) and back to the layer
+    w.layers_panel._activate(0)
     check("base active from panel", s.active_layer == 0)
-    w.layers_panel.table.selectRow(0)
+    w.layers_panel._activate(1)
     # mirror
     w.mirror_selected("mirror")
     check("mirror wrote R", abs(s.current_value(0, "FKShoulder_R.rotateZ")) > 1e-6)

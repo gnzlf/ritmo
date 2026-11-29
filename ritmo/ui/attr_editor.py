@@ -95,13 +95,14 @@ class AttributeEditor(QtWidgets.QWidget):
             self._dirty = False
             self.refresh()
 
-    def refresh(self):
+    def refresh(self, force=False):
         if not self.isVisible():                 # behind another tab: catch up when shown
             self._dirty = True
             return
         sel = self.app.selection
-        key = tuple(sel[-1]) if sel else None
-        if key != self._key:
+        geo = list(getattr(self.app, "geo_selection", []) or [])
+        key = ("geo", tuple(geo[-1])) if geo and getattr(self.app, "_last_sel_kind", "") == "geo" else             (tuple(sel[-1]) if sel else None)
+        if force or key != self._key:
             self._key = key
             self.rebuild(force=True)
         else:
@@ -115,6 +116,12 @@ class AttributeEditor(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(1)
+        if isinstance(self._key, tuple) and self._key and self._key[0] == "geo":
+            self._geometry_view(lay, *self._key[1])
+            lay.addStretch(1)
+            self.scroll.setWidget(w)
+            self._updating = False
+            return
         if not sel:
             self.name.setText("")
             while self.tabs.count():
@@ -236,6 +243,43 @@ class AttributeEditor(QtWidgets.QWidget):
         sec = Section("Shape", expanded=False)
         for k, shp in enumerate(shapes):
             sec.add("CVs" if len(shapes) == 1 else "CVs %d" % (k + 1), QtWidgets.QLabel(str(len(shp.get("points") or []))))
+        lay.addWidget(sec)
+
+    def _geometry_view(self, lay, ri, mi):
+        """A rig mesh (Maya: the shape's Attribute Editor): name, vertex count, visibility, its materials."""
+        inst = self.app.scene.rigs[ri]
+        m = inst.rig.meshes[mi]
+        self.name.setText(m.get("name", "mesh"))
+        self.tabs.blockSignals(True)
+        while self.tabs.count():
+            self.tabs.removeTab(0)
+        self.tabs.addTab(m.get("name", "mesh"))
+        self.tabs.blockSignals(False)
+        sec = Section("Mesh")
+        sec.add("Rig", QtWidgets.QLabel(inst.namespace))
+        sec.add("Vertices", QtWidgets.QLabel(str(m.get("n", 0))))
+        tris = m.get("tris")
+        import numpy as _np
+        ta = _np.asarray(tris) if tris is not None else _np.zeros(0)
+        sec.add("Triangles", QtWidgets.QLabel(str(ta.size // 3)))
+        vis = QtWidgets.QCheckBox(); vis.setChecked(m.get("visible", True) is not False)
+
+        def set_vis(v, mm=m):
+            mm["visible"] = bool(v)
+            self.app.viewport._vis_key = None; self.app.viewport._vis_base_key = None
+            self.app.viewport.update()
+        vis.toggled.connect(set_vis)
+        sec.add("Visibility", vis)
+        lay.addWidget(sec)
+        sh = m.get("shading") or (m.get("src") or {}).get("shading")
+        mats = (sh or {}).get("materials", []) if isinstance(sh, dict) else []
+        sec = Section("Materials")
+        if not mats:
+            sec.add("", QtWidgets.QLabel("no material information"))
+        for md in mats:
+            b = _swatch(md.get("color"))
+            b.clicked.connect(lambda _=False, r=ri, n=md.get("name", "material"), bb=b: self._pick_mat_color(r, n, bb))
+            sec.add(md.get("name", "material"), b)
         lay.addWidget(sec)
 
     def _materials(self, inst):

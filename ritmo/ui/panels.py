@@ -284,8 +284,31 @@ class _OutlinerDelegate(QtWidgets.QStyledItemDelegate):
         c = col.color() if isinstance(col, QtGui.QBrush) else (col if isinstance(col, QtGui.QColor) else QtGui.QColor(200, 200, 200))
         if hidden and not sel:
             c = QtGui.QColor(c.red() // 2 + 40, c.green() // 2 + 40, c.blue() // 2 + 40)
+        ref = idx.data(REF_ROLE)
+        if ref == "unloaded":
+            c = QtGui.QColor(120, 120, 120)
         p.setPen(QtGui.QColor(255, 255, 255) if sel else c)
         p.drawText(x, y, name)
+        x += fm.horizontalAdvance(name) + 6
+        if ref:                                       # Maya: referenced nodes carry a blue reference marker
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            cy = r.y() + r.height() / 2
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(QtGui.QColor(70, 140, 230) if ref == "ref" else QtGui.QColor(110, 110, 110))
+            p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(x + 5, cy - 5), QtCore.QPointF(x + 10, cy), QtCore.QPointF(x + 5, cy + 5),
+                                           QtCore.QPointF(x, cy)]))
+            p.setPen(QtGui.QColor(235, 235, 235))
+            f2 = p.font(); f2.setPointSizeF(max(6.0, f2.pointSizeF() - 3)); f2.setBold(True); p.setFont(f2)
+            p.drawText(QtCore.QRectF(x, cy - 5, 10, 10), QtCore.Qt.AlignCenter, "R")
+            if ref == "unloaded":
+                p.setPen(QtGui.QColor(130, 130, 130)); p.setFont(opt.font)
+                p.drawText(int(x + 14), y, "(unloaded)")
+        vis = idx.data(VIS_ROLE)
+        if vis is not None:                           # visibility eye on the right (click toggles)
+            ex = opt.widget.viewport().width() - 18 if opt.widget is not None else r.right() - 18
+            ico = OUTLINER_ICONS.get("eye_on" if vis else "eye_off")
+            if ico is not None:
+                p.drawPixmap(int(ex), r.y() + (r.height() - 16) // 2, ico)
         p.restore()
 
     def sizeHint(self, opt, idx):
@@ -324,6 +347,22 @@ def _outliner_icon(kind):
     elif kind == "constraint":
         p.setPen(QtGui.QPen(QtGui.QColor(200, 120, 220), 1.4)); p.setBrush(QtCore.Qt.NoBrush)
         p.drawEllipse(QtCore.QPointF(6, 8), 3.5, 3.5); p.drawEllipse(QtCore.QPointF(10, 8), 3.5, 3.5)
+    elif kind in ("eye_on", "eye_off"):
+        col = QtGui.QColor(200, 200, 200) if kind == "eye_on" else QtGui.QColor(95, 95, 95)
+        p.setPen(QtGui.QPen(col, 1.3)); p.setBrush(QtCore.Qt.NoBrush)
+        path = QtGui.QPainterPath(QtCore.QPointF(1.5, 8)); path.quadTo(8, 1.5, 14.5, 8); path.quadTo(8, 14.5, 1.5, 8)
+        p.drawPath(path)
+        if kind == "eye_on":
+            p.setBrush(col); p.drawEllipse(QtCore.QPointF(8, 8), 2.2, 2.2)
+        else:
+            p.drawLine(QtCore.QPointF(3, 13), QtCore.QPointF(13, 3))
+    elif kind == "camera":
+        p.setPen(QtGui.QPen(QtGui.QColor(210, 210, 210), 1.2)); p.setBrush(QtCore.Qt.NoBrush)
+        p.drawRect(QtCore.QRectF(2, 5, 8, 6))
+        p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(10, 7), QtCore.QPointF(14, 5), QtCore.QPointF(14, 11), QtCore.QPointF(10, 9)]))
+    elif kind == "set":
+        p.setPen(QtGui.QPen(QtGui.QColor(40, 40, 40), 1)); p.setBrush(QtGui.QColor(200, 150, 90))
+        p.drawRect(QtCore.QRectF(2, 7, 5, 7)); p.setBrush(QtGui.QColor(170, 120, 70)); p.drawRect(QtCore.QRectF(8, 3, 6, 11))
     elif kind == "rig":
         p.setPen(QtCore.Qt.NoPen); p.setBrush(QtGui.QColor(230, 160, 70))
         p.drawEllipse(QtCore.QPointF(8, 4.5), 2.8, 2.8); p.drawRoundedRect(QtCore.QRectF(4, 8, 8, 7), 2, 2)
@@ -337,6 +376,12 @@ def _outliner_icon(kind):
 KIND_ROLE = QtCore.Qt.UserRole + 1
 NS_ROLE = QtCore.Qt.UserRole + 2
 HIDDEN_ROLE = QtCore.Qt.UserRole + 3
+REF_ROLE = QtCore.Qt.UserRole + 4      # "ref" / "unloaded" for referenced rigs and sets
+VIS_ROLE = QtCore.Qt.UserRole + 5      # True / False: the eye; None: no eye
+OBJ_ROLE = QtCore.Qt.UserRole + 6      # ("rig", ri) ("mesh", ri, mi) ("set", si) ("ctrl", ri, name) ("group", ri, name)
+KIND_NAMES = {"rig": "Referenced rig", "control": "Control (transform + NURBS curve)", "joint": "Joint", "mesh": "Mesh",
+              "curve": "NURBS curve", "surface": "NURBS surface", "ik": "IK handle", "locator": "Locator",
+              "constraint": "Constraint", "group": "Group (transform)", "set": "Referenced set / props", "camera": "Camera"}
 OUTLINER_ICONS = {}
 
 
@@ -347,7 +392,8 @@ class Outliner(QtWidgets.QWidget):
         super().__init__()
         self.app = app
         if not OUTLINER_ICONS:
-            for k in ("joint", "control", "curve", "mesh", "surface", "ik", "locator", "constraint", "rig", "group"):
+            for k in ("joint", "control", "curve", "mesh", "surface", "ik", "locator", "constraint", "rig", "group",
+                      "eye_on", "eye_off", "camera", "set"):
                 OUTLINER_ICONS[k] = _outliner_icon(k)
         lay = QtWidgets.QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(2)
         top = QtWidgets.QHBoxLayout(); top.setContentsMargins(2, 2, 2, 0)
@@ -373,6 +419,9 @@ class Outliner(QtWidgets.QWidget):
         self.tree.setUniformRowHeights(True)
         self.tree.setStyleSheet("QTreeWidget { background: #2b2b2b; border: none; } QTreeView::branch { background: #2b2b2b; }")
         self.tree.itemSelectionChanged.connect(self._sel)
+        self.tree.viewport().installEventFilter(self)
+        self.tree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._context_menu)
         lay.addWidget(self.tree, 1)
         self._updating = False
         self.items = {}
@@ -393,6 +442,7 @@ class Outliner(QtWidgets.QWidget):
         else:
             it.setForeground(0, QtGui.QBrush(QtGui.QColor(185, 185, 185)))
         it.setData(0, QtCore.Qt.UserRole, key)
+        it.setToolTip(0, "%s  —  %s" % (name, KIND_NAMES.get(kind, kind)))
         if key is None:
             it.setFlags(it.flags() & ~QtCore.Qt.ItemIsSelectable)
         return it
@@ -402,19 +452,38 @@ class Outliner(QtWidgets.QWidget):
         self.tree.clear()
         self.items = {}
         only = self.only_ctrls.isChecked()
+        import re as _re
+        hidden_ctrls = getattr(self.app.viewport, "hidden_ctrls", set())
         for ri, inst in enumerate(self.app.scene.rigs):
             ns = inst.namespace
             top = self._item(ns, "rig", "", None, False, None)
+            top.setData(0, REF_ROLE, ("ref" if inst.loaded else "unloaded") if getattr(inst, "source", None) else None)
+            top.setData(0, VIS_ROLE, bool(inst.visible))
+            top.setData(0, OBJ_ROLE, ("rig", ri))
+            if getattr(inst, "source", None):
+                top.setToolTip(0, "%s  —  reference to %s%s" % (ns, inst.source, "" if inst.loaded else " (unloaded)"))
             self.tree.addTopLevelItem(top)
             rig = inst.rig
             ctrl_names = {n.name for n in rig.controls}
+            mesh_of = {}
+            for mi, m in enumerate(rig.meshes):
+                mesh_of[_re.sub(r"_?Shape(Deformed)?\d*$", "", m.get("name", ""))] = mi
             data = getattr(getattr(rig, "prog", None), "data", None) or {}
             outl = data.get("outliner")
             if outl and not only:
                 made = {}
                 for name, par, kind, col, hidden in outl:
                     key = (ri, name) if name in ctrl_names else None
-                    it = self._item(name, "control" if key else kind, ns, col, hidden, key)
+                    if kind == "mesh" and name in mesh_of:
+                        key = ("mesh", ri, mesh_of[name])
+                    it = self._item(name, "control" if key and key[0] != "mesh" else kind, ns, col, hidden, key)
+                    if key and key[0] == "mesh":
+                        m = rig.meshes[mesh_of[name]]
+                        it.setData(0, VIS_ROLE, m.get("visible", True) is not False)
+                        it.setData(0, OBJ_ROLE, key)
+                    elif key:
+                        it.setData(0, VIS_ROLE, key not in hidden_ctrls)
+                        it.setData(0, OBJ_ROLE, ("ctrl", ri, name))
                     made[name] = it
                     if key:
                         self.items[key] = it
@@ -439,10 +508,13 @@ class Outliner(QtWidgets.QWidget):
             for i in range(top.childCount()):
                 top.child(i).setExpanded(True)
         for si, st in enumerate(self.app.scene.sets):
-            it = self._item(st.get("name", "set"), "mesh", "", None, not st.get("visible", True), None)
+            it = self._item(st.get("name", "set"), "set", "", None, not st.get("visible", True), None)
+            it.setData(0, VIS_ROLE, bool(st.get("visible", True)))
+            it.setData(0, OBJ_ROLE, ("set", si))
+            it.setData(0, REF_ROLE, "ref" if (st.get("source") or st.get("path")) else None)
             self.tree.addTopLevelItem(it)
         for ci, cam in enumerate(self.app.scene.cameras):
-            it = self._item(cam["name"], "locator", "", None, False, None)
+            it = self._item(cam["name"], "camera", "", None, False, None)
             self.tree.addTopLevelItem(it)
         self._updating = False
         if self.search.text():
@@ -469,7 +541,7 @@ class Outliner(QtWidgets.QWidget):
 
     def sync(self):
         self._updating = True
-        sel = set(self.app.selection)
+        sel = set(self.app.selection) | {("mesh", ri, mi) for ri, mi in (getattr(self.app, "geo_selection", None) or [])}
         first = None
         for k, it in self.items.items():
             on = k in sel
@@ -487,8 +559,95 @@ class Outliner(QtWidgets.QWidget):
     def _sel(self):
         if self._updating:
             return
-        res = [it.data(0, QtCore.Qt.UserRole) for it in self.tree.selectedItems() if it.data(0, QtCore.Qt.UserRole)]
-        self.app.set_selection([tuple(r) for r in res], from_outliner=True)
+        ctrls, geo = [], []
+        for it in self.tree.selectedItems():
+            key = it.data(0, QtCore.Qt.UserRole)
+            if not key:
+                continue
+            if key[0] == "mesh":
+                geo.append((key[1], key[2]))
+            else:
+                ctrls.append(tuple(key))
+        if geo:
+            self.app.select_geometry(geo)
+        self.app.set_selection(ctrls, from_outliner=True)
+
+    # ------------------------------------------------------------------ eye / references (Maya outliner)
+    def eventFilter(self, obj, e):
+        if obj is self.tree.viewport() and e.type() == QtCore.QEvent.MouseButtonPress and e.button() == QtCore.Qt.LeftButton:
+            pos = e.position().toPoint() if hasattr(e, "position") else e.pos()
+            it = self.tree.itemAt(pos)
+            if it is not None and it.data(0, VIS_ROLE) is not None and pos.x() >= self.tree.viewport().width() - 22:
+                self._toggle_visibility(it)
+                return True
+        return super().eventFilter(obj, e)
+
+    def _toggle_visibility(self, it):
+        obj = it.data(0, OBJ_ROLE)
+        on = not bool(it.data(0, VIS_ROLE))
+        s = self.app.scene
+        vp = self.app.viewport
+        if not obj:
+            return
+        if obj[0] == "rig":
+            s.rigs[obj[1]].visible = on
+        elif obj[0] == "set":
+            s.sets[obj[1]]["visible"] = on
+        elif obj[0] == "mesh":
+            s.rigs[obj[1]].rig.meshes[obj[2]]["visible"] = on
+        elif obj[0] == "ctrl":
+            hc = vp.__dict__.setdefault("hidden_ctrls", set())
+            (hc.discard if on else hc.add)((obj[1], obj[2]))
+            vp._cb_data_key = None
+        it.setData(0, VIS_ROLE, on)
+        vp._vis_key = None; vp._vis_base_key = None
+        vp.update()
+        self.tree.viewport().update()
+
+    def _context_menu(self, pos):
+        it = self.tree.itemAt(pos)
+        obj = it.data(0, OBJ_ROLE) if it is not None else None
+        m = QtWidgets.QMenu(self)
+        s = self.app.scene
+        if obj and obj[0] == "rig":
+            ri = obj[1]
+            inst = s.rigs[ri]
+            if inst.loaded:
+                m.addAction("Unload Reference", lambda: self._ref(ri, False))
+            else:
+                m.addAction("Load Reference", lambda: self._ref(ri, True))
+            if getattr(inst, "source", None):
+                m.addAction("Reload Reference", lambda: self._reload(ri))
+            m.addSeparator()
+            m.addAction("Select All Controls", lambda: self.app.set_selection([(ri, n.name) for n in inst.rig.controls]))
+            m.addAction("Hide" if inst.visible else "Show", lambda: self._toggle_visibility(it))
+            m.addAction("Isolate Select", lambda: (self.app.set_selection([(ri, inst.rig.controls[0].name)]) if inst.rig.controls else None,
+                                                   self.app.isolate_select()))
+        elif obj and obj[0] == "set":
+            m.addAction("Hide" if s.sets[obj[1]].get("visible", True) else "Show", lambda: self._toggle_visibility(it))
+        elif obj:
+            m.addAction("Hide" if it.data(0, VIS_ROLE) else "Show", lambda: self._toggle_visibility(it))
+        m.addSeparator()
+        m.addAction("Expand All", self.tree.expandAll)
+        m.addAction("Collapse All", self.tree.collapseAll)
+        m.addAction("Reference Editor…", lambda: (self.app.toggle_dock("Reference Editor", True), self.app.ref_editor.rebuild()))
+        m.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _ref(self, ri, load):
+        self.app.scene.set_rig_loaded(ri, load)
+        self.app.ref_editor.rebuild()
+        self.rebuild()
+        self.app.viewport.update()
+
+    def _reload(self, ri):
+        ed = self.app.ref_editor
+        ed.rebuild()
+        root = ed.tree.topLevelItem(1)
+        ed.tree.clearSelection()
+        if root is not None and ri < root.childCount():
+            root.child(ri).setSelected(True)
+        ed.reload()
+        self.rebuild()
 
 
 # ============================================================================ graph editor

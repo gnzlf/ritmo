@@ -9,7 +9,7 @@ the title to float it. The layout is saved on exit; Windows > Reset layout resto
 """
 from PySide6 import QtCore, QtGui, QtWidgets
 
-LAYOUT_VERSION = 1
+LAYOUT_VERSION = 2          # bumped when the default layout changes (saved layouts are reset once)
 import os as _os
 SETTINGS = ("toolanim", _os.environ.get("RITMO_LAYOUT_PROFILE", "toolanim"))   # tests use their own profile
 

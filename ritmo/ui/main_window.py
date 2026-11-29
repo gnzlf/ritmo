@@ -66,10 +66,11 @@ class MainWindow(QtWidgets.QMainWindow):
         cam_dock = self._dock("Camera Attributes", self.camera_panel, QtCore.Qt.RightDockWidgetArea)
         self.tabifyDockWidget(cb_dock, cam_dock)
         cb_dock.raise_()
-        self.layers_panel = LayerPanel(self)
+        from .layer_editor import AnimLayerEditor, DisplayLayerEditor
+        self.layers_panel = AnimLayerEditor(self)      # Maya Layer Editor: Anim tab
         self.poselib = PoseLibrary(self)
         anim_layers_dock = self._dock("Anim Layers", self.layers_panel, QtCore.Qt.RightDockWidgetArea)
-        self.layer_editor = extras.DisplayLayers(self)
+        self.layer_editor = DisplayLayerEditor(self)   # Maya Layer Editor: Display tab
         dl_dock = self._dock("Display Layers", self.layer_editor, QtCore.Qt.RightDockWidgetArea)
         self.tabifyDockWidget(anim_layers_dock, dl_dock)
         anim_layers_dock.raise_()
@@ -100,6 +101,13 @@ class MainWindow(QtWidgets.QMainWindow):
         gd = self._dock("Graph Editor", self.graph, QtCore.Qt.BottomDockWidgetArea)
         gd.setMinimumHeight(220)
 
+        # Maya: the left side shows the Outliner (and the Reference Editor); the other tools are windows you open
+        # from Windows / the shelf (Sculpt and Grease Pencil open themselves with their tool)
+        for d in self.findChildren(QtWidgets.QDockWidget):
+            if d.objectName() in ("Pose Library", "Picker", "Selection Sets", "Grease Pencil", "Sculpt", "Dynamics",
+                                  "Camera Attributes"):
+                d.hide()
+        ctrl_dock.raise_()
         from . import mayalayout
         mayalayout.build_bottom(self)       # Maya: time slider, range slider, command line across the bottom
         mayalayout.build_top(self)          # Maya: status line + shelf
@@ -176,126 +184,161 @@ class MainWindow(QtWidgets.QMainWindow):
             a.triggered.connect(fn)
             menu.addAction(a)
             return a
+        # ---------------------------------------------------------------- Maya's menu layout (Animation menu set)
         f = mb.addMenu("&File")
-        act(f, "Load rig…", self.open_rig, "Ctrl+I")
-        act(f, "Reference set / prop (FBX, Alembic, USD)…", self.reference_set, "Ctrl+Shift+R")
-        act(f, "Import animation (.ranim.json)…", self.import_animation_dialog)
-        act(f, "Import camera (Alembic, USD, .rcam.json)…", self.import_camera_dialog)
-        act(f, "Open Maya scene (.ma / .mb, needs Maya)…", self.import_maya_shot)
+        act(f, "Open Scene…", self.open_scene, "Ctrl+O")
+        act(f, "Open Maya Scene (.ma / .mb)…", self.import_maya_shot)
+        act(f, "Save Scene", self.save_scene, "Ctrl+S")
+        act(f, "Save Scene As…", lambda: self.save_scene(True), "Ctrl+Shift+S")
+        act(f, "Save and Backup", lambda: self.save_scene(backup=True), "Ctrl+Alt+S")
+        f.addSeparator()
         act(f, "Reference Editor…", lambda: (self.toggle_dock("Reference Editor", True), self.ref_editor.rebuild()))
-        act(f, "Import audio (WAV)…", self.import_audio)
-        act(f, "Remove audio", self.remove_audio)
-        act(f, "Playblast…", self.playblast_dialog, "Ctrl+Shift+B")
-        self.sets_menu = f.addMenu("Set references")
+        act(f, "Load Rig (.rrig.json)…", self.open_rig, "Ctrl+I")
+        act(f, "Create Reference: Set / Prop (FBX, Alembic, USD)…", self.reference_set, "Ctrl+Shift+R")
+        self.sets_menu = f.addMenu("Set References")
         self.sets_menu.aboutToShow.connect(self._fill_sets_menu)
-        act(f, "Open scene…", self.open_scene, "Ctrl+O")
-        act(f, "Save scene", self.save_scene, "Ctrl+S")
-        act(f, "Save scene as…", lambda: self.save_scene(True), "Ctrl+Shift+S")
-        act(f, "Save and backup", lambda: self.save_scene(backup=True), "Ctrl+Alt+S")
         f.addSeparator()
-        act(f, "Export animation for Maya…", self.export_anim, "Ctrl+E")
+        act(f, "Import Animation (.ranim.json)…", self.import_animation_dialog)
+        act(f, "Import Camera (Alembic, USD, .rcam.json)…", self.import_camera_dialog)
+        act(f, "Import Audio (WAV)…", self.import_audio)
+        act(f, "Remove Audio", self.remove_audio)
         f.addSeparator()
-        act(f, "Quit", self.close, "Ctrl+Q")
+        act(f, "Export Animation to Maya…", self.export_anim, "Ctrl+E")
+        act(f, "Playblast…", self.playblast_dialog, "Ctrl+Shift+B")
+        f.addSeparator()
+        act(f, "Exit", self.close, "Ctrl+Q")
+
         e = mb.addMenu("&Edit")
         act(e, "Undo", self.undo, "Ctrl+Z")
         act(e, "Redo", self.redo, "Ctrl+Y")
         act(e, "Undo (Maya: Z)", self.undo, "Z")
         act(e, "Redo (Maya: Shift+Z)", self.redo, "Shift+Z")
-        act(e, "Select all controls", self.select_all, "Ctrl+Shift+A")
-        act(e, "Reset selected to rest pose", self.reset_selected, "Ctrl+R")
-        k = mb.addMenu("&Key")
-        act(k, "Set key on selected controls", lambda: self.key_selected(), "S")
-        act(k, "Key translate", lambda: self.key_selected("t"), "Shift+W")
-        act(k, "Key rotate", lambda: self.key_selected("r"), "Shift+E")
-        act(k, "Key scale", lambda: self.key_selected("s"), "Shift+R")
-        act(k, "Delete keys at current frame", self.delete_key_selected, "Alt+Shift+S")
-        act(k, "Copy pose", self.copy_pose, "Ctrl+C")
-        act(k, "Paste pose", self.paste_pose, "Ctrl+V")
-        an = mb.addMenu("&Animation")
-        act(an, "Mirror selection to other side", lambda: self.mirror_selected("mirror"), "Ctrl+M")
-        act(an, "Flip pose (swap sides)", lambda: self.mirror_selected("flip"), "Ctrl+Shift+M")
-        act(an, "Euler filter (selected controls)", self.euler_filter_selected)
-        act(an, "Space switch (keep world position)…", self.space_switch_dialog, "Ctrl+Shift+W")
-        act(an, "Rotate order switch…", self.rotate_order_dialog)
-        an.addSeparator()
-        act(an, "New animation layer", self.layers_panel.add, "Ctrl+L")
-        act(an, "Merge active layer into Base", lambda: self.layers_panel.merge("union"))
-        act(an, "Bake active layer into Base", lambda: self.layers_panel.merge("bake"))
-        an.addSeparator()
-        act(an, "Save pose to library…", self.poselib.save)
-        v = mb.addMenu("&View")
+        e.addSeparator()
+        act(e, "Copy Pose", self.copy_pose, "Ctrl+C")
+        act(e, "Paste Pose", self.paste_pose, "Ctrl+V")
+        act(e, "Reset Selected to Rest Pose", self.reset_selected, "Ctrl+R")
+
+        se = mb.addMenu("&Select")
+        act(se, "All Controls", self.select_all, "Ctrl+Shift+A")
+        act(se, "Controls of the Selected Characters", self.select_character_controls)
+        act(se, "Mirror Selection (other side)", self.select_mirror)
+        se.addSeparator()
+        act(se, "Pickwalk Up (parent control)", lambda: self.pickwalk("up"), "Up", self.vpanel)
+        act(se, "Pickwalk Down (child control)", lambda: self.pickwalk("down"), "Down", self.vpanel)
+        act(se, "Pickwalk Left (previous sibling)", lambda: self.pickwalk("left"), "Left", self.vpanel)
+        act(se, "Pickwalk Right (next sibling)", lambda: self.pickwalk("right"), "Right", self.vpanel)
+        se.addSeparator()
+        self.geo_select_act = act(se, "Select Geometry (click meshes instead of controls)", self.toggle_geo_select)
+        self.geo_select_act.setCheckable(True)
+
+        mo = mb.addMenu("&Modify")
+        act(mo, "Select Tool", lambda: self.set_tool("select"), "Q")
+        act(mo, "Move Tool", lambda: self.set_tool("translate"), "W")
+        act(mo, "Rotate Tool", lambda: self.set_tool("rotate"), "E")
+        act(mo, "Scale Tool", lambda: self.set_tool("scale"), "R")
+        act(mo, "Next Tool", lambda: self.cycle_tool(1), "T")
+        act(mo, "Previous Tool", lambda: self.cycle_tool(-1), "Shift+T")
+        mo.addSeparator()
+        act(mo, "Toggle World / Object Space", self.toggle_space, "X")
+        act(mo, "Manipulator Bigger", lambda: self.viewport.manip_size(1.25), "=", self.vpanel)
+        act(mo, "Manipulator Smaller", lambda: self.viewport.manip_size(0.8), "-", self.vpanel)
+        mo.addSeparator()
+        self.dressing_act = act(mo, "Set Dressing (move objects of referenced sets)", self.toggle_set_dressing, "Ctrl+Shift+D")
+        self.dressing_act.setCheckable(True)
+
+        v = mb.addMenu("&Display")
         vp_ctx = self.vpanel
-        act(v, "Frame selection", self.viewport.frame_selection, "F", vp_ctx)
-        act(v, "Frame all", self.frame_all, "A", vp_ctx)
+        act(v, "Frame Selection", self.viewport.frame_selection, "F", vp_ctx)
+        act(v, "Frame All", self.frame_all, "A", vp_ctx)
         v.addSeparator()
         act(v, "Wireframe", lambda: self.display_mode("wire"), "4", vp_ctx)
-        act(v, "Smooth shaded", lambda: self.display_mode("shaded"), "5", vp_ctx)
-        act(v, "Smooth shaded + textured", lambda: self.display_mode("textured"), "6", vp_ctx)
-        act(v, "Use lights (on / off)", lambda: self.vpanel.acts["lit"].toggle(), "7", vp_ctx)
-        act(v, "Cycle background (Maya Alt+B)", self.viewport.cycle_background, "Alt+B", vp_ctx)
-        act(v, "Manipulator bigger", lambda: self.viewport.manip_size(1.25), "=", vp_ctx)
-        act(v, "Manipulator smaller", lambda: self.viewport.manip_size(0.8), "-", vp_ctx)
+        act(v, "Smooth Shaded", lambda: self.display_mode("shaded"), "5", vp_ctx)
+        act(v, "Smooth Shaded + Textured", lambda: self.display_mode("textured"), "6", vp_ctx)
+        act(v, "Use Lights (on / off)", lambda: self.vpanel.acts["lit"].toggle(), "7", vp_ctx)
+        act(v, "Cycle Background (Maya Alt+B)", self.viewport.cycle_background, "Alt+B", vp_ctx)
         v.addSeparator()
-        act(v, "Toggle ghosts", lambda: self.ghost_act.toggle(), "G")
-        act(v, "Isolate select (Maya Ctrl+1)", self.isolate_select, "Ctrl+1")
-        act(v, "Hide selected characters (Maya Ctrl+H)", self.hide_selected, "Ctrl+H")
-        act(v, "Show last hidden (Maya Ctrl+Shift+H)", self.show_last_hidden, "Ctrl+Shift+H")
-        act(v, "Show / hide controls", self.toggle_controls, "Alt+A")
-        self.cam_menu = v.addMenu("Look through")
+        act(v, "Show / Hide Controls", self.toggle_controls, "Alt+A")
+        act(v, "Show / Hide Joints", lambda: self.vpanel.acts["joints"].toggle())
+        act(v, "Isolate Select (Maya Ctrl+1)", self.isolate_select, "Ctrl+1")
+        act(v, "Hide Selected Characters (Maya Ctrl+H)", self.hide_selected, "Ctrl+H")
+        act(v, "Show Last Hidden (Maya Ctrl+Shift+H)", self.show_last_hidden, "Ctrl+Shift+H")
+        v.addSeparator()
+        self.cam_menu = v.addMenu("Look Through")
         self.cam_menu.aboutToShow.connect(self._fill_cam_menu)
-        self.dressing_act = act(v, "Set dressing (move objects of referenced sets)", self.toggle_set_dressing, "Ctrl+Shift+D")
-        self.dressing_act.setCheckable(True)
-        n = mb.addMenu("&Time")
-        act(n, "Add bookmark at current frame / playback range…", self.add_bookmark_dialog, "Ctrl+Shift+K")
-        act(n, "Clear bookmarks", self.clear_bookmarks)
-        n.addSeparator()
-        act(n, "Play / stop", self.toggle_play, "Space")
-        act(n, "Play / stop (Maya)", self.toggle_play, "Alt+V")
-        act(n, "Go to start (Maya)", lambda: self.goto(self.scene.start), "Alt+Shift+V")
-        act(n, "Next frame", lambda: self.step(1), "Alt+.")
-        act(n, "Previous frame", lambda: self.step(-1), "Alt+,")
-        act(n, "Next key", lambda: self.step_key(1), ".")
-        act(n, "Previous key", lambda: self.step_key(-1), ",")
-        act(n, "Go to start", lambda: self.goto(self.scene.start), "Home")
-        act(n, "Go to end", lambda: self.goto(self.scene.end), "End")
-        # Rumba-style frame / key stepping
-        act(n, "Previous frame (J)", lambda: self.step(-1), "J", self.vpanel)
-        act(n, "Next frame (K tap · K + drag scrubs, like Maya)", lambda: self.step(1))
-        act(n, "Previous key (U)", lambda: self.step_key(-1), "U", self.vpanel)
-        act(n, "Next key (I)", lambda: self.step_key(1), "I", self.vpanel)
-        t = mb.addMenu("T&ools")
-        act(t, "Select tool", lambda: self.set_tool("select"), "Q")
-        act(t, "Move tool", lambda: self.set_tool("translate"), "W")
-        act(t, "Rotate tool", lambda: self.set_tool("rotate"), "E")
-        act(t, "Scale tool", lambda: self.set_tool("scale"), "R")
-        act(t, "Sculpt tool", lambda: self.set_tool("sculpt"))
-        act(t, "Grease pencil tool", lambda: self.set_tool("rotate" if self.viewport.tool == "pencil" else "pencil"), "Shift+D")
-        act(t, "Delete sculpt key at current frame", self.delete_sculpt_key, "D")
-        act(t, "Sculpt brush smaller", lambda: self._brush_size(0.8), "[")
-        act(t, "Sculpt brush bigger", lambda: self._brush_size(1.25), "]")
-        act(t, "Next tool", lambda: self.cycle_tool(1), "T")
-        act(t, "Previous tool", lambda: self.cycle_tool(-1), "Shift+T")
-        t.addSeparator()
-        act(t, "Insert time (1 frame at current frame)", lambda: self.shift_time(1), "Ins")
-        act(t, "Remove time (1 frame at current frame)", lambda: self.shift_time(-1), "Shift+Ins")
-        act(t, "Toggle world/local", self.toggle_space, "X")
-        t.addSeparator()
-        # Maya pickwalk: arrows walk the control hierarchy (in the viewport / outliner)
-        act(t, "Pickwalk up (parent control)", lambda: self.pickwalk("up"), "Up", self.vpanel)
-        act(t, "Pickwalk down (child control)", lambda: self.pickwalk("down"), "Down", self.vpanel)
-        act(t, "Pickwalk left (previous sibling)", lambda: self.pickwalk("left"), "Left", self.vpanel)
-        act(t, "Pickwalk right (next sibling)", lambda: self.pickwalk("right"), "Right", self.vpanel)
+        act(v, "Camera Attributes…", self.camera_attributes)
+
         wn = mb.addMenu("&Windows")
         self.windows_menu = wn
         act(wn, "Attribute Editor", self.show_attribute_editor, "Ctrl+A")
         act(wn, "Channel Box / Layer Editor", lambda: self.toggle_dock("Channel Box", True))
         act(wn, "Outliner", lambda: self.toggle_dock("Outliner", True))
         act(wn, "Graph Editor", lambda: self.toggle_dock("Graph Editor"))
-        act(wn, "Script…", self.open_console, "Ctrl+Shift+P")
-        act(wn, "Shortcuts Manager…", lambda: extras.ShortcutsManager(self).exec())
+        act(wn, "Reference Editor", lambda: (self.toggle_dock("Reference Editor", True), self.ref_editor.rebuild()))
+        act(wn, "Camera Attributes", self.camera_attributes)
+        wn.addSeparator()
+        for title in ("Pose Library", "Picker", "Selection Sets", "Grease Pencil", "Sculpt", "Dynamics",
+                      "Anim Layers", "Display Layers"):
+            act(wn, title, lambda t=title: self.toggle_dock(t, True))
+        wn.addSeparator()
+        act(wn, "Script Editor…", self.open_console, "Ctrl+Shift+P")
+        act(wn, "Hotkey / Shortcuts Editor…", lambda: extras.ShortcutsManager(self).exec())
+
+        k = mb.addMenu("&Key")
+        act(k, "Set Key", lambda: self.key_selected(), "S")
+        act(k, "Key Translate", lambda: self.key_selected("t"), "Shift+W")
+        act(k, "Key Rotate", lambda: self.key_selected("r"), "Shift+E")
+        act(k, "Key Scale", lambda: self.key_selected("s"), "Shift+R")
+        act(k, "Delete Keys at Current Frame", self.delete_key_selected, "Alt+Shift+S")
+        k.addSeparator()
+        act(k, "Insert Time (1 frame)", lambda: self.shift_time(1), "Ins")
+        act(k, "Remove Time (1 frame)", lambda: self.shift_time(-1), "Shift+Ins")
+        act(k, "Euler Filter", self.euler_filter_selected)
+        act(k, "Rotate Order Switch…", self.rotate_order_dialog)
+        act(k, "Space Switch (keep world position)…", self.space_switch_dialog, "Ctrl+Shift+W")
+        k.addSeparator()
+        act(k, "Mirror Pose to Other Side", lambda: self.mirror_selected("mirror"), "Ctrl+M")
+        act(k, "Flip Pose (swap sides)", lambda: self.mirror_selected("flip"), "Ctrl+Shift+M")
+        act(k, "Save Pose to Library…", self.poselib.save)
+        k.addSeparator()
+        act(k, "New Animation Layer", self.layers_panel.add, "Ctrl+L")
+        act(k, "Merge Active Layer into Base", lambda: self.layers_panel.merge("union"))
+        act(k, "Bake Active Layer into Base", lambda: self.layers_panel.merge("bake"))
+
+        n = mb.addMenu("&Playback")
+        act(n, "Play / Stop", self.toggle_play, "Space")
+        act(n, "Play / Stop (Maya)", self.toggle_play, "Alt+V")
+        act(n, "Go to Start (Maya)", lambda: self.goto(self.scene.start), "Alt+Shift+V")
+        act(n, "Go to Start", lambda: self.goto(self.scene.start), "Home")
+        act(n, "Go to End", lambda: self.goto(self.scene.end), "End")
+        n.addSeparator()
+        act(n, "Next Frame", lambda: self.step(1), "Alt+.")
+        act(n, "Previous Frame", lambda: self.step(-1), "Alt+,")
+        act(n, "Next Key", lambda: self.step_key(1), ".")
+        act(n, "Previous Key", lambda: self.step_key(-1), ",")
+        act(n, "Previous Frame (J)", lambda: self.step(-1), "J", self.vpanel)
+        act(n, "Next Frame (K tap · K + drag scrubs, like Maya)", lambda: self.step(1))
+        act(n, "Previous Key (U)", lambda: self.step_key(-1), "U", self.vpanel)
+        act(n, "Next Key (I)", lambda: self.step_key(1), "I", self.vpanel)
+        n.addSeparator()
+        act(n, "Add Time Slider Bookmark…", self.add_bookmark_dialog, "Ctrl+Shift+K")
+        act(n, "Clear Bookmarks", self.clear_bookmarks)
+
+        vz = mb.addMenu("&Visualize")
+        act(vz, "Ghosts (onion skin)", lambda: self.ghost_act.toggle(), "G")
+        act(vz, "Motion Trails", lambda: self.vpanel.acts["trails"].toggle())
+        vz.addSeparator()
+        act(vz, "Grease Pencil Tool", lambda: self.set_tool("rotate" if self.viewport.tool == "pencil" else "pencil"), "Shift+D")
+        act(vz, "Sculpt Tool", lambda: self.set_tool("sculpt"))
+        act(vz, "Delete Sculpt Key at Current Frame", self.delete_sculpt_key, "D")
+        act(vz, "Sculpt Brush Smaller", lambda: self._brush_size(0.8), "[")
+        act(vz, "Sculpt Brush Bigger", lambda: self._brush_size(1.25), "]")
+
+        self.deform_menu = mb.addMenu("&Deform")
+
         h = mb.addMenu("&Help")
-        act(h, "Rig report", self.rig_report)
-        act(h, "Check for updates…", lambda: self.check_updates(manual=True))
+        act(h, "Scripting Reference (docs/API.md)", self.open_api_docs)
+        act(h, "Rig Report", self.rig_report)
+        act(h, "Check for Updates…", lambda: self.check_updates(manual=True))
         act(h, "About " + APP_NAME, self.about)
 
     # ----------------------------------------------------------------- channels
@@ -334,6 +377,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def set_selection(self, sel, from_outliner=False):
         self.selection = list(dict.fromkeys(sel))
+        if self.selection:
+            self._last_sel_kind = "ctrl"
         if not from_outliner:
             self.outliner.sync()
         if hasattr(self, "picker"):
@@ -496,6 +541,52 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scene.bookmarks = []
         self.timeline.update()
 
+    def select_geometry(self, items, mods=QtCore.Qt.NoModifier):
+        """Rig meshes selected (Maya: clicking geometry): [(rig index, mesh index)]. Shift adds, Ctrl removes."""
+        cur = list(getattr(self, "geo_selection", []) or [])
+        if mods & QtCore.Qt.ShiftModifier:
+            sel = cur + [x for x in items if x not in cur]
+        elif mods & QtCore.Qt.ControlModifier:
+            sel = [x for x in cur if x not in items]
+        else:
+            sel = list(items)
+        self.geo_selection = sel
+        self._last_sel_kind = "geo" if sel else "ctrl"
+        if sel:
+            ri, mi = sel[-1]
+            inst = self.scene.rigs[ri]
+            m = inst.rig.meshes[mi]
+            self.status.showMessage("%s:%s  (%d vertices)" % (inst.namespace, m.get("name", "mesh"), m.get("n", 0)), 4000)
+        if hasattr(self, "outliner"):
+            self.outliner.sync()
+        if hasattr(self, "attr_editor"):
+            self.attr_editor.refresh(force=True)
+        self.viewport.update()
+
+    def select_character_controls(self):
+        ris = sorted({ri for ri, _n in self.selection})
+        self.set_selection([(ri, n.name) for ri in ris for n in self.scene.rigs[ri].rig.controls])
+
+    def select_mirror(self):
+        out = []
+        for ri, name in self.selection:
+            m = tools.mirror_name(name)
+            out.append((ri, m) if m and m in self.scene.rigs[ri].rig.nodes else (ri, name))
+        self.set_selection(out)
+
+    def toggle_geo_select(self):
+        self.viewport.select_geometry = self.geo_select_act.isChecked()
+        self.status.showMessage("Click selects %s" % ("geometry" if self.viewport.select_geometry else "controls"), 2500)
+
+    def open_api_docs(self):
+        from .. import api
+        d = api.examples_dir()
+        doc = os.path.join(os.path.dirname(os.path.dirname(d)), "docs", "API.md") if d else None
+        if doc and os.path.exists(doc):
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(doc))
+        else:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl("https://github.com/gnzlf/ritmo/blob/main/docs/API.md"))
+
     def toggle_dock(self, title, show=None):
         from . import mayalayout
         d = mayalayout.docks(self).get(title)
@@ -560,6 +651,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def toggle_play(self):
         self.playing = not self.playing
+        if self.scene.display_layers:          # Maya: layers with P off hide while playing
+            self.scene.apply_display_layers(playing=self.playing)
+            self.viewport._vis_key = None; self.viewport._vis_base_key = None
         if self.playing:
             self.cache_timer.stop()
             self._play_t0 = time.perf_counter()
@@ -652,6 +746,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.grease_panel.refresh()
             if name == "pencil":
                 self.toggle_dock("Grease Pencil", True)
+        if name == "sculpt":
+            self.toggle_dock("Sculpt", True)
         if hasattr(self, "sculpt_panel"):
             self.sculpt_panel.refresh()
         self.viewport.update()
@@ -807,12 +903,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def undo(self):
         if self.scene.undo():
-            self.layers_panel.rebuild()
+            self.layers_panel.rebuild(); self.layer_editor.rebuild()
+            self.viewport._vis_key = None; self.viewport._vis_base_key = None; self.viewport._cb_data_key = None
             self.pose_changed(True)
 
     def redo(self):
         if self.scene.redo():
-            self.layers_panel.rebuild()
+            self.layers_panel.rebuild(); self.layer_editor.rebuild()
+            self.viewport._vis_key = None; self.viewport._vis_base_key = None; self.viewport._cb_data_key = None
             self.pose_changed(True)
 
     # ----------------------------------------------------------------- animation tools
@@ -961,6 +1059,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fps_spin.setValue(self.scene.fps)
         self.grease_panel.refresh()
         self.ref_editor.rebuild()
+        self.scene.apply_display_layers(False)
         self.outliner.rebuild()
         self.layers_panel.rebuild()
         self.layer_editor.rebuild()

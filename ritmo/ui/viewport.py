@@ -55,7 +55,13 @@ uniform vec3 eye;
 uniform int pickMode;
 uniform float hiPid;
 out vec4 frag;
+uniform float meshId;
 void main(){
+  if(pickMode==5){
+    float id=meshId;
+    frag=vec4(mod(id,256.0)/255.0, mod(floor(id/256.0),256.0)/255.0, floor(id/65536.0)/255.0, 1.0);
+    return;
+  }
   if(pickMode==1){
     float id=vPid;
     frag=vec4(mod(id,256.0)/255.0, mod(floor(id/256.0),256.0)/255.0, floor(id/65536.0)/255.0, 1.0);
@@ -543,12 +549,16 @@ class Viewport(QOpenGLWidget):
             if tr:
                 i = int(round(self.app.scene.frame)) - int(mv["start"])
                 return bool(tr[min(max(i, 0), len(tr) - 1)])
+        if m.get("layer_hidden"):
+            return False
         return m.get("visible", True) is not False
 
     def _static_visible(self, g, st):
         """Maya display layers (hidden layer hides its members and their children) and keyed visibility."""
+        playing = getattr(self.app, "playing", False)
         for name, lay in (st.get("layers") or {}).items():
-            if not lay.get("visible", True) and g["parts"] & set(lay.get("members", ())):
+            off = not lay.get("visible", True) or (playing and not lay.get("playback", True))
+            if off and g["parts"] & set(lay.get("members", ())):
                 return False
         vis = g.get("vis")
         if vis is not None:
@@ -787,6 +797,46 @@ class Viewport(QOpenGLWidget):
         if getattr(self, "_cb_rigs", None) and ri in self._cb_rigs:
             self._curve_rows(ri, sn)
 
+    def _curve_visibility(self, snaps):
+        """Per control curve: visible as the rig shows it (its own / parents' visibility, driven by the rig)."""
+        K = len(self.curve_draws)
+        out = np.ones(K, bool)
+        for ri, (ks, names, pts, local, Ph) in getattr(self, "_cb_rigs", {}).items():
+            if ri >= len(snaps):
+                continue
+            cv = snaps[ri].get("ctrl_vis")
+            cn = snaps[ri].get("ctrl_names")
+            if cv is None or cn is None:
+                continue
+            mp = self._cb_map.get(ri)
+            if mp is None or mp[0] is not cn:
+                pos = {n: i for i, n in enumerate(cn)}
+                mp = self._cb_map[ri] = (cn, np.asarray([pos.get(nm, len(cn)) for nm in names], np.int64))
+            out[ks] = np.r_[cv, True][mp[1]]
+        for key in list(getattr(self, "hidden_ctrls", ())) + list(getattr(self.app.scene, "layer_hidden_ctrls", ())):
+            k = getattr(self, "_cb_kidx", {}).get(key)
+            if k is not None:
+                out[k] = False
+        return out
+
+    def control_visible(self, ri, name, snaps=None):
+        """False when the rig hides this control (Maya: hidden by its FK/IK switch, a toggle or a hidden parent)."""
+        snaps = snaps or self.snaps
+        if (ri, name) in getattr(self, "hidden_ctrls", ()) or (ri, name) in getattr(self.app.scene, "layer_hidden_ctrls", ()):
+            return False
+        if not snaps or ri >= len(snaps):
+            return True
+        cv = snaps[ri].get("ctrl_vis")
+        cn = snaps[ri].get("ctrl_names")
+        if cv is None or cn is None:
+            return True
+        idx = getattr(self, "_cn_index", {}).get(id(cn))
+        if idx is None:
+            idx = {n: i for i, n in enumerate(cn)}
+            self.__dict__.setdefault("_cn_index", {})[id(cn)] = idx
+        i = idx.get(name)
+        return True if i is None else bool(cv[i])
+
     def _curve_rows(self, ri, sn):
         """World points of a rig's control curves for one snapshot (kept with the cached frame)."""
         memo = sn.get("_cbW")
@@ -849,6 +899,8 @@ class Viewport(QOpenGLWidget):
             # set objects merged into a few buffers: one draw per material instead of one per object
             batches, covered = self._set_batches(vis, bases)
             for b in batches:
+                if mode == 5:
+                    gl.glUniform1f(self._uloc(p, "meshId"), 0.0)
                 gl.glUniform1i(self._uloc(p, "base"), b["base"])
                 gl.glBindVertexArray(b["vao"])
                 if mode == 0:
@@ -860,6 +912,8 @@ class Viewport(QOpenGLWidget):
                 continue
             gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"], g.get("set"))])
             gl.glBindVertexArray(g["vao"])
+            if mode == 5:
+                gl.glUniform1f(self._uloc(p, "meshId"), 0.0 if g.get("static") else float(k + 1))
             if g.get("groups") and color is None and mode == 0:
                 cur = self._draw_groups(p, g, self._group_states(g), cur, alpha)
                 continue
@@ -1074,6 +1128,8 @@ class Viewport(QOpenGLWidget):
                     gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
             if self.ghosts:
                 self._draw_ghosts(vp)
+            if self.show_mesh:
+                self._draw_selected_geometry(vp)
         if dof:
             self._dof_composite()
         if snaps:
@@ -1186,7 +1242,8 @@ class Viewport(QOpenGLWidget):
             changed.append(ri)
         sel = self.app.selection
         vis = tuple(r.visible for r in self.app.scene.rigs)
-        key = (tuple(sel), vis)
+        cvis = self._curve_visibility(snaps)
+        key = (tuple(sel), vis, hash(cvis.tobytes()))
         if not hasattr(self, "cb_vao"):
             self.cb_vao = gl.glGenVertexArrays(1)
             self.cb_vbo = gl.glGenBuffers(1)
@@ -1216,6 +1273,7 @@ class Viewport(QOpenGLWidget):
                 if lk is not None:
                     cols[self._cb_owner == lk] = (1.0, 1.0, 1.0)
             hidden = ~np.asarray(vis, bool)[self._cb_ri] if len(vis) else np.zeros(len(self._cb_ri), bool)
+            hidden |= ~cvis
             keep = ~hidden[self._cb_owner[self._cb_seg]]
             idx = self._cb_seg[keep]
             self._cb_data = np.ascontiguousarray(np.hstack([self._cb_W[idx], cols[idx]]), np.float32)
@@ -1249,14 +1307,31 @@ class Viewport(QOpenGLWidget):
         gl.glEnable(gl.GL_DEPTH_TEST)
 
     def _draw_joints(self, snaps):
-        lines = []
+        """Maya joints: a bone from each visible joint to its visible parent joint and a point at each joint."""
+        lines, pts = [], []
         for ri, inst in enumerate(self.app.scene.rigs):
-            js = snaps[ri]["joints"]
-            for n in inst.rig.nodes.values():
-                if n.type == "joint" and n.parent is not None and n.parent.name in js and n.name in js:
-                    lines += [js[n.parent.name][3, :3], js[n.name][3, :3]]
+            if not inst.visible or ri >= len(snaps):
+                continue
+            js = snaps[ri].get("joints") or {}
+            if not js:
+                continue
+            for name, m in js.items():
+                n = inst.rig.nodes.get(name)
+                pts.append(m[3, :3])
+                p = n.parent if n is not None else None
+                while p is not None and p.type != "joint":
+                    p = p.parent
+                if p is not None and p.name in js:
+                    lines += [js[p.name][3, :3], m[3, :3]]
+        if not pts:
+            return
         gl.glDisable(gl.GL_DEPTH_TEST)
-        self._draw_dyn(np.array(lines), gl.GL_LINES, (0.9, 0.6, 0.9, 1))
+        gl.glLineWidth(1.5)
+        if lines:
+            self._draw_dyn(np.array(lines), gl.GL_LINES, (0.36, 0.78, 0.95, 1))
+        gl.glPointSize(6.0)
+        self._draw_dyn(np.array(pts), gl.GL_POINTS, (0.3, 0.62, 0.85, 1))
+        gl.glPointSize(1.0); gl.glLineWidth(1.0)
         gl.glEnable(gl.GL_DEPTH_TEST)
 
     def _draw_trails(self):
@@ -1437,14 +1512,15 @@ class Viewport(QOpenGLWidget):
                 d = _seg_dist(m, sp[k], sp[k + 1])
                 if d < bd:
                     best, bd = i, d
-        if best is not None:
-            return best
         cs, ok = self.project(gf[0][None], vp)
         sp4, _ = self.project(geo[4], vp)
         r_px = float(np.mean(np.linalg.norm(sp4 - cs[0], axis=1)))
         dist = float(np.linalg.norm(m - cs[0]))
-        if abs(dist - r_px * 1.25) < 10.0:
+        d_view = abs(dist - r_px * 1.25)
+        if d_view < 10.0 and (best is None or d_view < bd):    # the closest ring wins (small manipulators)
             return 3
+        if best is not None:
+            return best
         if dist < r_px:
             return 4
         return None
@@ -1534,7 +1610,10 @@ class Viewport(QOpenGLWidget):
             d = np.linalg.norm(A + ab * t[:, None] - q, axis=1)
             d[~okk] = np.inf
             owner = self._cb_owner[idx[0::2]]
-            ctrl_ok = np.asarray([self.curve_draws[k][1].is_control for k in range(len(self.curve_draws))], bool)
+            rigs = self.app.scene.rigs
+            locked = getattr(self.app.scene, "layer_locked_ctrls", set())
+            ctrl_ok = np.asarray([d[1].is_control and not rigs[d[0]].layer_locked and (d[0], d[1].name) not in locked
+                                  for d in self.curve_draws], bool)      # template / reference layers: not selectable
             d[~ctrl_ok[owner]] = np.inf
             j = int(np.argmin(d)) if len(d) else -1
             if j < 0 or d[j] >= radius:
@@ -1603,6 +1682,62 @@ class Viewport(QOpenGLWidget):
             ri, n = self.pick_targets[pid - 1]
             return (ri, n.name), pid
         return None, 0
+
+    def pick_geometry(self, pos):
+        """Rig mesh under the cursor -> (rig index, mesh index) or None (Maya: clicking geometry)."""
+        if not self.mesh_gpu or not self.snaps:
+            return None
+        self.pick_mesh(pos)                          # makes sure the pick buffer exists at this size
+        self.makeCurrent()
+        dpr = self.devicePixelRatioF()
+        w, h = self.pick_fbo[1]
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.pick_fbo[0])
+        gl.glViewport(0, 0, w, h)
+        gl.glDisable(gl.GL_MULTISAMPLE)
+        gl.glClearColor(0, 0, 0, 1)
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
+        gl.glEnable(gl.GL_DEPTH_TEST)
+        self._draw_meshes(self.snaps, self.view_proj(), pick=True, mode=5)
+        px = np.frombuffer(gl.glReadPixels(int(pos.x() * dpr), int(h - pos.y() * dpr - 1), 1, 1, gl.GL_RGBA,
+                                           gl.GL_UNSIGNED_BYTE), np.uint8)
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
+        gl.glClearColor(*self.bg_color, 1.0)
+        gl.glEnable(gl.GL_MULTISAMPLE)
+        self.doneCurrent()
+        k = int(px[0]) + int(px[1]) * 256 + int(px[2]) * 65536
+        if 0 < k <= len(self.mesh_gpu):
+            g = self.mesh_gpu[k - 1]
+            if not g.get("static"):
+                return (g["ri"], g["mi"])
+        return None
+
+    def _draw_selected_geometry(self, vp):
+        """Selected meshes: Maya's green wireframe over the shaded mesh."""
+        sel = set(getattr(self.app, "geo_selection", []) or [])
+        if not sel or not self.snaps:
+            return
+        p = self.mesh_prog
+        gl.glUseProgram(p)
+        bases = self._upload_palettes(self.snaps)
+        self._set_mat(p, "viewProj", vp)
+        gl.glUniform1i(self._uloc(p, "pickMode"), 0)
+        gl.glUniform1i(self._uloc(p, "lit"), 0)
+        gl.glUniform1i(self._uloc(p, "useTex"), 0)
+        gl.glUniform1f(self._uloc(p, "hiPid"), 0.0)
+        gl.glUniform4f(self._uloc(p, "color"), 0.3, 1.0, 0.55, 1.0)
+        gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
+        gl.glEnable(gl.GL_POLYGON_OFFSET_LINE); gl.glPolygonOffset(-1.0, -1.0)
+        gl.glDepthFunc(gl.GL_LEQUAL)
+        for g in self.mesh_gpu:
+            if g.get("static") or (g["ri"], g["mi"]) not in sel:
+                continue
+            gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"], None)])
+            gl.glBindVertexArray(g["vao"])
+            gl.glDrawElements(gl.GL_TRIANGLES, g["count"], gl.GL_UNSIGNED_INT, None)
+        gl.glBindVertexArray(0)
+        gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
+        gl.glDisable(gl.GL_POLYGON_OFFSET_LINE)
+        gl.glDepthFunc(gl.GL_LESS)
 
     def mesh_depth(self):
         """Window-space depth (0..1, row 0 = top) of the meshes only, for 'select visible'."""
@@ -2043,6 +2178,11 @@ void main() {
             a, b = self.marquee
             self.marquee = None
             mods = e.modifiers()
+            if (b - a).manhattanLength() < 4 and getattr(self, "select_geometry", False) and not self.set_dressing:
+                geo = self.pick_geometry(a)
+                self.app.select_geometry([geo] if geo else [], mods)
+                self.update()
+                return
             if (b - a).manhattanLength() < 4:
                 hit = None if self.set_dressing else self.pick_curve(a)
                 if hit is None:
@@ -2059,7 +2199,7 @@ void main() {
                 hits = []
                 for ri, n in self.pick_targets:
                     m = self.snaps[ri]["ctrl"].get(n.name)
-                    if m is None:
+                    if m is None or not self.app.scene.rigs[ri].visible or not self.control_visible(ri, n.name):
                         continue
                     sp, ok = self.project(m[3:4, :3])
                     if ok[0] and rect.contains(QtCore.QPointF(sp[0, 0], sp[0, 1])):

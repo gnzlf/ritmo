@@ -56,7 +56,13 @@ float shadowAt(vec3 p, vec3 n){
   return s / 25.0;
 }
 
+uniform float meshId;
 void main(){
+  if(pickMode == 5){
+    float id = meshId;
+    frag = vec4(mod(id, 256.0) / 255.0, mod(floor(id / 256.0), 256.0) / 255.0, floor(id / 65536.0) / 255.0, 1.0);
+    return;
+  }
   if(pickMode == 1){
     float id = vPid;
     frag = vec4(mod(id, 256.0) / 255.0, mod(floor(id / 256.0), 256.0) / 255.0, floor(id / 65536.0) / 255.0, 1.0);
