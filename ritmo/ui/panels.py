@@ -89,6 +89,16 @@ class Timeline(QtWidgets.QWidget):
             p.fillRect(QtCore.QRectF(x0, 0, max(3.0, x1 - x0), 4), c)
             p.setPen(c.lighter(150))
             p.drawText(QtCore.QPointF(x0 + 3, 15), bm.get("name", ""))
+        # grease pencil drawings: small marks on top, in each layer's colour
+        gd = getattr(s, "grease", None)
+        if gd:
+            for lay in gd.get("layers", []):
+                if not lay.get("visible", True):
+                    continue
+                col = QtGui.QColor.fromRgbF(*lay.get("color", [1, 0.55, 0.1])[:3])
+                for k in lay.get("frames", {}):
+                    x = self._x(int(float(k)))
+                    p.fillRect(QtCore.QRectF(x - 3, 0, 6, 5), col)
         # keys of selection
         keys = set()
         for ri, name in self.app.selection:

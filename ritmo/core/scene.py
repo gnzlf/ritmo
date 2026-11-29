@@ -219,6 +219,7 @@ class Scene:
         self.snapshot_hooks = []   # fn(rig index, snapshot) called when a frame enters the cache
         self.bookmarks = []        # time slider bookmarks (Maya / Rumba): {"name", "start", "end", "color"}
         self.camera_overrides = {} # camera name -> {Maya camera attribute: value} edited in toolanim
+        self.grease = None         # grease pencil drawings (ritmo.ui.grease)
         self.render_resolution = [1920, 1080, 16 / 9.0, 1.0]   # width, height, device aspect, pixel aspect
         self.selection_sets = []   # {name, items: [[rig index, control]]}
         self.audio = None          # {path, offset (frame where the sound starts)}
@@ -463,6 +464,7 @@ class Scene:
         return {"rigs": [self._rig_state(r) for r in self.rigs],
                 "sculpt": [{mi: {f: d.copy() for f, d in keys.items()} for mi, keys in r.sculpt.items()} for r in self.rigs],
                 "layers": copy.deepcopy(self.layers), "active": self.active_layer,
+                "grease": copy.deepcopy(self.grease),
                 "sets": copy.deepcopy(self.sets)}
 
     def checkpoint(self):
@@ -474,6 +476,8 @@ class Scene:
 
     def _restore(self, state):
         self.layers[:] = state["layers"]
+        if "grease" in state:
+            self.grease = copy.deepcopy(state["grease"])
         if "sets" in state:
             self.sets[:] = state["sets"]
         for r, st in zip(self.rigs, state["rigs"]):
@@ -672,6 +676,7 @@ class Scene:
         data["selectionSets"] = self.selection_sets
         data["bookmarks"] = self.bookmarks
         data["cameraOverrides"] = self.camera_overrides
+        data["grease"] = self.grease
         data["renderResolution"] = self.render_resolution
         data["cameras"] = self.cameras
         data["audio"] = {k: v for k, v in self.audio.items() if not k.startswith("_")} if self.audio else None
@@ -690,6 +695,7 @@ class Scene:
         self.selection_sets = data.get("selectionSets", [])
         self.bookmarks = data.get("bookmarks", [])
         self.camera_overrides = data.get("cameraOverrides", {})
+        self.grease = data.get("grease")
         self.render_resolution = data.get("renderResolution", [1920, 1080, 16 / 9.0, 1.0])
         self.cameras = data.get("cameras", [])
         self.audio = data.get("audio")

@@ -7,7 +7,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 SPACES = [("world", "World"), ("local", "Object"), ("gimbal", "Gimbal")]
 TOOLS = [("select", "Q", "Select"), ("translate", "W", "Move"), ("rotate", "E", "Rotate"), ("scale", "R", "Scale"),
-         ("sculpt", "-", "Sculpt (layer)")]
+         ("sculpt", "-", "Sculpt (layer)"), ("pencil", "Shift+D", "Grease pencil")]
 
 PANEL_STYLE = """
 QMenuBar#vpMenu { background: #444444; color: #d0d0d0; border: none; padding: 0px; spacing: 2px; font-size: 11px; }
@@ -132,6 +132,15 @@ def _icon(kind, size=22, color=QtGui.QColor(215, 215, 215)):
         p.setBrush(QtGui.QColor(255, 170, 60)); p.drawEllipse(QtCore.QPointF(s * 0.72, s * 0.28), 3.5, 3.5)
         p.setPen(QtGui.QPen(color, 1.2)); p.setBrush(QtCore.Qt.NoBrush)
         p.drawArc(QtCore.QRectF(s * 0.1, s * 0.55, s * 0.5, s * 0.35), 0, 180 * 16)
+    elif kind == "pencil":
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 150, 40), 2.2))
+        p.drawLine(QtCore.QPointF(s * 0.22, s * 0.78), QtCore.QPointF(s * 0.74, s * 0.26))
+        p.setPen(QtGui.QPen(QtGui.QColor(240, 240, 240), 1.2))
+        p.drawLine(QtCore.QPointF(s * 0.16, s * 0.84), QtCore.QPointF(s * 0.24, s * 0.76))
+        p.setPen(QtGui.QPen(QtGui.QColor(90, 200, 255), 1.6))
+        path = QtGui.QPainterPath(QtCore.QPointF(s * 0.12, s * 0.5))
+        path.cubicTo(QtCore.QPointF(s * 0.3, s * 0.2), QtCore.QPointF(s * 0.45, s * 0.75), QtCore.QPointF(s * 0.6, s * 0.55))
+        p.drawPath(path)
     elif kind == "selvis":
         p.setBrush(QtCore.Qt.NoBrush); p.setPen(QtGui.QPen(color, 1.2, QtCore.Qt.DashLine))
         p.drawRect(QtCore.QRectF(s * 0.12, s * 0.2, s * 0.76, s * 0.6))

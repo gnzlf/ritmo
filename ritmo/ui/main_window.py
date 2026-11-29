@@ -84,6 +84,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dyn_panel = extras.DynamicsPanel(self)
         dyn_dock = self._dock("Dynamics", self.dyn_panel, QtCore.Qt.LeftDockWidgetArea)
         self.tabifyDockWidget(ctrl_dock, dyn_dock)
+        from .grease import GreasePanel
+        self.grease_panel = GreasePanel(self)
+        gp_dock = self._dock("Grease Pencil", self.grease_panel, QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(ctrl_dock, gp_dock)
         self.selsets = extras.SelectionSets(self)
         ss_dock = self._dock("Selection Sets", self.selsets, QtCore.Qt.LeftDockWidgetArea)
         self.tabifyDockWidget(ctrl_dock, ss_dock)
@@ -260,6 +264,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(t, "Rotate tool", lambda: self.set_tool("rotate"), "E")
         act(t, "Scale tool", lambda: self.set_tool("scale"), "R")
         act(t, "Sculpt tool", lambda: self.set_tool("sculpt"))
+        act(t, "Grease pencil tool", lambda: self.set_tool("rotate" if self.viewport.tool == "pencil" else "pencil"), "Shift+D")
         act(t, "Delete sculpt key at current frame", self.delete_sculpt_key, "D")
         act(t, "Sculpt brush smaller", lambda: self._brush_size(0.8), "[")
         act(t, "Sculpt brush bigger", lambda: self._brush_size(1.25), "]")
@@ -636,6 +641,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def set_tool(self, name):
         self.viewport.tool = name
         self.vpanel.sync()
+        if hasattr(self, "grease_panel"):
+            self.grease_panel.refresh()
+            if name == "pencil":
+                self.toggle_dock("Grease Pencil", True)
         if hasattr(self, "sculpt_panel"):
             self.sculpt_panel.refresh()
         self.viewport.update()
@@ -935,6 +944,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.anim_start.setValue(self.scene.start)
         self.anim_end.setValue(self.scene.end)
         self.fps_spin.setValue(self.scene.fps)
+        self.grease_panel.refresh()
         self.outliner.rebuild()
         self.layers_panel.rebuild()
         self.layer_editor.rebuild()

@@ -468,6 +468,12 @@
   "doc": "Cameras of the scene (names), the first is the perspective view."
  },
  {
+  "name": "clear_grease",
+  "category": "Viewport and UI",
+  "signature": "ta.clear_grease(frame=None, layer=None)",
+  "doc": "Delete the grease pencil drawing at `frame` (default: every frame) of a layer (default: all layers)."
+ },
+ {
   "name": "current_camera",
   "category": "Viewport and UI",
   "signature": "ta.current_camera()",
@@ -478,6 +484,18 @@
   "category": "Viewport and UI",
   "signature": "ta.depth_of_field(on=True, focus_distance=None, f_stop=None, camera=None)",
   "doc": "Depth of field in the viewport for the camera (focus distance in scene units, f-stop like Maya)."
+ },
+ {
+  "name": "grease_frames",
+  "category": "Viewport and UI",
+  "signature": "ta.grease_frames(layer=None)",
+  "doc": "Frames with a grease pencil drawing (of one layer, by name, or of all)."
+ },
+ {
+  "name": "grease_tool",
+  "category": "Viewport and UI",
+  "signature": "ta.grease_tool(on=True)",
+  "doc": "Turn the grease pencil tool on / off (left drag draws, right drag erases)."
  },
  {
   "name": "isolate_select",
@@ -526,6 +544,12 @@
   "category": "Viewport and UI",
   "signature": "ta.set_gates(film_gate=None, resolution_gate=None, gate_mask=None, mask_opacity=None)",
   "doc": "Show / hide the film gate, the resolution gate and the gate mask (None leaves it as it is)."
+ },
+ {
+  "name": "set_onion_skin",
+  "category": "Viewport and UI",
+  "signature": "ta.set_onion_skin(before=None, after=None, opacity=None, on=None)",
+  "doc": "Grease pencil onion skin: drawings shown before / after the current one and their opacity."
  },
  {
   "name": "set_resolution",

@@ -92,7 +92,7 @@ class CameraPanel(QtWidgets.QWidget):
             h.addWidget(b)
         sec.add("Resolution (render)", row)
         lay.addWidget(sec)
-        lab = QtWidgets.QLabel("2D Pan/Zoom: hold \\ and drag with the middle button to pan, the left button to zoom "
+        lab = QtWidgets.QLabel("2D Pan/Zoom: hold \\ and drag with the middle button to pan, the left or right button to zoom "
                                "(mouse wheel zooms too). Edited values are drawn in yellow.")
         lab.setWordWrap(True); lab.setStyleSheet("color: #9a9a9a; padding: 6px;")
         lay.addWidget(lab)

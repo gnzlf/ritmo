@@ -189,10 +189,25 @@ Los scripts se ejecutan desde *Windows → Script* (con un menú *Examples*), de
 - **Atributos animados:** de las cámaras del plano se exportan todos, frame a frame, junto con la resolución de render.
 - **Barra del viewport:**
   - *Film gate*, *Resolution gate* (con su "1920 x 1080") y *Gate mask* (opacidad y color configurables). Al mostrar un gate, el overscan pasa a 1.3, como hace Maya.
-  - *2D Pan/Zoom*: `\` + botón central arrastra, `\` + botón izquierdo o la rueda hacen zoom, sin salir de la cámara del plano.
+  - *2D Pan/Zoom*: `\` + botón central arrastra, `\` + botón izquierdo o derecho (o la rueda) hacen zoom, sin salir de la cámara del plano.
   - *Depth of field*: según la focal, el *f-stop* y el *focus distance*; los controles se siguen viendo nítidos encima.
 - **Panel *Camera Attributes*:** edita cualquier parámetro de la cámara actual (incluida la persp) y la resolución de render. Los cambios se guardan con la escena y se ven en amarillo; *Reset* vuelve a lo que exportó Maya.
 - **Playblasts:** siempre usan la región de render exacta.
+
+**Navegación y manipuladores como Maya.**
+- **Alt + arrastrar:** orbita, desplaza y hace dolly en las mismas direcciones que Maya (arrastrar hacia arriba gira el mundo hacia arriba).
+- **Manipulador de rotación:**
+  - los anillos se agarran con un margen generoso y solo por su mitad delantera (la trasera se ve atenuada);
+  - la rotación sigue la dirección en que arrastras sobre el anillo;
+  - el anillo exterior gira alrededor de la vista;
+  - la esfera interior rota libremente en varios ejes a la vez (trackball).
+
+**Grease pencil** (pestaña *Grease Pencil*, herramienta del toolbox o `Shift+D`), al estilo de las anotaciones de Blender:
+- **Dibujar:** arrastrar con el botón izquierdo; con `Shift`, línea recta; con el botón derecho o `Ctrl`, borrar.
+- **Por frame:** los dibujos viven sobre el plano de la cámara y cada uno se mantiene hasta el siguiente frame dibujado.
+- **Onion skin:** dibujos anteriores en rojo y siguientes en verde, con número y opacidad configurables.
+- **Organización:** capas con color, modo aditivo y marcas en el time slider.
+- **Persistencia:** sale en los playblasts (opcional), se guarda con la escena y tiene undo.
 
 **Comodidades de Maya:**
 - *Pickwalk* con las flechas (padre, hijo, hermanos).

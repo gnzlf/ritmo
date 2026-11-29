@@ -66,6 +66,7 @@ print(ta.keyframes("hero:FKShoulder_L.rz"))   # [(12.0, 45.0, 'auto', 'auto')]
 | `cmds.setAttr("camShape.zoom", 0.5)` | `ta.set_camera_attr("zoom", 0.5)` |
 | `cmds.camera("cam", e=True, displayResolution=True)` | `ta.set_gates(resolution_gate=True, gate_mask=True)` |
 | `cmds.setAttr("defaultResolution.width", 2048)` | `ta.set_resolution(2048, 858)` |
+| (Blender) anotaciones / grease pencil | `ta.grease_tool(True)`, `ta.grease_frames()`, `ta.clear_grease(12)`, `ta.set_onion_skin(2, 2, 0.4)` |
 | `cmds.file("x.ma", o=True)` | `ta.open_scene("x.ma")` (abre la escena de Maya con sus rigs) |
 
 ## Ejemplos

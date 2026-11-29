@@ -1153,6 +1153,61 @@ def remove_bookmark(name):
     refresh()
 
 
+@command("Viewport and UI")
+def grease_tool(on=True):
+    """Turn the grease pencil tool on / off (left drag draws, right drag erases)."""
+    a = _app()
+    if a is not None:
+        a.set_tool("pencil" if on else "rotate")
+
+
+@command("Viewport and UI")
+def grease_frames(layer=None):
+    """Frames with a grease pencil drawing (of one layer, by name, or of all)."""
+    g = getattr(_scene(), "grease", None) or {}
+    out = set()
+    for l in g.get("layers", []):
+        if layer is None or l["name"] == layer:
+            out.update(int(float(k)) for k in l.get("frames", {}))
+    return sorted(out)
+
+
+@command("Viewport and UI")
+def clear_grease(frame=None, layer=None):
+    """Delete the grease pencil drawing at `frame` (default: every frame) of a layer (default: all layers)."""
+    s = _scene()
+    g = getattr(s, "grease", None)
+    if not g:
+        return
+    _checkpoint()
+    for l in g["layers"]:
+        if layer is not None and l["name"] != layer:
+            continue
+        if frame is None:
+            l["frames"] = {}
+        else:
+            for k in [k for k in l["frames"] if int(float(k)) == int(frame)]:
+                del l["frames"][k]
+    refresh()
+
+
+@command("Viewport and UI")
+def set_onion_skin(before=None, after=None, opacity=None, on=None):
+    """Grease pencil onion skin: drawings shown before / after the current one and their opacity."""
+    from .ui import grease
+    s = _scene()
+    if _app() is None:
+        if not getattr(s, "grease", None):
+            s.grease = {"layers": [], "active": 0, "onion": {}}
+        o = s.grease.setdefault("onion", {})
+    else:
+        o = grease.data(s)["onion"]
+    for k, v in (("before", before), ("after", after), ("opacity", opacity), ("on", on)):
+        if v is not None:
+            o[k] = v
+    refresh()
+
+
 # ============================================================================= Undo
 @command("Undo")
 def undo():

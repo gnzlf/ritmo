@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.9.5). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.9.6). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -392,6 +392,10 @@ panZoomEnabled, horizontalPan, verticalPan, zoom, depthOfField, focusDistance, f
 
 Cameras of the scene (names), the first is the perspective view.
 
+### `ta.clear_grease(frame=None, layer=None)`
+
+Delete the grease pencil drawing at `frame` (default: every frame) of a layer (default: all layers).
+
 ### `ta.current_camera()`
 
 Name of the camera the viewport looks through ('persp' for the free view).
@@ -399,6 +403,14 @@ Name of the camera the viewport looks through ('persp' for the free view).
 ### `ta.depth_of_field(on=True, focus_distance=None, f_stop=None, camera=None)`
 
 Depth of field in the viewport for the camera (focus distance in scene units, f-stop like Maya).
+
+### `ta.grease_frames(layer=None)`
+
+Frames with a grease pencil drawing (of one layer, by name, or of all).
+
+### `ta.grease_tool(on=True)`
+
+Turn the grease pencil tool on / off (left drag draws, right drag erases).
 
 ### `ta.isolate_select()`
 
@@ -431,6 +443,10 @@ Change a camera attribute (overrides the animation from Maya, saved with the sce
 ### `ta.set_gates(film_gate=None, resolution_gate=None, gate_mask=None, mask_opacity=None)`
 
 Show / hide the film gate, the resolution gate and the gate mask (None leaves it as it is).
+
+### `ta.set_onion_skin(before=None, after=None, opacity=None, on=None)`
+
+Grease pencil onion skin: drawings shown before / after the current one and their opacity.
 
 ### `ta.set_resolution(width, height)`
 

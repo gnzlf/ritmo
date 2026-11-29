@@ -1342,24 +1342,57 @@ class Viewport(QOpenGLWidget):
             for i in range(3):
                 segs[i] = np.array([c, c + axes[i] * size])
         else:
+            ts = np.linspace(0, 2 * math.pi, 97)
             for i in range(3):
                 n = axes[i]
                 u = np.cross(n, [0.0, 1.0, 0.0] if abs(n[1]) < 0.9 else [1.0, 0.0, 0.0]); u /= np.linalg.norm(u)
                 v = np.cross(n, u)
-                ts = np.linspace(0, 2 * math.pi, 65)
                 segs[i] = c + size * (np.outer(np.cos(ts), u) + np.outer(np.sin(ts), v))
+            # Maya: outer ring turns around the view axis, the inner sphere rotates freely (trackball)
+            vd = self.cam.eye() - c
+            vd /= max(np.linalg.norm(vd), 1e-9)
+            vinv = np.linalg.inv(self.cam.view())
+            up = vinv[1, :3] / max(np.linalg.norm(vinv[1, :3]), 1e-9)
+            right = np.cross(up, vd); right /= max(np.linalg.norm(right), 1e-9)
+            up2 = np.cross(vd, right)
+            circ = np.outer(np.cos(ts), right) + np.outer(np.sin(ts), up2)
+            segs[3] = c + size * 1.25 * circ
+            segs[4] = c + size * circ
         return segs
+
+    def _ring_front(self, pts, c):
+        """True for ring samples on the camera's side of the manipulator (Maya draws / picks those)."""
+        vd = self.cam.eye() - c
+        return (pts - c) @ vd >= -1e-6 * max(1.0, float(np.linalg.norm(vd)))
 
     def _draw_gizmo(self, snaps, vp):
         gf = self.gizmo_frame(snaps)
         if gf is None:
             return
         segs = self._gizmo_geometry(gf)
-        cols = [(0.95, 0.25, 0.25, 1), (0.3, 0.9, 0.3, 1), (0.3, 0.5, 1.0, 1)]
+        cols = [(0.95, 0.25, 0.25, 1), (0.3, 0.9, 0.3, 1), (0.3, 0.5, 1.0, 1), (0.45, 0.85, 1.0, 1), (0.6, 0.6, 0.6, 1)]
         gl.glDisable(gl.GL_DEPTH_TEST)
         gl.glLineWidth(3.0)
+        active = self.drag.get("axis") if self.drag else None
         for i, pts in segs.items():
-            col = (1, 1, 0.2, 1) if self.hover_axis == i or (self.drag and self.drag.get("axis") == i) else cols[i]
+            hot = self.hover_axis == i or active == i
+            col = (1, 1, 0.2, 1) if hot else cols[i]
+            if self.tool == "rotate" and i < 3:
+                front = self._ring_front(pts, gf[0])
+                dim = tuple(x * 0.38 for x in col[:3]) + (1.0,)
+                gl.glLineWidth(1.5)
+                self._draw_dyn(np.repeat(pts, 2, axis=0)[1:-1].reshape(-1, 2, 3)[~(front[:-1] & front[1:])].reshape(-1, 3),
+                               gl.GL_LINES, dim)
+                gl.glLineWidth(4.0 if hot else 3.0)
+                self._draw_dyn(np.repeat(pts, 2, axis=0)[1:-1].reshape(-1, 2, 3)[front[:-1] & front[1:]].reshape(-1, 3),
+                               gl.GL_LINES, col)
+                continue
+            if i == 4:                                    # trackball: thin grey sphere outline
+                gl.glLineWidth(2.0 if hot else 1.0)
+            elif i == 3:
+                gl.glLineWidth(3.0 if hot else 2.0)
+            else:
+                gl.glLineWidth(3.0)
             self._draw_dyn(pts, gl.GL_LINE_STRIP, col)
             if self.tool == "scale":          # Maya scale handles: little cubes at the axis ends
                 gl.glPointSize(9.0)
@@ -1372,17 +1405,114 @@ class Viewport(QOpenGLWidget):
         gf = self.gizmo_frame()
         if gf is None:
             return None
-        best, bd = None, 12.0
         vp = self.view_proj()
-        for i, pts in self._gizmo_geometry(gf).items():
+        m = np.array([pos.x(), pos.y()])
+        geo = self._gizmo_geometry(gf)
+        if self.tool != "rotate":
+            best, bd = None, 14.0
+            for i, pts in geo.items():
+                sp, ok = self.project(pts, vp)
+                if not ok.all():
+                    continue
+                for a, b in zip(sp[:-1], sp[1:]):
+                    d = _seg_dist(m, a, b)
+                    if d < bd:
+                        best, bd = i, d
+            return best
+        # Maya rotate: the closest front ring within a generous band, then the view ring, then the free sphere
+        best, bd = None, 16.0
+        for i in range(3):
+            pts = geo[i]
             sp, ok = self.project(pts, vp)
             if not ok.all():
                 continue
-            for a, b in zip(sp[:-1], sp[1:]):
-                d = _seg_dist(np.array([pos.x(), pos.y()]), a, b)
+            front = self._ring_front(pts, gf[0])
+            for k in range(len(sp) - 1):
+                if not (front[k] or front[k + 1]):
+                    continue
+                d = _seg_dist(m, sp[k], sp[k + 1])
                 if d < bd:
                     best, bd = i, d
-        return best
+        if best is not None:
+            return best
+        cs, ok = self.project(gf[0][None], vp)
+        sp4, _ = self.project(geo[4], vp)
+        r_px = float(np.mean(np.linalg.norm(sp4 - cs[0], axis=1)))
+        dist = float(np.linalg.norm(m - cs[0]))
+        if abs(dist - r_px * 1.25) < 10.0:
+            return 3
+        if dist < r_px:
+            return 4
+        return None
+
+    def _rotation_start(self, axis, pos, gf):
+        """Drag state for a rotate handle: the grabbed ring point and its screen tangent (Maya: dragging along
+        the ring turns it that way), or the trackball radius for free rotation."""
+        c, axes, size = gf
+        vp = self.view_proj()
+        m = np.array([pos.x(), pos.y()])
+        st = {"m0": m, "D": np.identity(3), "last": m}
+        cs = self.project(c[None], vp)[0][0]
+        st["center"] = cs
+        if axis == 4:
+            sp4, _ = self.project(self._gizmo_geometry(gf)[4], vp)
+            st["r_px"] = max(20.0, float(np.mean(np.linalg.norm(sp4 - cs, axis=1))))
+            return st
+        geo = self._gizmo_geometry(gf)
+        ring = geo[axis]
+        sp, ok = self.project(ring, vp)
+        front = self._ring_front(ring, c) if axis < 3 else np.ones(len(ring), bool)
+        dd = np.linalg.norm(sp - m, axis=1) + np.where(front, 0.0, 1e6)
+        k = int(np.argmin(dd))
+        p = ring[k]
+        ax = self._rot_axis(axis, gf)
+        tang = np.cross(ax, p - c)                     # dp/dtheta for a right-handed turn about ax
+        h = 1e-3
+        a2 = self.project(np.array([p, p + tang * h]), vp)[0]
+        sd = (a2[1] - a2[0]) / h                       # screen pixels per radian along the ring
+        st["tdir"] = sd / max(np.linalg.norm(sd), 1e-9)
+        st["px_per_rad"] = float(np.linalg.norm(sd))
+        st["a0"] = math.atan2(m[1] - cs[1], m[0] - cs[0])
+        return st
+
+    def _rot_axis(self, axis, gf):
+        c, axes, size = gf
+        if axis < 3:
+            return axes[axis] / max(np.linalg.norm(axes[axis]), 1e-9)
+        vd = self.cam.eye() - c
+        return vd / max(np.linalg.norm(vd), 1e-9)
+
+    def _rotation_delta(self, pos):
+        """(world rotation 3x3, angle about the handle axis) since the drag started."""
+        d = self.drag
+        st = d["rot"]
+        gf = d["gf"]
+        m = np.array([pos.x(), pos.y()])
+        if d["axis"] == 4:
+            # trackball: the drag direction on screen turns the control around the perpendicular screen axis
+            dm = m - st["last"]
+            st["last"] = m
+            L = float(np.linalg.norm(dm))
+            if L > 1e-6:
+                c = gf[0]
+                vinv = np.linalg.inv(self.cam.view())
+                right = vinv[0, :3] / np.linalg.norm(vinv[0, :3])
+                up = vinv[1, :3] / np.linalg.norm(vinv[1, :3])
+                n = self.cam.eye() - c; n /= max(np.linalg.norm(n), 1e-9)
+                mw = right * dm[0] - up * dm[1]
+                w = np.cross(n, mw)
+                if np.linalg.norm(w) > 1e-9:
+                    st["D"] = st["D"] @ mu.axis_angle_mat(w / np.linalg.norm(w), L / st["r_px"])[:3, :3]
+            return st["D"], 0.0
+        ax = self._rot_axis(d["axis"], gf)
+        if st.get("px_per_rad", 0.0) > 4.0:
+            ang = float(np.dot(m - st["m0"], st["tdir"])) / st["px_per_rad"]
+        else:                                          # ring seen edge-on: turn around the manipulator centre
+            cc = st["center"]
+            ang = math.atan2(m[1] - cc[1], m[0] - cc[0]) - st["a0"]
+            if np.dot(ax, self.cam.eye() - gf[0]) > 0:
+                ang = -ang
+        return mu.axis_angle_mat(ax, ang)[:3, :3], ang
 
     # ------------------------------------------------------------------ picking
     def pick_curve(self, pos, radius=8.0):
@@ -1680,11 +1810,13 @@ void main() {
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
 
     def _draw_overlay(self, t0):
+        gp = QtGui.QPainter(self)
+        gp.setRenderHint(QtGui.QPainter.Antialiasing)
+        from . import grease
+        grease.draw(self, gp)                # grease pencil (also in playblasts unless turned off)
         if not getattr(self, "hide_overlay", False):
-            gp = QtGui.QPainter(self)
-            gp.setRenderHint(QtGui.QPainter.Antialiasing)
             self._draw_gates(gp)
-            gp.end()
+        gp.end()
         if self.scene_cam is not None and not getattr(self, "hide_overlay", False):
             pg = QtGui.QPainter(self)
             pg.setPen(QtGui.QColor(255, 220, 120))
@@ -1788,6 +1920,9 @@ void main() {
             return
         if self._panzoom_press(e):           # \ + drag: 2D pan / zoom of the camera (Maya)
             return
+        from . import grease
+        if grease.press(self, e):            # grease pencil: draw / erase on the current frame
+            return
         if (mods & QtCore.Qt.ControlModifier) and (mods & QtCore.Qt.ShiftModifier):
             self.markingMenu.emit(e.globalPosition().toPoint())
             return
@@ -1823,7 +1958,7 @@ void main() {
         if e.modifiers() & QtCore.Qt.AltModifier and btn:
             if btn & QtCore.Qt.LeftButton:
                 self.cam.yaw -= d.x() * 0.008
-                self.cam.pitch = max(-1.55, min(1.55, self.cam.pitch + d.y() * 0.008))
+                self.cam.pitch = max(-1.55, min(1.55, self.cam.pitch - d.y() * 0.008))   # Maya: drag up tumbles the world up
             elif btn & QtCore.Qt.MiddleButton:
                 v = self.cam.view()
                 right = v[:3, 0]; up = v[:3, 1]
@@ -1838,6 +1973,10 @@ void main() {
             f = int(round(self._kscrub["f0"] + (pos.x() - self._kscrub["x"]) / 8.0))
             self._kscrub["moved"] = True
             self.app.goto(max(s.start, min(s.end, f)))
+            return
+        if self.tool == "pencil":
+            from . import grease
+            grease.move(self, e)
             return
         if self.tool == "sculpt":
             self.brush_pos = pos
@@ -1862,6 +2001,10 @@ void main() {
     def mouseReleaseEvent(self, e):
         if self._pz is not None:
             self._pz = None
+            return
+        if self.tool == "pencil":
+            from . import grease
+            grease.release(self, e)
             return
         if self.stroke is not None:
             self.stroke = None
@@ -2069,9 +2212,7 @@ void main() {
             ov = dict(st.setdefault("overrides", {}).get(path) or {"t": [0, 0, 0], "r": [0, 0, 0], "s": [1, 1, 1]})
             self.drag = {"axis": axis, "start": np.array([pos.x(), pos.y()]), "gf": gf, "set": (si, path), "ov0": ov}
             if self.tool == "rotate":
-                c = self.project(gf[0][None])[0][0]
-                self.drag["center"] = c
-                self.drag["a0"] = math.atan2(pos.y() - c[1], pos.x() - c[0])
+                self.drag["rot"] = self._rotation_start(axis, pos, gf)
             return
         self._begin_drag_controls(axis, pos)
 
@@ -2079,7 +2220,7 @@ void main() {
         from ..io.sets import euler_xyz
         d = self.drag
         c, axes, size = d["gf"]
-        ax = axes[d["axis"]]
+        ax = axes[min(d["axis"], 2)]
         m = np.array([pos.x(), pos.y()])
         si, path = d["set"]
         ov = {k: list(v) for k, v in d["ov0"].items()}
@@ -2092,10 +2233,7 @@ void main() {
             t = float(np.dot(m - d["start"], sdir)) / L2 * size
             ov["t"] = list(np.asarray(ov["t"], float) + ax * t)
         else:
-            cc = d["center"]
-            ang = math.atan2(pos.y() - cc[1], pos.x() - cc[0]) - d["a0"]
-            sign = -1.0 if np.dot(ax, self.cam.eye() - c) > 0 else 1.0
-            D = mu.axis_angle_mat(ax, -ang * sign)[:3, :3]
+            D, _ang = self._rotation_delta(pos)
             R = euler_xyz(ov["r"]) @ D
             ov["r"] = [math.degrees(a) for a in mu.rot3_to_euler(R, 0)]
         self.app.scene.sets[si]["overrides"][path] = ov
@@ -2124,16 +2262,14 @@ void main() {
             items.append({"ri": sri, "node": snode, "world": world, "A": A, "chans": chans, "vals": vals})
         self.drag = {"axis": axis, "start": np.array([pos.x(), pos.y()]), "gf": gf, "items": items}
         if self.tool == "rotate":
-            c = self.project(gf[0][None])[0][0]
-            self.drag["center"] = c
-            self.drag["a0"] = math.atan2(pos.y() - c[1], pos.x() - c[0])
+            self.drag["rot"] = self._rotation_start(axis, pos, gf)
 
     def _update_drag(self, pos):
         if "set" in self.drag:
             return self._drag_set(pos)
         d = self.drag
         c, axes, size = d["gf"]
-        ax = axes[d["axis"]]
+        ax = axes[min(d["axis"], 2)]
         m = np.array([pos.x(), pos.y()])
         scene = self.app.scene
         if self.tool == "scale":
@@ -2164,15 +2300,8 @@ void main() {
                     if k in it["chans"]:
                         scene.set_value(it["ri"], it["chans"][k], it["vals"][k] + dl[i])
         else:
-            cc = d["center"]
-            a1 = math.atan2(pos.y() - cc[1], pos.x() - cc[0])
-            ang = a1 - d["a0"]
-            # screen y is down: flip so dragging follows the ring; flip again if axis faces camera
-            view_dir = self.cam.eye() - c
-            sign = -1.0 if np.dot(ax, view_dir) > 0 else 1.0
-            ang = -ang * sign
-            D = mu.axis_angle_mat(ax, ang)[:3, :3]
-            if self.space == "gimbal":
+            D, ang = self._rotation_delta(pos)
+            if self.space == "gimbal" and d["axis"] < 3:
                 k = ("rx", "ry", "rz")[d["axis"]]
                 for it in d["items"]:
                     if k in it["chans"]:
