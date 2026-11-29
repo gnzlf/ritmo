@@ -414,6 +414,24 @@
   "doc": "(x, y, z) world position of a control."
  },
  {
+  "name": "create_deformer",
+  "category": "Tools",
+  "signature": "ta.create_deformer(type, targets=None, name=None)",
+  "doc": "Make a deformer like Maya's Deform menu: bend, twist, flare, sine, squash, wave (nonLinear), cluster or\ndeltaMush. targets: [\"rig:mesh\", ...] (or just \"mesh\"); None = the selected geometry, else every mesh of the selected\ncharacters. Returns the name of its handle control (\"deformers:bend1\"): animate it with set_attr / set_key."
+ },
+ {
+  "name": "deformers",
+  "category": "Tools",
+  "signature": "ta.deformers()",
+  "doc": "Deformers made in toolanim: [{'name', 'type', 'targets'}]."
+ },
+ {
+  "name": "delete_deformer",
+  "category": "Tools",
+  "signature": "ta.delete_deformer(name)",
+  "doc": "Delete a deformer made in toolanim (its handle name, e.g. 'deformers:bend1')."
+ },
+ {
   "name": "euler_filter",
   "category": "Tools",
   "signature": "ta.euler_filter(targets=None)",

@@ -363,6 +363,54 @@ def _refresh_refs():
         a.ref_editor.rebuild(); a.outliner.rebuild(); a.viewport.update()
 
 
+@command("Tools")
+def create_deformer(type, targets=None, name=None):
+    """Make a deformer like Maya's Deform menu: bend, twist, flare, sine, squash, wave (nonLinear), cluster or
+    deltaMush. targets: ["rig:mesh", ...] (or just "mesh"); None = the selected geometry, else every mesh of the selected
+    characters. Returns the name of its handle control ("deformers:bend1"): animate it with set_attr / set_key."""
+    s = _scene()
+    tg = []
+    for t in (targets or []):
+        ns, _, mesh = t.rpartition(":")
+        hit = s._target(ns, mesh)
+        if hit is None:                               # outliner names ("body_geo") or shape names, any character
+            import re as _re
+            short = lambda n: _re.sub(r"_?Shape(Deformed)?\d*$", "", n or "")
+            hit = next(((ri, mi) for ri, r in enumerate(s.rigs) if not ns or r.namespace == ns
+                        for mi, m in enumerate(r.rig.meshes) if mesh in (m.get("name"), short(m.get("name")))), None)
+        if hit is None:
+            raise ToolanimError("no mesh %r" % t)
+        tg.append(hit)
+    a = _app()
+    if not tg:
+        if a is None:
+            raise ToolanimError("give targets ('rig:mesh')")
+        tg = a._deformer_targets()
+    _n = s.add_deformer(type, tg, name)
+    if a is not None:
+        a._chan_cache = {}
+        a.viewport.rebuild(); a.outliner.rebuild()
+    return "deformers:" + _n
+
+
+@command("Tools")
+def deformers():
+    """Deformers made in toolanim: [{'name', 'type', 'targets'}]."""
+    return [{"name": "deformers:" + d["name"], "type": d["type"], "targets": ["%s:%s" % (a, b) for a, b in d["targets"]]}
+            for d in _scene().deformers]
+
+
+@command("Tools")
+def delete_deformer(name):
+    """Delete a deformer made in toolanim (its handle name, e.g. 'deformers:bend1')."""
+    _scene().delete_deformer(name.rpartition(":")[2])
+    a = _app()
+    if a is not None:
+        a._chan_cache = {}
+        a.selection = []
+        a.viewport.rebuild(); a.outliner.rebuild(); a.refresh_panels()
+
+
 @command("Rigs and controls")
 def set_rig_visible(rig, visible=True):
     """Show / hide a whole rig (Outliner eye)."""

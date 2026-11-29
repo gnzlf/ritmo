@@ -235,6 +235,10 @@ class Scene:
         # Maya display layers made in toolanim: {"name", "visible", "playback", "display": 0 normal / 1 template /
         # 2 reference, "color": [r, g, b] or None, "members": [["rig", ns] | ["ctrl", ns, name] | ["mesh", ns, mesh]]}
         self.display_layers = []
+        # deformers made in toolanim (ritmo.core.deformers): {"name", "type", "targets": [[ns, mesh]], "handle":
+        # {"t", "r", "s"}, "params", "rest": handle world matrix at creation (cluster), "restFrame" (delta mush)}
+        self.deformers = []
+        self._dm_cache = {}
         self.camera_overrides = {} # camera name -> {Maya camera attribute: value} edited in toolanim
         self.grease = None         # grease pencil drawings (ritmo.ui.grease)
         self.maya_reference = None # {"scene": Maya .ma/.mb, "anim": exported animation}: the shot this scene references
@@ -439,6 +443,8 @@ class Scene:
                             hook(ri, sn)
                         except Exception:
                             pass
+        if self.deformers:
+            out = self._apply_deformers(frame, out)
         return out
 
     def snapshot(self, frame, live=False):
@@ -535,6 +541,7 @@ class Scene:
                 "sculpt": [{mi: {f: d.copy() for f, d in keys.items()} for mi, keys in r.sculpt.items()} for r in self.rigs],
                 "layers": copy.deepcopy(self.layers), "active": self.active_layer,
                 "grease": copy.deepcopy(self.grease), "displayLayers": copy.deepcopy(self.display_layers),
+                "deformers": copy.deepcopy(self.deformers),
                 "sets": copy.deepcopy(self.sets)}
 
     def checkpoint(self):
@@ -548,11 +555,17 @@ class Scene:
         self.layers[:] = state["layers"]
         if "grease" in state:
             self.grease = copy.deepcopy(state["grease"])
+        if "deformers" in state and state["deformers"] != self.deformers:
+            self.deformers = copy.deepcopy(state["deformers"])
+            self._restore_deformer_rig = True
         if "displayLayers" in state:
             self.display_layers = copy.deepcopy(state["displayLayers"])
             self.apply_display_layers(False)
         if "sets" in state:
             self.sets[:] = state["sets"]
+        if getattr(self, "_restore_deformer_rig", False):
+            self._restore_deformer_rig = False
+            self.rebuild_deformer_rig()
         for r, st in zip(self.rigs, state["rigs"]):
             lcs, static = st[0], st[1]
             if len(st) > 2 and self._fingerprint(r) == st[2]:
@@ -712,6 +725,186 @@ class Scene:
         self.layer_hidden_ctrls = hidden_ctrls
         self.layer_locked_ctrls = locked_ctrls
 
+    # ------------------------------------------------------------- deformers made in toolanim
+    def deformer_rig(self):
+        for r in self.rigs:
+            if getattr(r.rig, "is_deformer_rig", False):
+                return r
+        return None
+
+    def rebuild_deformer_rig(self):
+        """The rig holding one control per deformer (handle + parameters): rebuilt when deformers change,
+        keeping the animation of the ones that stay."""
+        from . import deformers as dfm
+        old = self.deformer_rig()
+        if not self.deformers:
+            if old is not None:
+                self.rigs.remove(old)
+                self.invalidate()
+            return None
+        rig = dfm.make_rig(self.deformers)
+        inst = RigInstance(rig, "deformers")
+        inst.path = None
+        inst.layers_meta = self.layers
+        inst.layer_curves = [{} for _ in range(len(self.layers) + 1)]
+        if old is not None:
+            inst.layer_curves = [{cid: c for cid, c in lc.items() if cid in rig.channels} for lc in old.layer_curves]
+            inst.static.update({cid: v for cid, v in old.static.items() if cid in rig.channels})
+            inst.visible = old.visible
+            self.rigs[self.rigs.index(old)] = inst
+        else:
+            self.rigs.append(inst)
+        while len(inst.layer_curves) < len(self.layers) + 1:
+            inst.layer_curves.append({})
+        inst.active = self.active_layer
+        self.invalidate()
+        return inst
+
+    def _target(self, ns, mesh):
+        for ri, r in enumerate(self.rigs):
+            if r.namespace == ns:
+                for mi, m in enumerate(r.rig.meshes):
+                    if m.get("name") == mesh:
+                        return ri, mi
+        return None
+
+    def add_deformer(self, typ, targets, name=None):
+        """New deformer on [(rig index, mesh index)], its handle around them like Maya. Returns its name."""
+        from . import deformers as dfm
+        if typ not in dfm.TYPES:
+            raise ValueError("deformer types: %s" % ", ".join(dfm.TYPES))
+        snaps = self.snapshot(self.frame)
+        pts = [np.asarray(snaps[ri]["mesh"][mi], float) for ri, mi in targets
+               if ri < len(snaps) and np.asarray(snaps[ri]["mesh"][mi]).ndim == 2]
+        if not pts:
+            raise ValueError("deformers work on character meshes (select geometry)")
+        allp = np.vstack(pts)
+        lo, hi = allp.min(0), allp.max(0)
+        c = (lo + hi) / 2
+        half = np.maximum((hi - lo) / 2, 1e-3)
+        used = {d["name"] for d in self.deformers}
+        k = 1
+        while (name or "%s%d" % (typ, k)) in used:
+            k += 1
+        name = name if name and name not in used else "%s%d" % (typ, k)
+        if typ in dfm.NONLINEAR:
+            handle = {"t": c.tolist(), "r": [0, 0, 0], "s": half.tolist()}     # Maya fits the handle to the bounding box
+        else:
+            handle = {"t": c.tolist(), "r": [0, 0, 0], "s": [1, 1, 1]}
+        d = {"name": name, "type": typ, "handle": handle, "params": dict(dfm.PARAMS[typ]),
+             "targets": [[self.rigs[ri].namespace, self.rigs[ri].rig.meshes[mi].get("name")] for ri, mi in targets]}
+        if typ == "cluster":
+            W = np.identity(4); W[3, :3] = c
+            d["rest"] = W.reshape(-1).tolist()
+        if typ == "deltaMush":
+            d["restFrame"] = int(round(self.frame))
+        self.checkpoint()
+        self.deformers.append(d)
+        self.rebuild_deformer_rig()
+        return name
+
+    def delete_deformer(self, name):
+        self.checkpoint()
+        self.deformers = [d for d in self.deformers if d["name"] != name]
+        self._dm_cache = {k: v for k, v in self._dm_cache.items() if k[0] != name}
+        self.rebuild_deformer_rig()
+
+    def _apply_deformers(self, frame, out, stop=None):
+        """Deform the target meshes of the frame's snapshots (new snapshot dicts: the rig caches stay clean)."""
+        from . import deformers as dfm
+        dr = self.deformer_rig()
+        if dr is None:
+            return out
+        di = self.rigs.index(dr)
+        if di >= len(out) or out[di] is None:
+            return out
+        ds = out[di]
+        out = list(out)
+        changed = {}
+        for d in self.deformers:
+            if d["name"] == stop:                     # (delta mush rest pose: only the deformers before it)
+                break
+            W = ds["ctrl"].get(d["name"])
+            prm = (ds.get("params") or {}).get(d["name"])
+            if W is None or prm is None or float(prm.get("envelope", 1.0)) == 0.0:
+                continue
+            for ns, mesh in d.get("targets", []):
+                t = self._target(ns, mesh)
+                if t is None:
+                    continue
+                ri, mi = t
+                if ri >= len(out) or out[ri] is None:
+                    continue
+                if ri not in changed:
+                    sn = dict(out[ri]); sn.pop("_gpu", None); sn.pop("_cbW", None)
+                    sn["mesh"] = list(sn["mesh"]); sn["nrm"] = list(sn.get("nrm", []))
+                    out[ri] = sn
+                    changed[ri] = set()
+                P = np.asarray(out[ri]["mesh"][mi], float)
+                if P.ndim != 2:
+                    continue
+                if d["type"] in dfm.NONLINEAR:
+                    Q = dfm.nonlinear(d["type"], P, W, prm)
+                elif d["type"] == "cluster":
+                    Q = dfm.cluster(P, W, np.asarray(d["rest"], float).reshape(4, 4), prm)
+                else:
+                    dm = self._delta_mush(d, ri, mi)
+                    Q = dm.apply(P, prm) if dm is not None else P
+                out[ri]["mesh"][mi] = Q.astype(np.float32)
+                changed[ri].add(mi)
+        for ri, mis in changed.items():
+            m_ = self.rigs[ri].rig.meshes
+            if not out[ri].get("nrm"):
+                continue
+            from ..engine.adapter import vertex_normals
+            for mi in mis:
+                tris = np.ascontiguousarray(np.asarray(m_[mi]["tris"], np.int64).reshape(-1, 3))
+                out[ri]["nrm"][mi] = vertex_normals(np.ascontiguousarray(out[ri]["mesh"][mi], np.float64), tris).astype(np.float32)
+        return out
+
+    def _delta_mush(self, d, ri, mi):
+        from . import deformers as dfm
+        key = (d["name"], ri, mi)
+        if key not in self._dm_cache:
+            # rest pose = the mesh this deformer received at its creation frame (Maya: its input at bind)
+            f = int(d.get("restFrame", self.start))
+            inst = self.rigs[ri]
+            dr = self.deformer_rig()
+            need = [ri] + ([self.rigs.index(dr)] if dr is not None else [])
+            raw = [None] * len(self.rigs)
+            missing = []
+            for k in need:
+                c = self._rig_cache(self.rigs[k]).get(f)
+                if c is None:
+                    missing.append(k)
+                else:
+                    raw[k] = c
+            for k, sn in (self._eval_rigs(f, missing, False, True).items() if missing else []):
+                raw[k] = sn
+            raw = self._apply_deformers(f, raw, stop=d["name"])
+            self._dm_cache[key] = dfm.DeltaMush(np.asarray(raw[ri]["mesh"][mi], float), inst.rig.meshes[mi]["tris"])
+        return self._dm_cache[key]
+
+    def export_deformers(self):
+        """The deformers with their handle / parameter animation for Maya (ritmo_maya.import_animation)."""
+        dr = self.deformer_rig()
+        out = []
+        for d in self.deformers:
+            e = {"name": d["name"], "type": d["type"], "targets": d["targets"], "rest": d.get("rest"),
+                 "restFrame": d.get("restFrame"), "curves": {}, "static": {}}
+            for cid in dr.rig.channels if dr is not None else []:
+                node, attr = cid.split(".", 1)
+                if node != d["name"]:
+                    continue
+                c = dr.layer_curves[0].get(cid)
+                conv = (lambda v: math.degrees(v)) if attr.startswith("rotate") else (lambda v: v)
+                if c is not None and c.keys:
+                    e["curves"][attr] = [[k.t, conv(k.v), k.itype, k.otype] for k in c.keys]
+                else:
+                    e["static"][attr] = conv(dr.channel_value(cid, self.frame))
+            out.append(e)
+        return out
+
     def layer_locked(self):
         li = self.active_layer
         return li > 0 and li <= len(self.layers) and bool(self.layers[li - 1].get("lock"))
@@ -780,6 +973,8 @@ class Scene:
         if self.maya_reference:
             data["mayaReference"] = self.maya_reference
         for r in self.rigs:
+            if getattr(r.rig, "is_deformer_rig", False):
+                continue                              # saved with the deformers (data["deformerAnim"])
             ref = self.maya_reference and r._import_state is not None
             if ref:      # only what changed since the Maya shot was read: the file stays small
                 orig_c, orig_s = r._import_state
@@ -801,6 +996,12 @@ class Scene:
         data["selectionSets"] = self.selection_sets
         data["bookmarks"] = self.bookmarks
         data["displayLayers"] = self.display_layers
+        data["deformers"] = self.deformers
+        dr = self.deformer_rig()
+        if dr is not None:
+            data["deformerAnim"] = {"curves": {k: c.to_dict() for k, c in dr.layer_curves[0].items()},
+                                    "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in dr.layer_curves[1:]],
+                                    "static": dr.static}
         data["cameraOverrides"] = self.camera_overrides
         data["grease"] = self.grease
         data["renderResolution"] = self.render_resolution
@@ -878,6 +1079,8 @@ class Scene:
         self.selection_sets = data.get("selectionSets", [])
         self.bookmarks = data.get("bookmarks", [])
         self.display_layers = data.get("displayLayers", [])
+        self.deformers = data.get("deformers", [])
+        self._dm_cache = {}
         self.camera_overrides = data.get("cameraOverrides", {})
         self.grease = data.get("grease")
         self.render_resolution = data.get("renderResolution", [1920, 1080, 16 / 9.0, 1.0])
@@ -947,6 +1150,15 @@ class Scene:
         self.path = path
         self.undo_stack.clear(); self.redo_stack.clear()
         self.invalidate()
+        if self.deformers:
+            dr = self.rebuild_deformer_rig()
+            da = data.get("deformerAnim") or {}
+            dr.layer_curves = [{k: AnimCurve.from_dict(c) for k, c in da.get("curves", {}).items()}] + \
+                [{k: AnimCurve.from_dict(c) for k, c in lc.items()} for lc in da.get("layerCurves", [])]
+            while len(dr.layer_curves) < len(self.layers) + 1:
+                dr.layer_curves.append({})
+            dr.static.update({k: v for k, v in da.get("static", {}).items() if k in dr.rig.channels})
+            self.invalidate()
         for inst in getattr(self, "_unload_after_load", []):       # references saved as unloaded
             if inst in self.rigs:
                 self.set_rig_loaded(self.rigs.index(inst), False)
@@ -955,7 +1167,11 @@ class Scene:
     def export_animation(self, path):
         """Write .ranim.json that ritmo_maya.import_animation() applies in Maya."""
         data = {"format": "ritmo-anim", "version": 1, "fps": self.fps, "start": self.start, "end": self.end, "rigs": []}
+        if self.deformers:
+            data["deformers"] = self.export_deformers()
         for r in self.rigs:
+            if getattr(r.rig, "is_deformer_rig", False):
+                continue
             chans = {cid: {"type": ch.kind} for cid, ch in r.rig.channels.items()}
             curves = {k: c.to_dict() for k, c in r.layer_curves[0].items() if c.keys}
             layered = set()

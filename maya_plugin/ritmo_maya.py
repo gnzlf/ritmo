@@ -823,8 +823,89 @@ def import_animation(path=None, namespace=None):
                     fn.setOutTangentType(i, oma.MFnAnimCurve.kTangentStep)
             count += 1
     cmds.playbackOptions(minTime=data.get("start", 1), maxTime=data.get("end", 100))
-    print("toolanim: applied %d curves%s" % (count, (", missing: %s" % missing[:10]) if missing else ""))
+    made = import_deformers(data.get("deformers") or [], namespace)
+    print("toolanim: applied %d curves%s%s" % (count, (", missing: %s" % missing[:10]) if missing else "",
+                                                (", deformers: %s" % ", ".join(made)) if made else ""))
     return count
+
+
+# ----------------------------------------------------------------------------- deformers made in toolanim
+_TANGENTS = {"auto": "auto", "spline": "spline", "clamped": "clamped", "linear": "linear", "flat": "flat",
+             "step": "step", "fixed": "auto"}
+
+
+def _find_mesh(ns, mesh, namespace=None):
+    """The Maya mesh a toolanim target names (namespace + shape, shot copies 'ShapeDeformed', transforms)."""
+    import re
+    nss = [n for n in (namespace, ns) if n] or [""]
+    names = [mesh, re.sub(r"Deformed$", "", mesh)]
+    for n in nss:
+        for nm in names:
+            for cand in ((n + ":" + nm) if n else nm, nm):
+                if cmds.objExists(cand):
+                    if cmds.nodeType(cand) == "mesh":
+                        return cand
+                    sh = cmds.listRelatives(cand, shapes=True, noIntermediate=True, fullPath=True) or []
+                    if sh:
+                        return sh[0]
+    hits = cmds.ls("*:" + mesh, "*" + mesh, type="mesh") or []
+    return hits[0] if hits else None
+
+
+def _set_channel(node, attr, e, offset=0.0):
+    """Static value or keys (toolanim tangents) on node.attr."""
+    if attr in e.get("curves", {}):
+        cmds.cutKey(node, attribute=attr, clear=True)
+        for t, v, it, ot in e["curves"][attr]:
+            cmds.setKeyframe(node, attribute=attr, time=t, value=v - offset,
+                             inTangentType=_TANGENTS.get(it, "auto"), outTangentType=_TANGENTS.get(ot, "auto"))
+    elif attr in e.get("static", {}):
+        try:
+            cmds.setAttr(node + "." + attr, e["static"][attr] - offset)
+        except Exception:
+            pass
+
+
+def import_deformers(defs, namespace=None):
+    """Create the deformers made in toolanim (nonLinear, cluster, deltaMush) with their animation."""
+    made = []
+    TR = [a + x for a in ("translate", "rotate", "scale") for x in "XYZ"]
+    for e in defs:
+        meshes = [m for m in (_find_mesh(ns, mesh, namespace) for ns, mesh in e.get("targets", [])) if m]
+        if not meshes:
+            print("toolanim: no mesh for deformer %s" % e["name"])
+            continue
+        typ = e["type"]
+        if typ == "deltaMush":
+            if e.get("restFrame") is not None:
+                cmds.currentTime(e["restFrame"], edit=True)
+            dm = cmds.deltaMush(meshes, name=e["name"])[0]
+            for a in ("smoothingIterations", "smoothingStep", "displacement", "envelope"):
+                _set_channel(dm, a, e)
+            made.append(dm)
+            continue
+        if typ == "cluster":
+            cl, h = cmds.cluster(meshes, name=e["name"])
+            rest = e.get("rest") or [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+            c = rest[12:15]
+            for a in ("rotatePivot", "scalePivot"):
+                cmds.setAttr(h + "." + a, *c)
+            shp = (cmds.listRelatives(h, shapes=True) or [None])[0]
+            if shp and cmds.attributeQuery("origin", node=shp, exists=True):
+                cmds.setAttr(shp + ".origin", *c)
+            for i, a in enumerate(TR):
+                _set_channel(h, a, e, c[i] if i < 3 else 0.0)
+            _set_channel(cl, "envelope", e)
+            made.append(cl)
+            continue
+        dfm, h = cmds.nonLinear(meshes, type=typ, name=e["name"])
+        for a in TR:
+            _set_channel(h, a, e)
+        for a in set(e.get("curves", {})) | set(e.get("static", {})):
+            if a not in TR:
+                _set_channel(dfm, a, e)
+        made.append(dfm)
+    return made
 
 
 def show_ui():

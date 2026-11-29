@@ -304,6 +304,14 @@ Se abren shots con muchos personajes y **referencias anidadas** (por ejemplo, un
 
 Además de skinCluster, blendShape (incluidos los targets en tangent space), cluster, softMod, ffd/lattice, tweak, IK, constraints y folículos, el motor evalúa **wire**, **shrinkWrap**, **textureDeformer** y **tension**. Un deformador que toolanim todavía no calcula deja pasar la malla tal cual (nunca la hace desaparecer). Cuando un trozo del rig no tiene equivalente (por ejemplo, un parpadeo hecho con una esfera NURBS, wrap y deltaMush), el exportador lo muestrea en Maya en función de los controles que lo mueven y toolanim lo interpola.
 
+### Crear deformadores en toolanim (menú *Deform*)
+
+Como en Maya: selecciona geometría (*Select > Select Geometry*, o un control del personaje para usar todas sus mallas) y elige *Deform > Nonlinear > Bend / Flare / Sine / Squash / Twist / Wave*, *Cluster* o *Delta Mush*. El handle se ajusta a la caja de la malla, aparece en el viewport y en el outliner (grupo `deformers`) y sus parámetros (curvature, start/endAngle, amplitude, envelope…) se editan y se animan en el Channel Box con keys, capas y undo. Se guardan con la escena.
+
+Al exportar la animación a Maya (`ritmo_maya.import_animation`), el plugin crea los mismos `nonLinear`, `cluster` y `deltaMush` sobre las mallas de la referencia, con sus keys. Bend, twist, flare, sine, wave y cluster dan los mismos puntos que Maya (error < 1e-6, `tests/test_deformers.py` y `tests/maya_deformer_import_probe.py`). En squash, el estiramiento es exacto pero la expansión lateral es una aproximación (hasta ~0.4 unidades en un cubo de 2.4). Delta mush es una aproximación del de Maya.
+
+Desde un script: `ta.create_deformer("bend", ["body_geo"])`, `ta.deformers()`, `ta.delete_deformer("bend1")`.
+
 Velocidad de evaluación de un shot real (154 frames, rig de producción, sin dibujar), con `python tests/speed_compare.py shot.ma [copias]`:
 
 | | Maya 2024 DG | Maya 2024 Parallel | toolanim |

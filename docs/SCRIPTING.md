@@ -67,6 +67,10 @@ print(ta.keyframes("hero:FKShoulder_L.rz"))   # [(12.0, 45.0, 'auto', 'auto')]
 | `cmds.camera("cam", e=True, displayResolution=True)` | `ta.set_gates(resolution_gate=True, gate_mask=True)` |
 | `cmds.setAttr("defaultResolution.width", 2048)` | `ta.set_resolution(2048, 858)` |
 | (Blender) anotaciones / grease pencil | `ta.grease_tool(True)`, `ta.grease_frames()`, `ta.clear_grease(12)`, `ta.set_onion_skin(2, 2, 0.4)` |
+| `cmds.nonLinear("body_geo", type="bend")` | `ta.create_deformer("bend", ["body_geo"])` (devuelve `"deformers:bend1"`) |
+| `cmds.cluster("body_geo")` / `cmds.deltaMush(...)` | `ta.create_deformer("cluster", ...)` / `ta.create_deformer("deltaMush", ...)` |
+| `cmds.setAttr("bend1.curvature", 45)` | `ta.set_attr("deformers:bend1.curvature", 45)` |
+| `cmds.delete("bend1")` | `ta.delete_deformer("bend1")` |
 | `cmds.file("x.ma", o=True)` | `ta.open_scene("x.ma")` (abre la escena de Maya con sus rigs) |
 
 ## Ejemplos

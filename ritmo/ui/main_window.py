@@ -334,6 +334,15 @@ class MainWindow(QtWidgets.QMainWindow):
         act(vz, "Sculpt Brush Bigger", lambda: self._brush_size(1.25), "]")
 
         self.deform_menu = mb.addMenu("&Deform")
+        nl = self.deform_menu.addMenu("Nonlinear")
+        for typ, label in (("bend", "Bend"), ("flare", "Flare"), ("sine", "Sine"), ("squash", "Squash"),
+                           ("twist", "Twist"), ("wave", "Wave")):
+            act(nl, label, lambda t=typ: self.create_deformer(t))
+        act(self.deform_menu, "Cluster", lambda: self.create_deformer("cluster"))
+        act(self.deform_menu, "Delta Mush", lambda: self.create_deformer("deltaMush"))
+        self.deform_menu.addSeparator()
+        act(self.deform_menu, "Select Deformer Handles", self.select_deformer_handles)
+        act(self.deform_menu, "Delete Selected Deformers", self.delete_selected_deformers)
 
         h = mb.addMenu("&Help")
         act(h, "Scripting Reference (docs/API.md)", self.open_api_docs)
@@ -562,6 +571,53 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "attr_editor"):
             self.attr_editor.refresh(force=True)
         self.viewport.update()
+
+    # ----------------------------------------------------------------- deformers (Deform menu)
+    def _deformer_targets(self):
+        geo = [g for g in (getattr(self, "geo_selection", []) or [])
+               if not getattr(self.scene.rigs[g[0]].rig, "is_deformer_rig", False)]
+        if geo:
+            return geo
+        ris = sorted({ri for ri, _n in self.selection if not getattr(self.scene.rigs[ri].rig, "is_deformer_rig", False)})
+        return [(ri, mi) for ri in ris for mi, m in enumerate(self.scene.rigs[ri].rig.meshes) if m.get("dynamic")]
+
+    def create_deformer(self, typ):
+        """Maya Deform menu: on the selected geometry, else on every mesh of the selected characters."""
+        targets = self._deformer_targets()
+        if not targets:
+            self.status.showMessage("Select geometry (Select > Select Geometry) or a control of the character", 4000)
+            return
+        try:
+            name = self.scene.add_deformer(typ, targets)
+        except ValueError as e:
+            self.status.showMessage(str(e), 4000)
+            return
+        self._chan_cache = {}
+        self.viewport.rebuild()
+        self.outliner.rebuild(); self.ref_editor.rebuild()
+        di = self.scene.rigs.index(self.scene.deformer_rig())
+        self.set_selection([(di, name)])
+        self.status.showMessage("%s on %d mesh(es): animate it in the Channel Box (Maya reads it back on export)" %
+                                (name, len(targets)), 5000)
+
+    def select_deformer_handles(self):
+        dr = self.scene.deformer_rig()
+        if dr is not None:
+            di = self.scene.rigs.index(dr)
+            self.set_selection([(di, d["name"]) for d in self.scene.deformers])
+
+    def delete_selected_deformers(self):
+        dr = self.scene.deformer_rig()
+        if dr is None:
+            return
+        di = self.scene.rigs.index(dr)
+        names = [n for ri, n in self.selection if ri == di and any(d["name"] == n for d in self.scene.deformers)]
+        for n in names:
+            self.scene.delete_deformer(n)
+        self.selection = []
+        self._chan_cache = {}
+        self.viewport.rebuild(); self.outliner.rebuild()
+        self.refresh_panels()
 
     def select_character_controls(self):
         ris = sorted({ri for ri, _n in self.selection})

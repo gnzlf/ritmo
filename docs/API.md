@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.9.7). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.9.9). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -348,6 +348,20 @@ World distance between two controls.
 
 
 ## Tools
+
+### `ta.create_deformer(type, targets=None, name=None)`
+
+Make a deformer like Maya's Deform menu: bend, twist, flare, sine, squash, wave (nonLinear), cluster or
+deltaMush. targets: ["rig:mesh", ...] (or just "mesh"); None = the selected geometry, else every mesh of the selected
+characters. Returns the name of its handle control ("deformers:bend1"): animate it with set_attr / set_key.
+
+### `ta.deformers()`
+
+Deformers made in toolanim: [{'name', 'type', 'targets'}].
+
+### `ta.delete_deformer(name)`
+
+Delete a deformer made in toolanim (its handle name, e.g. 'deformers:bend1').
 
 ### `ta.euler_filter(targets=None)`
 
