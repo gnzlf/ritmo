@@ -269,6 +269,8 @@ class Viewport(QOpenGLWidget):
         self.bg_color = (0.27, 0.28, 0.30)
         self.silhouette = False        # comparison masks: meshes drawn flat white
         self.frustum_culling = True    # skip objects whose bounding box is outside the camera (Display menu)
+        from .imageplane import ImagePlanes
+        self.image_planes = ImagePlanes(self)
         from .crowd_draw import CrowdRenderer
         self.crowd = CrowdRenderer(self)   # crowd agents (GPU instancing)
         self._crowd_drag = None
@@ -1067,6 +1069,8 @@ class Viewport(QOpenGLWidget):
                 self._draw_gradient()
             except Exception:
                 self.bg_gradient = False
+        if not self.silhouette:
+            self.image_planes.draw("back")           # reference images behind the scene
         if L is not None and self.floor:
             dpr = self.devicePixelRatioF()
             L.draw_floor(vp, self._uloc, center, radius, floor_y, (self.width() * dpr, self.height() * dpr),
@@ -1103,6 +1107,8 @@ class Viewport(QOpenGLWidget):
                 self._draw_selected_geometry(vp)
         if dof:
             self._dof_composite()
+        if not self.silhouette:
+            self.image_planes.draw("front")          # reference images over the geometry (opacity)
         if snaps:
             gl.glUseProgram(self.line_prog)
             self._set_mat(self.line_prog, "viewProj", vp)
@@ -1306,14 +1312,17 @@ class Viewport(QOpenGLWidget):
         gl.glEnable(gl.GL_DEPTH_TEST)
 
     def _draw_trails(self):
+        """Motion trails of the selected controls (Rumba: editable). Frame ticks in yellow, keys in red; the key
+        points are remembered so they can be dragged (_trail_press)."""
         scene = self.app.scene
+        self._trail_keys = []
         for ri, name in self.app.selection:
             pts = []
             keys = set(scene.key_times(ri, self.app.channels_of(ri, name)))
             kp = []
             for f in range(scene.start, scene.end + 1):
                 s = scene.cache.get(f)
-                if s is None:
+                if s is None or ri >= len(s) or s[ri] is None:
                     continue
                 m = s[ri]["ctrl"].get(name)
                 if m is None:
@@ -1321,14 +1330,114 @@ class Viewport(QOpenGLWidget):
                 pts.append(m[3, :3])
                 if f in keys:
                     kp.append(m[3, :3])
+                    self._trail_keys.append((ri, name, f, np.asarray(m, float).copy()))
             if len(pts) > 1:
                 gl.glDisable(gl.GL_DEPTH_TEST)
                 self._draw_dyn(np.array(pts), gl.GL_LINE_STRIP, (1.0, 0.75, 0.2, 0.9))
-                gl.glPointSize(6.0)
+                gl.glPointSize(3.0)
+                self._draw_dyn(np.array(pts), gl.GL_POINTS, (1.0, 0.85, 0.35, 0.9))
+                gl.glPointSize(8.0)
                 if kp:
                     self._draw_dyn(np.array(kp), gl.GL_POINTS, (1.0, 0.25, 0.2, 1.0))
+                d = getattr(self, "_trail_drag", None)
+                if d is not None:
+                    self._draw_dyn(np.array([d["p"]]), gl.GL_POINTS, (0.4, 0.9, 1.0, 1.0))
                 gl.glPointSize(1.0)
                 gl.glEnable(gl.GL_DEPTH_TEST)
+
+    # ------------------------------------------------------------------ editable motion trails
+    def _trail_press(self, e):
+        if not self.show_trails or not getattr(self, "_trail_keys", None):
+            return False
+        p = e.position()
+        best = None
+        cur = int(round(self.app.scene.frame))
+        for ri, name, f, W in self._trail_keys:
+            if f == cur:                      # the control itself is there: its manipulator wins
+                continue
+            sp, ok = self.project(W[3, :3])
+            if not ok[0]:
+                continue
+            d = math.hypot(sp[0, 0] - p.x(), sp[0, 1] - p.y())
+            if d < 9 and (best is None or d < best[0]):
+                best = (d, ri, name, f, W)
+        if best is None:
+            return False
+        _d, ri, name, f, W = best
+        inst = self.app.scene.rigs[ri]
+        tcs = ["%s.translate%s" % (name, a) for a in "XYZ"]
+        if not any(c in inst.rig.channels for c in tcs):
+            return False
+        hom = np.r_[W[3, :3], 1.0] @ self.view_proj()
+        self.app.scene.checkpoint()
+        if int(self.app.scene.frame) != f:
+            self.app.goto(f)
+        self._trail_drag = {"ri": ri, "name": name, "f": f, "W": W, "z": hom[2] / hom[3], "p": W[3, :3].copy()}
+        return True
+
+    def _trail_move(self, e):
+        d = self._trail_drag
+        scene = self.app.scene
+        p = e.position()
+        W_, H_ = max(1, self.width()), max(1, self.height())
+        ndc = np.array([p.x() / W_ * 2 - 1, 1 - p.y() / H_ * 2, d["z"], 1.0]) @ np.linalg.inv(self.view_proj())
+        q = ndc[:3] / ndc[3]
+        ri, name, f = d["ri"], d["name"], d["f"]
+        inst = scene.rigs[ri]
+        ch = inst.rig.channels
+        cids = ["%s.translate%s" % (name, a) for a in "XYZ"]
+        live = [k for k, c in enumerate(cids) if c in ch]
+        t0 = np.array([inst.channel_value(c, f) if c in ch else 0.0 for c in cids])
+
+        def pos(tv):                          # the control's world position with these translate values
+            inst.apply(f, {cids[k]: float(tv[k]) for k in live}, True)
+            node = inst.rig.nodes.get(name)
+            W = node.out.get("worldMatrix") if node is not None else None
+            return np.asarray(W, float)[3, :3] if W is not None else np.zeros(3)
+        # Newton steps with a finite-difference Jacobian: works whatever the rig does with its translate
+        # (pivots, offset parents, controls that also drive their own parent)
+        p0 = pos(t0)
+        h = 1.0
+        J = np.zeros((3, len(live)))
+        for j, k in enumerate(live):
+            tv = t0.copy(); tv[k] += h
+            J[:, j] = (pos(tv) - p0) / h
+        tl = t0.copy()
+        for _ in range(2):
+            pc = pos(tl)
+            dt = np.linalg.lstsq(J, q - pc, rcond=None)[0]
+            for j, k in enumerate(live):
+                tl[k] += dt[j]
+        from ..core.animation import AnimCurve
+        for k, a in enumerate("XYZ"):
+            cid = "%s.translate%s" % (name, a)
+            if cid not in ch:
+                continue
+            c = inst.curves.get(cid)
+            if c is None:
+                c = inst.curves[cid] = AnimCurve()
+            c.set_key(f, inst.to_layer_value(cid, f, float(tl[k])))
+        d["p"] = q
+        # the trail between the neighbouring keys follows while dragging
+        ts = sorted(scene.key_times(ri, self.app.channels_of(ri, name)))
+        i = ts.index(f) if f in ts else 0
+        a0 = int(ts[max(0, i - 2)]) if ts else scene.start
+        a1 = int(ts[min(len(ts) - 1, i + 2)]) if ts else scene.end
+        if i - 2 < 0:
+            a0 = scene.start
+        if i + 2 >= len(ts):
+            a1 = scene.end
+        frames = list(range(max(scene.start, a0), min(scene.end, a1) + 1))
+        scene.invalidate(frames=frames, rigs=[ri])
+        for fr in frames:
+            scene.snapshot(fr)
+        self.app.pose_changed(False)
+        self.update()
+
+    def _trail_release(self, e):
+        self._trail_drag = None
+        self.app.pose_changed(True)
+        self.update()
 
     # ------------------------------------------------------------------ gizmo
     def gizmo_frame(self, snaps=None):
@@ -2066,6 +2175,9 @@ void main() {
         if self.tool == "crowd" and e.button() == QtCore.Qt.LeftButton and not (mods & QtCore.Qt.AltModifier):
             self._crowd_press(e)
             return
+        if e.button() == QtCore.Qt.LeftButton and not (mods & QtCore.Qt.AltModifier) and self.tool != "sculpt" \
+                and self._trail_press(e):          # drag a key of the motion trail (Rumba)
+            return
         if (mods & QtCore.Qt.ControlModifier) and (mods & QtCore.Qt.ShiftModifier):
             self.markingMenu.emit(e.globalPosition().toPoint())
             return
@@ -2091,6 +2203,9 @@ void main() {
             return
         if self._crowd_drag is not None:
             self._crowd_move(e)
+            return
+        if getattr(self, "_trail_drag", None) is not None:
+            self._trail_move(e)
             return
         pos = e.position()
         if self.last_mouse is None:
@@ -2150,6 +2265,9 @@ void main() {
             return
         if self._crowd_drag is not None:
             self._crowd_release(e)
+            return
+        if getattr(self, "_trail_drag", None) is not None:
+            self._trail_release(e)
             return
         if self.tool == "pencil":
             from . import grease

@@ -105,6 +105,11 @@ class MainWindow(QtWidgets.QMainWindow):
         crd = self._dock("Crowd", self.crowd_panel, QtCore.Qt.LeftDockWidgetArea)
         self.tabifyDockWidget(ctrl_dock, crd)
         crd.hide()
+        from .dopesheet import DopeSheet
+        self.dopesheet = DopeSheet(self)
+        dsd = self._dock("Dope Sheet", self.dopesheet, QtCore.Qt.BottomDockWidgetArea)
+        self.tabifyDockWidget(gd, dsd)
+        dsd.hide()
         from .node_editor import NodeEditor
         self.node_editor = NodeEditor(self)
         nd = self._dock("Node Editor", self.node_editor, QtCore.Qt.BottomDockWidgetArea)
@@ -283,6 +288,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cam_menu = v.addMenu("Look Through")
         self.cam_menu.aboutToShow.connect(self._fill_cam_menu)
         act(v, "Camera Attributes…", self.camera_attributes)
+        act(v, "Image Plane…", self.image_plane_dialog)
+        act(v, "Remove Image Planes", self.remove_image_planes)
 
         wn = mb.addMenu("&Windows")
         self.windows_menu = wn
@@ -291,6 +298,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(wn, "Outliner", lambda: self.toggle_dock("Outliner", True))
         act(wn, "Graph Editor", lambda: self.toggle_dock("Graph Editor"))
         act(wn, "Node Editor", self.open_node_editor)
+        act(wn, "Dope Sheet", lambda: self.toggle_dock("Dope Sheet", True))
         act(wn, "Crowd", lambda: self.toggle_dock("Crowd", True))
         act(wn, "Reference Editor", lambda: (self.toggle_dock("Reference Editor", True), self.ref_editor.rebuild()))
         act(wn, "Camera Attributes", self.camera_attributes)
@@ -314,6 +322,14 @@ class MainWindow(QtWidgets.QMainWindow):
         act(k, "Euler Filter", self.euler_filter_selected)
         act(k, "Rotate Order Switch…", self.rotate_order_dialog)
         act(k, "Space Switch (keep world position)…", self.space_switch_dialog, "Ctrl+Shift+W")
+        k.addSeparator()
+        self.stepped_act = QtGui.QAction("Stepped Preview (blocking: keys held, tangents untouched)", self, checkable=True)
+        self.stepped_act.setShortcut(QtGui.QKeySequence("Alt+Shift+B"))
+        self.stepped_act.toggled.connect(self.set_stepped_preview)
+        k.addAction(self.stepped_act)
+        act(k, "Offset Keys Progressively (overlap)…", self.offset_progressive_dialog)
+        act(k, "Smooth Keys…", self.smooth_keys_dialog)
+        act(k, "Simplify Curves…", self.simplify_dialog)
         k.addSeparator()
         act(k, "Mirror Pose to Other Side", lambda: self.mirror_selected("mirror"), "Ctrl+M")
         act(k, "Flip Pose (swap sides)", lambda: self.mirror_selected("flip"), "Ctrl+Shift+M")
@@ -442,6 +458,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.graph.refresh()
         self.timeline.update()
         self.viewport.update()
+        if hasattr(self, "dopesheet"):
+            self.dopesheet.update()
 
     def set_frustum_culling(self, on):
         self.viewport.frustum_culling = bool(on)
@@ -464,6 +482,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.attr_editor.refresh_values()
         self.viewport.update()
         self.timeline.update()
+        if hasattr(self, "dopesheet"):
+            self.dopesheet.update()
         if final:
             self.graph.refresh()
         else:
@@ -767,6 +787,35 @@ class MainWindow(QtWidgets.QMainWindow):
         if vis:
             d.raise_()
 
+    def image_plane_dialog(self):
+        """Maya: a reference image / sequence on the current camera (behind or in front, opacity, frame offset)."""
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Image plane (an image, or one frame of a sequence)", "",
+                                                        "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.exr)")
+        if not path:
+            return
+        d = QtWidgets.QDialog(self); d.setWindowTitle("Image plane")
+        f = QtWidgets.QFormLayout(d)
+        depth = QtWidgets.QComboBox(); depth.addItems(["Behind the scene", "In front (with opacity)"])
+        op = QtWidgets.QDoubleSpinBox(); op.setRange(0.05, 1.0); op.setSingleStep(0.05); op.setValue(1.0)
+        off = QtWidgets.QSpinBox(); off.setRange(-100000, 100000)
+        cam = QtWidgets.QComboBox(); cam.addItems(["This camera (%s)" % self.viewport.cam.name, "Every camera"])
+        f.addRow("Depth", depth); f.addRow("Opacity", op); f.addRow("Frame offset (sequences)", off); f.addRow("Camera", cam)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(d.accept); bb.rejected.connect(d.reject); f.addRow(bb)
+        if d.exec() != QtWidgets.QDialog.Accepted:
+            return
+        from . import imageplane
+        self.scene.checkpoint()
+        imageplane.add(self.scene, path, self.viewport.cam.name if cam.currentIndex() == 0 else "*",
+                       "back" if depth.currentIndex() == 0 else "front", op.value(), off.value())
+        self.viewport.update()
+
+    def remove_image_planes(self):
+        if self.scene.image_planes:
+            self.scene.checkpoint()
+            self.scene.image_planes = []
+            self.viewport.update()
+
     def open_node_editor(self):
         self.toggle_dock("Node Editor", True)
         self.node_editor.graph_selection()
@@ -815,6 +864,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timeline.update()
         self.graph.canvas.update()
         self.viewport.update()
+        if hasattr(self, "dopesheet"):
+            self.dopesheet.update()
 
     def step(self, d):
         s = self.scene
@@ -1085,6 +1136,88 @@ class MainWindow(QtWidgets.QMainWindow):
             if ri < len(self.scene.rigs):
                 self.scene.set_value(ri, cid, v, autokey=self.autokey)
         self.pose_changed(True)
+
+    # ----------------------------------------------------------------- key tools (Rumba)
+    def _target_curves(self):
+        """[(ri, cid, curve)] of the channels selected in the Channel Box, else every animated channel of the
+        selected controls (active layer)."""
+        s = self.scene
+        pairs = self.channelbox.selected_cids() or [(ri, cid) for ri, n in self.selection for cid in self.channels_of(ri, n)]
+        out = []
+        for ri, cid in pairs:
+            c = s.rigs[ri].curves.get(cid)
+            if c is not None and c.keys:
+                out.append((ri, cid, c))
+        return out
+
+    def set_stepped_preview(self, on):
+        self.scene.set_stepped_preview(on)
+        if self.stepped_act.isChecked() != bool(on):
+            self.stepped_act.setChecked(bool(on))
+        self.status.showMessage("Stepped preview %s" % ("on: keys are held" if on else "off"), 3000)
+        self.pose_changed(True)
+
+    def offset_progressive(self, step):
+        """Rumba overlap: the 2nd selected control's keys move by step frames, the 3rd by 2 * step..."""
+        s = self.scene
+        items = []
+        rigs = set()
+        for ri, n in self.selection:
+            cs = [s.rigs[ri].curves[c] for c in self.channels_of(ri, n) if s.rigs[ri].curves.get(c) is not None and s.rigs[ri].curves[c].keys]
+            items.append(cs); rigs.add(ri)
+        if len(items) < 2:
+            self.status.showMessage("Select the controls in order (base of the chain first)", 4000)
+            return
+        from ..core import keytools
+        s.checkpoint()
+        keytools.offset_progressive(items, step)
+        s.invalidate(rigs=sorted(rigs))
+        self.pose_changed(True)
+
+    def offset_progressive_dialog(self):
+        v, ok = QtWidgets.QInputDialog.getInt(self, "Offset keys progressively",
+                                              "Frames between each selected control (selection order):", 2, -100, 100)
+        if ok:
+            self.offset_progressive(v)
+
+    def smooth_keys(self, strength=0.5, iterations=1):
+        from ..core import keytools
+        cs = self._target_curves()
+        if not cs:
+            return 0
+        self.scene.checkpoint()
+        n = sum(keytools.smooth(c, strength, iterations=iterations) for _r, _c, c in cs)
+        self.scene.invalidate(rigs=sorted({r for r, _c, _k in cs}))
+        self.pose_changed(True)
+        self.status.showMessage("Smoothed %d keys" % n, 3000)
+        return n
+
+    def smooth_keys_dialog(self):
+        v, ok = QtWidgets.QInputDialog.getDouble(self, "Smooth keys", "Strength (0-1):", 0.5, 0.0, 1.0, 2)
+        if ok:
+            self.smooth_keys(v)
+
+    def simplify_curves(self, tolerance=0.01):
+        from ..core import keytools
+        cs = self._target_curves()
+        if not cs:
+            return 0
+        self.scene.checkpoint()
+        n = 0
+        for ri, cid, c in cs:
+            ch = self.scene.rigs[ri].rig.channels.get(cid)
+            tol = tolerance if getattr(ch, "kind", "") != "angle" else tolerance * 0.0174533   # degrees for angles
+            n += keytools.simplify(c, tol)
+        self.scene.invalidate(rigs=sorted({r for r, _c, _k in cs}))
+        self.pose_changed(True)
+        self.status.showMessage("Removed %d keys" % n, 3000)
+        return n
+
+    def simplify_dialog(self):
+        v, ok = QtWidgets.QInputDialog.getDouble(self, "Simplify curves",
+                                                 "Tolerance (units, degrees for rotations):", 0.05, 0.0, 100.0, 3)
+        if ok:
+            self.simplify_curves(v)
 
     def undo(self):
         n = len(self.scene.rigs)

@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.10.0). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.10.1). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -271,6 +271,10 @@ Sorted frames that have a key on any of the targets (default: selection).
 
 [(frame, value, in tangent, out tangent)] of an attribute on the active layer.
 
+### `ta.offset_keys_progressive(controls, step=2)`
+
+Overlap: controls[i] keys move by i * step frames (controls in chain order).
+
 ### `ta.scale_keys(targets=None, factor=1.0, pivot=None, value_factor=1.0, value_pivot=0.0)`
 
 Scale keys in time around `pivot` (default: current frame) and optionally in value.
@@ -292,6 +296,18 @@ Set the tangent type of the keys between start and end (default: all).
 ### `ta.shift_keys(targets=None, offset=1, start=None, end=None)`
 
 Move keys in time by `offset` frames (only those between start and end when given).
+
+### `ta.simplify_curves(targets=None, tolerance=0.01)`
+
+Remove the keys a curve does not need (stays within tolerance on every frame). Returns keys removed.
+
+### `ta.smooth_keys(targets=None, strength=0.5, iterations=1)`
+
+Pull interior keys toward their neighbours (removes jitter). Returns the number of keys changed.
+
+### `ta.stepped_preview(on=True)`
+
+Blocking: show every character with its keys held (no interpolation) without changing tangents.
 
 
 ## Animation layers
@@ -431,6 +447,11 @@ Save the pose of controls (default: selection) to the pose library. Returns the 
 
 ## Viewport and UI
 
+### `ta.add_image_plane(path, camera=None, depth='back', opacity=1.0, offset=0)`
+
+Reference image / sequence on a camera (None: the current one, "*": every camera), "back" or "front",
+fitted to the resolution gate. A file name ending in a number is a sequence (frame + offset).
+
 ### `ta.add_shelf_button(label, code, tooltip='', shelf='Custom')`
 
 Add a button to a shelf tab (created if needed) that runs Python `code` (a string or a function).
@@ -483,6 +504,10 @@ Render the viewport to images (and an MP4 when ffmpeg is installed). Returns (im
 ### `ta.refresh()`
 
 Redraw every panel (after many low-level changes).
+
+### `ta.remove_image_planes()`
+
+Remove every image plane.
 
 ### `ta.resolution()`
 

@@ -75,6 +75,10 @@ print(ta.keyframes("hero:FKShoulder_L.rz"))   # [(12.0, 45.0, 'auto', 'auto')]
 | `cmds.orientConstraint` / `pointConstraint` / `scaleConstraint` | `ta.create_constraint("orient" / "point" / "scale", targets, driven)` |
 | `cmds.bakeResults(...)` sobre un constraint | `ta.bake_constraint("constraints:Main_parentConstraint1")` |
 | `cmds.delete("Main_parentConstraint1")` | `ta.delete_constraint("Main_parentConstraint1")` |
+| (Maya stepped preview) | `ta.stepped_preview(True)` |
+| `cmds.filterCurve(f="simplify")` / suavizar | `ta.simplify_curves(tolerance=0.05)` / `ta.smooth_keys(strength=0.5)` |
+| overlap entre controles | `ta.offset_keys_progressive(["FKTail1_M", "FKTail2_M", "FKTail3_M"], step=2)` |
+| `cmds.imagePlane(fileName="ref.0001.png")` | `ta.add_image_plane("ref.0001.png", depth="back")` |
 | `cmds.file("x.ma", o=True)` | `ta.open_scene("x.ma")` (abre la escena de Maya con sus rigs) |
 
 ## Ejemplos

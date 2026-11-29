@@ -393,6 +393,63 @@ def create_deformer(type, targets=None, name=None):
     return "deformers:" + _n
 
 
+@command("Keys")
+def stepped_preview(on=True):
+    """Blocking: show every character with its keys held (no interpolation) without changing tangents."""
+    a = _app()
+    if a is not None:
+        a.set_stepped_preview(bool(on))
+    else:
+        _scene().set_stepped_preview(bool(on))
+
+
+@command("Keys")
+def smooth_keys(targets=None, strength=0.5, iterations=1):
+    """Pull interior keys toward their neighbours (removes jitter). Returns the number of keys changed."""
+    from .core import keytools
+    _checkpoint()
+    s = _scene()
+    n = 0
+    for ri, cid in _targets(targets):
+        c = s.rigs[ri].curves.get(cid)
+        if c is not None:
+            n += keytools.smooth(c, strength, iterations=iterations)
+    s.invalidate()
+    _changed()
+    return n
+
+
+@command("Keys")
+def simplify_curves(targets=None, tolerance=0.01):
+    """Remove the keys a curve does not need (stays within tolerance on every frame). Returns keys removed."""
+    from .core import keytools
+    _checkpoint()
+    s = _scene()
+    n = 0
+    for ri, cid in _targets(targets):
+        c = s.rigs[ri].curves.get(cid)
+        if c is not None:
+            n += keytools.simplify(c, tolerance)
+    s.invalidate()
+    _changed()
+    return n
+
+
+@command("Keys")
+def offset_keys_progressive(controls, step=2):
+    """Overlap: controls[i] keys move by i * step frames (controls in chain order)."""
+    from .core import keytools
+    _checkpoint()
+    s = _scene()
+    items = []
+    for name in controls:
+        ri, c = _ctrl(name)
+        items.append([s.rigs[ri].curves[x] for x in s.rigs[ri].curves if x.startswith(c + ".") and s.rigs[ri].curves[x].keys])
+    keytools.offset_progressive(items, step)
+    s.invalidate()
+    _changed()
+
+
 @command("Constraints")
 def create_constraint(type, targets, driven, maintain_offset=True):
     """Maya-style constraint (parent, point, orient, scale): `driven` ("rig:control") follows `targets`
@@ -1187,6 +1244,30 @@ def set_camera_attr(attr, value, camera=None):
         ov[attr] = value
     a = _app()
     a.viewport.update(); a._cam_changed()
+
+
+@command("Viewport and UI")
+def add_image_plane(path, camera=None, depth="back", opacity=1.0, offset=0):
+    """Reference image / sequence on a camera (None: the current one, "*": every camera), "back" or "front",
+    fitted to the resolution gate. A file name ending in a number is a sequence (frame + offset)."""
+    from .ui import imageplane
+    a = _app()
+    cam = camera or (a.viewport.cam.name if a is not None else "*")
+    _checkpoint()
+    i = imageplane.add(_scene(), path, cam, depth, opacity, offset)
+    if a is not None:
+        a.viewport.update()
+    return i
+
+
+@command("Viewport and UI")
+def remove_image_planes():
+    """Remove every image plane."""
+    _checkpoint()
+    _scene().image_planes = []
+    a = _app()
+    if a is not None:
+        a.viewport.update()
 
 
 @command("Viewport and UI")

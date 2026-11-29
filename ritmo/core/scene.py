@@ -153,10 +153,18 @@ class RigInstance:
             return 0.0
         return float(m.get("weight", 1.0))
 
+    stepped = False                          # blocking preview: keys held (Animation > Stepped Preview)
+
+    def _ev(self, c, frame):
+        if self.stepped:
+            from .keytools import evaluate_stepped
+            return evaluate_stepped(c, frame)
+        return c.evaluate(frame)
+
     def base_value(self, cid, frame):
         c = self.layer_curves[0].get(cid)
         if c is not None and c.keys:
-            return c.evaluate(frame)
+            return self._ev(c, frame)
         return self.static.get(cid, 0.0)
 
     def layer_offset(self, cid, frame, skip=-1):
@@ -168,7 +176,7 @@ class RigInstance:
             if c is not None and c.keys:
                 w = self._layer_on(li)
                 if w:
-                    off += w * c.evaluate(frame)
+                    off += w * self._ev(c, frame)
         return off
 
     def channel_value(self, cid, frame):
@@ -184,16 +192,17 @@ class RigInstance:
 
     def all_values(self, frame):
         vals = dict(self.static)
+        ev = self._ev
         for cid, c in self.layer_curves[0].items():
             if c.keys:
-                vals[cid] = c.evaluate(frame)
+                vals[cid] = ev(c, frame)
         for li in range(1, len(self.layer_curves)):
             w = self._layer_on(li)
             if not w:
                 continue
             for cid, c in self.layer_curves[li].items():
                 if c.keys:
-                    vals[cid] = vals.get(cid, 0.0) + w * c.evaluate(frame)
+                    vals[cid] = vals.get(cid, 0.0) + w * ev(c, frame)
         return vals
 
     def apply(self, frame, pending=None, settle=True):
@@ -245,6 +254,7 @@ class Scene:
         # "targets": [[ns, node]], "offset", "frame", "mo"}
         self.constraints = []
         self.crowd = {}                # crowds (ritmo.core.crowd): sources, clips, agents
+        self.image_planes = []         # reference images on cameras (ritmo.ui.imageplane)
         self.camera_overrides = {} # camera name -> {Maya camera attribute: value} edited in toolanim
         self.grease = None         # grease pencil drawings (ritmo.ui.grease)
         self.maya_reference = None # {"scene": Maya .ma/.mb, "anim": exported animation}: the shot this scene references
@@ -275,6 +285,7 @@ class Scene:
         for _ in self.layers:
             inst.layer_curves.append({})
         inst.active = self.active_layer
+        inst.stepped = getattr(self, "stepped_preview", False)
         self.rigs.append(inst)
         anim_end = [k.t for c in inst.curves.values() for k in c.keys]
         if anim_end and len(self.rigs) == 1:
@@ -740,6 +751,13 @@ class Scene:
             out.append(e)
         return out
 
+    def set_stepped_preview(self, on):
+        """Blocking: every character shows its keys held (no interpolation) without touching the tangents."""
+        self.stepped_preview = bool(on)
+        for r in self.rigs:
+            r.stepped = self.stepped_preview
+        self.invalidate(rigs=list(range(len(self.rigs))))
+
     def snapshot(self, frame, live=False):
         """Snapshot for display: live when there are pending edits, cached otherwise.
         live=True (dragging a manipulator): single pass through dependency cycles."""
@@ -839,6 +857,7 @@ class Scene:
                 "shotLayers": copy.deepcopy(self.shot_layers),
                 "deformers": copy.deepcopy(self.deformers),
                 "constraints": copy.deepcopy(self.constraints),
+                "imagePlanes": copy.deepcopy(self.image_planes),
                 # clips never change once made: shared; agents / sources copied
                 "crowd": ({"sources": copy.deepcopy(self.crowd.get("sources", [])), "clips": list(self.crowd.get("clips", [])),
                            "agents": copy.deepcopy(self.crowd.get("agents", [])), "seed": self.crowd.get("seed", 1),
@@ -856,6 +875,8 @@ class Scene:
         self.layers[:] = state["layers"]
         if "grease" in state:
             self.grease = copy.deepcopy(state["grease"])
+        if "imagePlanes" in state:
+            self.image_planes = copy.deepcopy(state["imagePlanes"])
         if "crowd" in state:
             st = state["crowd"]
             self.crowd = ({"sources": copy.deepcopy(st["sources"]), "clips": list(st["clips"]),
@@ -1439,6 +1460,8 @@ class Scene:
         data["constraints"] = self.constraints
         if self.crowd:
             data["crowd"] = self.crowd
+        if self.image_planes:
+            data["imagePlanes"] = self.image_planes
         cr = self.constraint_rig()
         if cr is not None:
             data["constraintAnim"] = {"curves": {k: c.to_dict() for k, c in cr.layer_curves[0].items()},
@@ -1537,6 +1560,7 @@ class Scene:
         self.deformers = data.get("deformers", [])
         self.constraints = data.get("constraints", [])
         self.crowd = data.get("crowd") or {}
+        self.image_planes = data.get("imagePlanes") or []
         self._cdeps_key = None
         self._dm_cache = {}
         self.camera_overrides = data.get("cameraOverrides", {})

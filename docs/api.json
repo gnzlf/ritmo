@@ -312,6 +312,12 @@
   "doc": "[(frame, value, in tangent, out tangent)] of an attribute on the active layer."
  },
  {
+  "name": "offset_keys_progressive",
+  "category": "Keys",
+  "signature": "ta.offset_keys_progressive(controls, step=2)",
+  "doc": "Overlap: controls[i] keys move by i * step frames (controls in chain order)."
+ },
+ {
   "name": "scale_keys",
   "category": "Keys",
   "signature": "ta.scale_keys(targets=None, factor=1.0, pivot=None, value_factor=1.0, value_pivot=0.0)",
@@ -340,6 +346,24 @@
   "category": "Keys",
   "signature": "ta.shift_keys(targets=None, offset=1, start=None, end=None)",
   "doc": "Move keys in time by `offset` frames (only those between start and end when given)."
+ },
+ {
+  "name": "simplify_curves",
+  "category": "Keys",
+  "signature": "ta.simplify_curves(targets=None, tolerance=0.01)",
+  "doc": "Remove the keys a curve does not need (stays within tolerance on every frame). Returns keys removed."
+ },
+ {
+  "name": "smooth_keys",
+  "category": "Keys",
+  "signature": "ta.smooth_keys(targets=None, strength=0.5, iterations=1)",
+  "doc": "Pull interior keys toward their neighbours (removes jitter). Returns the number of keys changed."
+ },
+ {
+  "name": "stepped_preview",
+  "category": "Keys",
+  "signature": "ta.stepped_preview(on=True)",
+  "doc": "Blocking: show every character with its keys held (no interpolation) without changing tangents."
  },
  {
   "name": "active_layer",
@@ -516,6 +540,12 @@
   "doc": "Save the pose of controls (default: selection) to the pose library. Returns the file."
  },
  {
+  "name": "add_image_plane",
+  "category": "Viewport and UI",
+  "signature": "ta.add_image_plane(path, camera=None, depth='back', opacity=1.0, offset=0)",
+  "doc": "Reference image / sequence on a camera (None: the current one, \"*\": every camera), \"back\" or \"front\",\nfitted to the resolution gate. A file name ending in a number is a sequence (frame + offset)."
+ },
+ {
   "name": "add_shelf_button",
   "category": "Viewport and UI",
   "signature": "ta.add_shelf_button(label, code, tooltip='', shelf='Custom')",
@@ -592,6 +622,12 @@
   "category": "Viewport and UI",
   "signature": "ta.refresh()",
   "doc": "Redraw every panel (after many low-level changes)."
+ },
+ {
+  "name": "remove_image_planes",
+  "category": "Viewport and UI",
+  "signature": "ta.remove_image_planes()",
+  "doc": "Remove every image plane."
  },
  {
   "name": "resolution",
