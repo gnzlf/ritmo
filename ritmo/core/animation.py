@@ -130,7 +130,20 @@ class AnimCurve:
                 + (-2 * s3 + 3 * s2) * b.v + (s3 - s2) * h * b.islope)
 
     def copy(self):
-        return AnimCurve([Key.from_list(k.to_list()) for k in self.keys], self.pre, self.post)
+        """Independent copy (undo, layers). Keys are cloned slot by slot and the slopes are kept, so nothing is
+        recomputed (an undo checkpoint copies thousands of curves)."""
+        new = Key.__new__
+        ks = []
+        for k in self.keys:
+            n = new(Key)
+            n.t = k.t; n.v = k.v; n.itype = k.itype; n.otype = k.otype
+            n.islope = k.islope; n.oslope = k.oslope; n.broken = k.broken
+            ks.append(n)
+        c = AnimCurve.__new__(AnimCurve)
+        c.keys = ks
+        c.pre = self.pre; c.post = self.post
+        c._times = list(self._times)
+        return c
 
     def to_dict(self):
         return {"keys": [k.to_list() for k in self.keys], "pre": self.pre, "post": self.post}

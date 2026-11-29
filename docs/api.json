@@ -468,6 +468,18 @@
   "doc": "Make a deformer like Maya's Deform menu: bend, twist, flare, sine, squash, wave (nonLinear), cluster or\ndeltaMush. targets: [\"rig:mesh\", ...] (or just \"mesh\"); None = the selected geometry, else every mesh of the selected\ncharacters. Returns the name of its handle control (\"deformers:bend1\"): animate it with set_attr / set_key."
  },
  {
+  "name": "create_light",
+  "category": "Tools",
+  "signature": "ta.create_light(type='directional', position=None, rotation=None, intensity=1.0, color=(1.0, 1.0, 1.0))",
+  "doc": "Maya Create > Lights: \"ambient\", \"directional\", \"point\" or \"spot\" (shines down its -Z). Returns\n\"lights:NAME\": move / key it with set_attr / set_key (intensity, colorR/G/B, coneAngle, emitShadows...)."
+ },
+ {
+  "name": "create_polygon",
+  "category": "Tools",
+  "signature": "ta.create_polygon(kind='cube', size=1.0, position=None, **params)",
+  "doc": "Maya Create > Polygon Primitives: \"cube\", \"sphere\", \"cylinder\", \"cone\", \"plane\", \"torus\" (Maya default\nproportions times size; params such as sx / sa / sh subdivide). Returns \"models:NAME\"."
+ },
+ {
   "name": "deformers",
   "category": "Tools",
   "signature": "ta.deformers()",
@@ -480,6 +492,18 @@
   "doc": "Delete a deformer made in toolanim (its handle name, e.g. 'deformers:bend1')."
  },
  {
+  "name": "delete_light",
+  "category": "Tools",
+  "signature": "ta.delete_light(name)",
+  "doc": "Remove a light."
+ },
+ {
+  "name": "edit_mesh",
+  "category": "Tools",
+  "signature": "ta.edit_mesh(model, operation, components=None, **options)",
+  "doc": "Modelling on a model: operation = \"extrude\" (faces, offset=), \"inset\" (faces, amount=), \"bevel\" (edges as\n(a, b), width=), \"loop\" (an edge), \"delete\" (faces), \"mirror\" (axis=), \"smooth\" (levels=), \"merge\" (tol=).\nReturns the number of faces."
+ },
+ {
   "name": "euler_filter",
   "category": "Tools",
   "signature": "ta.euler_filter(targets=None)",
@@ -490,6 +514,12 @@
   "category": "Tools",
   "signature": "ta.insert_time(frames=1, at=None)",
   "doc": "Insert (positive) or remove (negative) frames at a frame, shifting every later key of every rig."
+ },
+ {
+  "name": "lights",
+  "category": "Tools",
+  "signature": "ta.lights()",
+  "doc": "Lights in the scene: [{\"name\", \"type\"}]."
  },
  {
   "name": "mirror",
@@ -688,6 +718,12 @@
   "category": "Viewport and UI",
   "signature": "ta.show_panel(name, visible=True)",
   "doc": "Show / hide a panel: 'Outliner', 'Channel Box', 'Attribute Editor', 'Graph Editor', 'Pose Library'..."
+ },
+ {
+  "name": "use_all_lights",
+  "category": "Viewport and UI",
+  "signature": "ta.use_all_lights(on=True)",
+  "doc": "Maya Lighting > Use All Lights (7): shade with the scene's lights (and their shadows)."
  },
  {
   "name": "redo",

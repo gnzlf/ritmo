@@ -155,6 +155,18 @@ class RigInstance:
 
     stepped = False                          # blocking preview: keys held (Animation > Stepped Preview)
 
+    def _anim_sig(self):
+        """Cheap signature of everything all_values reads (curve edits bump AnimCurve.rev)."""
+        r = 0
+        n = 0
+        for lc in self.layer_curves:
+            n = n * 31 + len(lc)
+            for c in lc.values():
+                r += c.rev
+        metas = self.layers_meta or []
+        return (r, n, id(self.static), len(self.static), math.fsum(self.static.values()), self.stepped, self.active,
+                tuple((m.get("weight", 1.0), m.get("mute", False), m.get("solo", False)) for m in metas))
+
     def _ev(self, c, frame):
         if self.stepped:
             from .keytools import evaluate_stepped
@@ -208,10 +220,19 @@ class RigInstance:
     def apply(self, frame, pending=None, settle=True):
         rig = self.rig
         if self.engine:
-            vals = self.all_values(frame)
+            # the animation's values at this frame are kept (slot, value arrays) until the rig's animation
+            # changes (Scene.invalidate drops them): a drag re-applies thousands of channels per step otherwise
+            memo = getattr(self, "_vals_memo", None)
+            sig = self._anim_sig()
+            if memo is None or memo[0] != frame or memo[3] != sig:
+                vals = self.all_values(frame)
+                ch = rig.channels
+                pairs = [(ch[c].slot, v) for c, v in vals.items() if c in ch]
+                memo = self._vals_memo = (frame, np.fromiter((p_[0] for p_ in pairs), np.int64, len(pairs)),
+                                          np.fromiter((p_[1] for p_ in pairs), np.float64, len(pairs)), sig)
+            rig.prog.V[memo[1]] = memo[2]
             if pending:
-                vals.update(pending)
-            rig.apply_values(vals)
+                rig.apply_values(pending)
             if self.driven:
                 self._apply_driven(frame)
             rig.evaluate(settle)
@@ -254,6 +275,15 @@ class Scene:
         # "targets": [[ns, node]], "offset", "frame", "mo"}
         self.constraints = []
         self.crowd = {}                # crowds (ritmo.core.crowd): sources, clips, agents
+        self.lights = []               # lights made in toolanim (ritmo.core.lights)
+        # polygon models made in toolanim (ritmo.core.polymesh): {"name", "mesh": {points, faces}, "t", "r", "s",
+        # "color", "smooth"}; their transforms are nodes of the "models" helper rig (keyable)
+        self.models = []
+        # Maya evaluation settings: "parallel" (characters in parallel threads + incremental evaluation) or "dg"
+        # (one after the other, every node every time); cached playback keeps evaluated frames (filled in the
+        # background, played from memory)
+        self.eval_mode = "parallel"
+        self.cached_playback = True
         self.image_planes = []         # reference images on cameras (ritmo.ui.imageplane)
         self.camera_overrides = {} # camera name -> {Maya camera attribute: value} edited in toolanim
         self.grease = None         # grease pencil drawings (ritmo.ui.grease)
@@ -286,6 +316,8 @@ class Scene:
             inst.layer_curves.append({})
         inst.active = self.active_layer
         inst.stepped = getattr(self, "stepped_preview", False)
+        if getattr(inst.rig, "prog", None) is not None:
+            inst.rig.prog.incremental = (getattr(self, "eval_mode", "parallel") == "parallel")
         self.rigs.append(inst)
         anim_end = [k.t for c in inst.curves.values() for k in c.keys]
         if anim_end and len(self.rigs) == 1:
@@ -436,7 +468,7 @@ class Scene:
                     prog.prepare_partial()
             inst.apply(frame, pend, settle)
             return inst.apply_sculpt(inst.rig.snapshot(), frame)
-        if len(ris) > 1:
+        if len(ris) > 1 and self.eval_mode == "parallel":
             from concurrent.futures import ThreadPoolExecutor
             if not hasattr(self, "_pool"):
                 self._pool = ThreadPoolExecutor(max_workers=8)
@@ -465,7 +497,7 @@ class Scene:
                 res = self._solve_constraints(frame, out, res, use_pending, settle)
             for ri, sn in res.items():
                 out[ri] = sn
-                if whole and ri not in live:
+                if whole and ri not in live and (self.cached_playback or f == int(round(self.frame))):
                     self._rig_cache(self.rigs[ri])[f] = sn
                     for hook in self.snapshot_hooks:      # e.g. the viewport prepares GPU buffers while caching
                         try:
@@ -589,6 +621,190 @@ class Scene:
                 res[ri] = inst.apply_sculpt(inst.rig.snapshot(), frame)
                 res[ri]["constrained"] = over
         return res
+
+    # ------------------------------------------------------------- polygon models
+    def model_rig(self):
+        for r in self.rigs:
+            if getattr(r.rig, "is_model_rig", False):
+                return r
+        return None
+
+    def rebuild_model_rig(self):
+        """One transform node per model (keyable, moved with the manipulators); geometry lives in self.models."""
+        from .deformers import _xform_values
+        from .graph import Rig
+        old = self.model_rig()
+        if not self.models:
+            if old is not None:
+                self.rigs.remove(old)
+                self.invalidate()
+            return None
+        nodes = [{"name": "toolanim_models", "type": "transform", "values": _xform_values([0, 0, 0], [0, 0, 0], [1, 1, 1]),
+                  "attrs": {}, "shapes": []}]
+        for m in self.models:
+            attrs = {}
+            for a in ("translate", "rotate", "scale"):
+                for j, ax in enumerate("XYZ"):
+                    attrs[a + ax] = {"plug": a, "comp": j, "nice": "%s %s" % (a.capitalize(), ax),
+                                     "type": "angle" if a == "rotate" else "double"}
+            nodes.append({"name": m["name"], "type": "transform", "parent": "toolanim_models",
+                          "values": _xform_values(m["t"], m["r"], m["s"]), "attrs": attrs, "isControl": True,
+                          "shapes": []})
+
+        class ModelRig(Rig):
+            is_model_rig = True
+        rig = ModelRig()
+        rig.build({"format": "ritmo-rig", "version": 1, "name": "models", "nodes": nodes, "connections": []})
+        rig.path = None
+        inst = RigInstance(rig, "models")
+        inst.path = None
+        inst.layers_meta = self.layers
+        inst.layer_curves = [{} for _ in range(len(self.layers) + 1)]
+        if old is not None:
+            inst.layer_curves = [{cid: c for cid, c in lc.items() if cid in rig.channels} for lc in old.layer_curves]
+            inst.static.update({cid: v for cid, v in old.static.items() if cid in rig.channels})
+            self.rigs[self.rigs.index(old)] = inst
+        else:
+            self.rigs.append(inst)
+        while len(inst.layer_curves) < len(self.layers) + 1:
+            inst.layer_curves.append({})
+        inst.active = self.active_layer
+        self._cdeps_key = None
+        self.invalidate()
+        return inst
+
+    def add_model(self, kind, size=1.0, t=None, name=None, **params):
+        """Maya Create > Polygon Primitives (cube, sphere, cylinder, cone, plane, torus); size scales Maya's
+        default primitive. Returns the model's name."""
+        from . import polymesh as pm
+        if kind not in pm.PRIMITIVES:
+            raise ValueError("primitives: %s" % ", ".join(pm.PRIMITIVES))
+        mesh = pm.PRIMITIVES[kind](**params)
+        mesh.points *= float(size)
+        used = {m["name"] for m in self.models}
+        base = name or "p%s" % kind.capitalize()
+        k = 1
+        while "%s%d" % (base, k) in used:
+            k += 1
+        m = {"name": "%s%d" % (base, k), "kind": kind, "mesh": mesh.to_dict(), "t": list(t or [0.0, 0.0, 0.0]),
+             "r": [0.0, 0.0, 0.0], "s": [1.0, 1.0, 1.0], "color": [0.62, 0.62, 0.62], "smooth": 0, "rev": 0}
+        self.checkpoint()
+        self.models.append(m)
+        self.rebuild_model_rig()
+        return m["name"]
+
+    def model(self, name):
+        return next((m for m in self.models if m["name"] == name), None)
+
+    def set_model_mesh(self, name, mesh, checkpoint=True):
+        """Replace a model's geometry (a modelling operation): undoable."""
+        m = self.model(name)
+        if checkpoint:
+            self.checkpoint()
+        m["mesh"] = mesh.to_dict()
+        m["rev"] = m.get("rev", 0) + 1
+
+    def delete_model(self, name):
+        self.checkpoint()
+        self.models = [m for m in self.models if m["name"] != name]
+        self.rebuild_model_rig()
+
+    def export_models(self):
+        """Models for Maya (ritmo_maya.import_models): local points / faces, transform keys (degrees)."""
+        mr = self.model_rig()
+        out = []
+        for m in self.models:
+            e = {"name": m["name"], "points": m["mesh"]["points"], "faces": m["mesh"]["faces"],
+                 "smooth": int(m.get("smooth", 0)), "curves": {}, "static": {}}
+            for cid in (mr.rig.channels if mr is not None else []):
+                node, attr = cid.split(".", 1)
+                if node != m["name"]:
+                    continue
+                cv = mr.layer_curves[0].get(cid)
+                conv = (lambda v: math.degrees(v)) if attr.startswith("rotate") else (lambda v: v)
+                if cv is not None and cv.keys:
+                    e["curves"][attr] = [[k.t, conv(k.v), k.itype, k.otype] for k in cv.keys]
+                else:
+                    e["static"][attr] = conv(mr.channel_value(cid, self.frame))
+            out.append(e)
+        return out
+
+    # ------------------------------------------------------------- lights
+    def light_rig(self):
+        for r in self.rigs:
+            if getattr(r.rig, "is_light_rig", False):
+                return r
+        return None
+
+    def rebuild_light_rig(self):
+        from . import lights as lt
+        old = self.light_rig()
+        if not self.lights:
+            if old is not None:
+                self.rigs.remove(old)
+                self.invalidate()
+            return None
+        rig = lt.make_rig(self.lights)
+        inst = RigInstance(rig, "lights")
+        inst.path = None
+        inst.layers_meta = self.layers
+        inst.layer_curves = [{} for _ in range(len(self.layers) + 1)]
+        if old is not None:
+            inst.layer_curves = [{cid: c for cid, c in lc.items() if cid in rig.channels} for lc in old.layer_curves]
+            inst.static.update({cid: v for cid, v in old.static.items() if cid in rig.channels})
+            self.rigs[self.rigs.index(old)] = inst
+        else:
+            self.rigs.append(inst)
+        while len(inst.layer_curves) < len(self.layers) + 1:
+            inst.layer_curves.append({})
+        inst.active = self.active_layer
+        self._cdeps_key = None
+        self.invalidate()
+        return inst
+
+    def add_light(self, typ, t=None, r=None, name=None, params=None, icon=None):
+        """Maya Create > Lights: ambient / directional / point / spot. Returns its name (a node of the lights rig:
+        move / rotate it, key intensity, colour, cone...)."""
+        from . import lights as lt
+        if typ not in lt.TYPES:
+            raise ValueError("light types: %s" % ", ".join(lt.TYPES))
+        used = {L["name"] for L in self.lights}
+        base = name or {"ambient": "ambientLight", "directional": "directionalLight", "point": "pointLight",
+                        "spot": "spotLight"}[typ]
+        k = 1
+        while "%s%d" % (base, k) in used:
+            k += 1
+        L = {"name": "%s%d" % (base, k), "type": typ, "t": list(t if t is not None else [0.0, 0.0, 0.0]),
+             "r": list(r if r is not None else ([-45.0, 45.0, 0.0] if typ in ("directional", "spot") else [0.0, 0.0, 0.0])),
+             "s": [1.0, 1.0, 1.0], "params": dict(params or {}), "icon": float(icon or 10.0)}
+        self.checkpoint()
+        self.lights.append(L)
+        self.rebuild_light_rig()
+        return L["name"]
+
+    def delete_light(self, name):
+        self.checkpoint()
+        self.lights = [L for L in self.lights if L["name"] != name]
+        self.rebuild_light_rig()
+
+    def export_lights(self):
+        """Lights with their animation for Maya (ritmo_maya.import_lights); rotations in degrees."""
+        lr = self.light_rig()
+        out = []
+        for L in self.lights:
+            e = {"name": L["name"], "type": L["type"], "curves": {}, "static": {}}
+            for cid in (lr.rig.channels if lr is not None else []):
+                node, attr = cid.split(".", 1)
+                if node != L["name"]:
+                    continue
+                cv = lr.layer_curves[0].get(cid)
+                conv = (lambda v: math.degrees(v)) if attr.startswith("rotate") else (lambda v: v)
+                if cv is not None and cv.keys:
+                    e["curves"][attr] = [[k.t, conv(k.v), k.itype, k.otype] for k in cv.keys]
+                else:
+                    e["static"][attr] = conv(lr.channel_value(cid, self.frame))
+            out.append(e)
+        return out
 
     def rebuild_constraint_rig(self):
         from . import constraints as cn
@@ -767,12 +983,36 @@ class Scene:
         if f == frame and f in self.cache:
             return self.cache[f]
         snaps = self._assemble(frame)
-        if f == frame:
+        if f == frame and self.cached_playback:
+            self.cache[f] = snaps
+        elif f == frame:                          # no cached playback: only the frame on screen is kept
+            for k in [k for k in self.cache if k != f]:
+                del self.cache[k]
+            for r in self.rigs:
+                rc = self._rig_cache(r)
+                for k in [k for k in rc if k != f]:
+                    del rc[k]
             self.cache[f] = snaps
         return snaps
 
+    def set_evaluation(self, mode=None, cached=None):
+        """Maya: Evaluation mode (DG / Parallel) and Cached Playback (on / off)."""
+        if mode is not None:
+            if mode not in ("dg", "parallel"):
+                raise ValueError("evaluation mode: dg or parallel")
+            self.eval_mode = mode
+            for r in self.rigs:
+                prog = getattr(r.rig, "prog", None)
+                if prog is not None:
+                    prog.incremental = (mode == "parallel")
+        if cached is not None:
+            self.cached_playback = bool(cached)
+        self.invalidate(rigs=list(range(len(self.rigs))))
+
     def fill_cache(self, budget_s=0.006):
         """Evaluate un-cached frames for up to budget seconds. Returns True when complete."""
+        if not self.cached_playback:
+            return True
         t0 = time.perf_counter()
         order = list(range(self.frame, self.end + 1)) + list(range(self.start, self.frame))
         for f in order:
@@ -818,6 +1058,7 @@ class Scene:
         if self.constraints:
             rigs = self._with_constrained(rigs)
         for ri in rigs:
+            self.rigs[ri]._vals_memo = None
             c = self._rig_cache(self.rigs[ri])
             if frames is None:
                 c.clear()
@@ -857,6 +1098,8 @@ class Scene:
                 "shotLayers": copy.deepcopy(self.shot_layers),
                 "deformers": copy.deepcopy(self.deformers),
                 "constraints": copy.deepcopy(self.constraints),
+                "lights": copy.deepcopy(self.lights),
+                "models": copy.deepcopy(self.models),
                 "imagePlanes": copy.deepcopy(self.image_planes),
                 # clips never change once made: shared; agents / sources copied
                 "crowd": ({"sources": copy.deepcopy(self.crowd.get("sources", [])), "clips": list(self.crowd.get("clips", [])),
@@ -882,6 +1125,12 @@ class Scene:
             self.crowd = ({"sources": copy.deepcopy(st["sources"]), "clips": list(st["clips"]),
                            "agents": copy.deepcopy(st["agents"]), "seed": st.get("seed", 1),
                            "visible": st.get("visible", True)} if st else {})
+        if "models" in state and state["models"] != self.models:
+            self.models = copy.deepcopy(state["models"])
+            self._restore_model_rig = True
+        if "lights" in state and state["lights"] != self.lights:
+            self.lights = copy.deepcopy(state["lights"])
+            self._restore_light_rig = True
         if "constraints" in state and state["constraints"] != self.constraints:
             self.constraints = copy.deepcopy(state["constraints"])
             self._cdeps_key = None
@@ -902,6 +1151,12 @@ class Scene:
         if getattr(self, "_restore_constraint_rig", False):
             self._restore_constraint_rig = False
             self.rebuild_constraint_rig()
+        if getattr(self, "_restore_light_rig", False):
+            self._restore_light_rig = False
+            self.rebuild_light_rig()
+        if getattr(self, "_restore_model_rig", False):
+            self._restore_model_rig = False
+            self.rebuild_model_rig()
         for r, st in zip(self.rigs, state["rigs"]):
             lcs, static = st[0], st[1]
             if len(st) > 2 and self._fingerprint(r) == st[2]:
@@ -1432,8 +1687,9 @@ class Scene:
         if self.maya_reference:
             data["mayaReference"] = self.maya_reference
         for r in self.rigs:
-            if getattr(r.rig, "is_deformer_rig", False) or getattr(r.rig, "is_constraint_rig", False):
-                continue                              # saved with the deformers / constraints
+            if getattr(r.rig, "is_deformer_rig", False) or getattr(r.rig, "is_constraint_rig", False) \
+                    or getattr(r.rig, "is_light_rig", False) or getattr(r.rig, "is_model_rig", False):
+                continue                              # saved with the deformers / constraints / lights / models
             ref = self.maya_reference and r._import_state is not None
             if ref:      # only what changed since the Maya shot was read: the file stays small
                 orig_c, orig_s = r._import_state
@@ -1458,6 +1714,18 @@ class Scene:
         data["shotLayers"] = self.shot_layers
         data["deformers"] = self.deformers
         data["constraints"] = self.constraints
+        data["lights"] = self.lights
+        data["models"] = self.models
+        mr = self.model_rig()
+        if mr is not None:
+            data["modelAnim"] = {"curves": {k: c.to_dict() for k, c in mr.layer_curves[0].items()},
+                                 "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in mr.layer_curves[1:]],
+                                 "static": mr.static}
+        lr = self.light_rig()
+        if lr is not None:
+            data["lightAnim"] = {"curves": {k: c.to_dict() for k, c in lr.layer_curves[0].items()},
+                                 "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in lr.layer_curves[1:]],
+                                 "static": lr.static}
         if self.crowd:
             data["crowd"] = self.crowd
         if self.image_planes:
@@ -1559,6 +1827,8 @@ class Scene:
                 st["layers"] = self.shot_layers       # one dict: toggling a layer affects sets and rigs
         self.deformers = data.get("deformers", [])
         self.constraints = data.get("constraints", [])
+        self.lights = data.get("lights", [])
+        self.models = data.get("models", [])
         self.crowd = data.get("crowd") or {}
         self.image_planes = data.get("imagePlanes") or []
         self._cdeps_key = None
@@ -1632,6 +1902,24 @@ class Scene:
         self.path = path
         self.undo_stack.clear(); self.redo_stack.clear()
         self.invalidate()
+        if self.models:
+            mr_ = self.rebuild_model_rig()
+            ma = data.get("modelAnim") or {}
+            mr_.layer_curves = [{k: AnimCurve.from_dict(c) for k, c in ma.get("curves", {}).items()}] + \
+                [{k: AnimCurve.from_dict(c) for k, c in lc.items()} for lc in ma.get("layerCurves", [])]
+            while len(mr_.layer_curves) < len(self.layers) + 1:
+                mr_.layer_curves.append({})
+            mr_.static.update({k: v for k, v in ma.get("static", {}).items() if k in mr_.rig.channels})
+            self.invalidate()
+        if self.lights:
+            lr_ = self.rebuild_light_rig()
+            la = data.get("lightAnim") or {}
+            lr_.layer_curves = [{k: AnimCurve.from_dict(c) for k, c in la.get("curves", {}).items()}] + \
+                [{k: AnimCurve.from_dict(c) for k, c in lc.items()} for lc in la.get("layerCurves", [])]
+            while len(lr_.layer_curves) < len(self.layers) + 1:
+                lr_.layer_curves.append({})
+            lr_.static.update({k: v for k, v in la.get("static", {}).items() if k in lr_.rig.channels})
+            self.invalidate()
         if self.constraints:
             cr_ = self.rebuild_constraint_rig()
             ca = data.get("constraintAnim") or {}
@@ -1665,8 +1953,13 @@ class Scene:
             data["constraints"] = self.export_constraints()
         if self.crowd and self.crowd.get("agents"):
             data["crowd"] = self.export_crowd()
+        if self.lights:
+            data["lights"] = self.export_lights()
+        if self.models:
+            data["models"] = self.export_models()
         for r in self.rigs:
-            if getattr(r.rig, "is_deformer_rig", False) or getattr(r.rig, "is_constraint_rig", False):
+            if getattr(r.rig, "is_deformer_rig", False) or getattr(r.rig, "is_constraint_rig", False) \
+                    or getattr(r.rig, "is_light_rig", False) or getattr(r.rig, "is_model_rig", False):
                 continue
             chans = {cid: {"type": ch.kind} for cid, ch in r.rig.channels.items()}
             curves = {k: c.to_dict() for k, c in r.layer_curves[0].items() if c.keys}

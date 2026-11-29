@@ -310,6 +310,9 @@ class Viewport(QOpenGLWidget):
         self.bg_color = (0.27, 0.28, 0.30)
         self.silhouette = False        # comparison masks: meshes drawn flat white
         self.frustum_culling = True    # skip objects whose bounding box is outside the camera (Display menu)
+        self.use_all_lights = False    # Maya Lighting > Use All Lights (7): the scene's lights
+        from .modeling import ModelTools
+        self.model_tools = ModelTools(self)
         from .imageplane import ImagePlanes
         self.image_planes = ImagePlanes(self)
         from .crowd_draw import CrowdRenderer
@@ -363,6 +366,8 @@ class Viewport(QOpenGLWidget):
             self.crowd.pairs = {}; self.crowd.prog = None
         if hasattr(self, "image_planes"):
             self.image_planes.tex = {}; self.image_planes.order = []
+        if hasattr(self, "model_tools"):
+            self.model_tools.reset_gl()
         gl.glClearColor(*self.bg_color, 1.0)
         gl.glEnable(gl.GL_DEPTH_TEST)
         gl.glEnable(gl.GL_MULTISAMPLE)
@@ -972,7 +977,12 @@ class Viewport(QOpenGLWidget):
             mode = 4
         gl.glUniform1i(self._uloc(p, "pickMode"), mode)
         if self.lighting is not None:
-            gl.glUniform1i(self._uloc(p, "lit"), (2 if self.maya_lighting else 1) if (self.lit and mode == 0) else 0)
+            lit = (2 if self.maya_lighting else 1) if (self.lit and mode == 0) else 0
+            lights = self._scene_lights() if (mode == 0 and self.use_all_lights) else None
+            if lights:
+                lit = 3
+                self._bind_lights(p, lights)
+            gl.glUniform1i(self._uloc(p, "lit"), lit)
             gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain))
             gl.glUniform1f(self._uloc(p, "mayaLift"), 0.0)
             if mode == 0 and self.lit:
@@ -1018,6 +1028,46 @@ class Viewport(QOpenGLWidget):
             _rUniform4f(l_col, c[0], c[1], c[2], alpha)
             _rDrawElements(TRI, g["count"], UINT, None)
         _rBindVertexArray(0)
+
+    # ------------------------------------------------------------------ scene lights
+    def _scene_lights(self):
+        scene = self.app.scene
+        if not getattr(scene, "lights", None):
+            return None
+        lr = scene.light_rig()
+        if lr is None:
+            return None
+        snaps = self.snaps or []
+        ri = scene.rigs.index(lr)
+        if ri >= len(snaps) or snaps[ri] is None:
+            return None
+        from ..core import lights as lt
+        return lt.viewport_lights(scene.lights, snaps[ri])
+
+    def _bind_lights(self, p, lights):
+        u = self._uloc
+        gl.glUniform1i(u(p, "nLights"), len(lights))
+        sh = -1
+        for i, (typ, pos, d, col, c_out, c_in, shadows) in enumerate(lights):
+            gl.glUniform1i(u(p, "lightType[%d]" % i), int(typ))
+            gl.glUniform3f(u(p, "lightPos[%d]" % i), *pos)
+            gl.glUniform3f(u(p, "lightDir[%d]" % i), *d)
+            gl.glUniform3f(u(p, "lightCol[%d]" % i), *col)
+            gl.glUniform2f(u(p, "lightCone[%d]" % i), float(c_out), float(c_in))
+            if shadows and sh < 0:
+                sh = i
+        gl.glUniform1i(u(p, "shadowLight"), sh)
+
+    def _shadow_light_dir(self, center):
+        """Direction toward the first shadow-casting scene light (for the shadow map), or None."""
+        if not self.use_all_lights:
+            return None
+        for typ, pos, d, col, c_out, c_in, shadows in (self._scene_lights() or []):
+            if shadows:
+                v = -d if typ == 1 else (pos - center)
+                n = np.linalg.norm(v)
+                return v / n if n > 1e-9 else None
+        return None
 
     # ------------------------------------------------------------------ frustum culling
     def _cull(self, vis, snaps, vp, count=False):
@@ -1135,6 +1185,13 @@ class Viewport(QOpenGLWidget):
             center, radius, floor_y = self._scene_bounds(snaps)
             dfbo = target
             if self.shadows:
+                sd = self._shadow_light_dir(np.asarray(center, float))
+                if sd is not None:
+                    L.key_dir = sd                     # Use All Lights: shadows of the scene's light
+                elif not hasattr(L, "_key_dir0"):
+                    L._key_dir0 = L.key_dir.copy()
+                else:
+                    L.key_dir = L._key_dir0.copy()
                 L.fit_light(center, radius)
                 L.shadow_pass(lambda m, mode: self._draw_meshes(snaps, m, mode=mode), dfbo)
             if self.ssao:
@@ -1175,6 +1232,12 @@ class Viewport(QOpenGLWidget):
             elif cv == "side":
                 g[:, [0, 1]] = g[:, [1, 0]]
             self._draw_dyn(g, gl.GL_LINES, (1, 1, 1, 1), vertex_color=True)
+        if self.show_mesh and getattr(self.app.scene, "models", None):
+            if self.wire:
+                gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
+            self.model_tools.draw(vp)                   # polygon models made in toolanim
+            if self.wire:
+                gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
         if self.show_mesh and getattr(self.app.scene, "crowd", None):
             if self.wire:
                 gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
@@ -1407,11 +1470,15 @@ class Viewport(QOpenGLWidget):
             pts = []
             keys = set(scene.key_times(ri, self.app.channels_of(ri, name)))
             kp = []
+            uncached = self._trail_frames(ri) if not getattr(scene, "cached_playback", True) else None
             for f in range(scene.start, scene.end + 1):
-                s = scene.cache.get(f)
-                if s is None or ri >= len(s) or s[ri] is None:
+                s = scene.cache.get(f) if uncached is None else None
+                if uncached is not None:
+                    m = uncached.get(f, {}).get(name)
+                elif s is None or ri >= len(s) or s[ri] is None:
                     continue
-                m = s[ri]["ctrl"].get(name)
+                else:
+                    m = s[ri]["ctrl"].get(name)
                 if m is None:
                     continue
                 pts.append(m[3, :3])
@@ -1431,6 +1498,23 @@ class Viewport(QOpenGLWidget):
                     self._draw_dyn(np.array([d["p"]]), gl.GL_POINTS, (0.4, 0.9, 1.0, 1.0))
                 gl.glPointSize(1.0)
                 gl.glEnable(gl.GL_DEPTH_TEST)
+
+    def _trail_frames(self, ri, span=20):
+        """Without cached playback: control matrices of one character around the current frame, evaluated once
+        per animation change ({frame: {control: world}})."""
+        scene = self.app.scene
+        inst = scene.rigs[ri]
+        f0 = int(round(scene.frame))
+        key = (ri, inst._anim_sig() if hasattr(inst, "_anim_sig") else 0, max(scene.start, f0 - span), min(scene.end, f0 + span))
+        memo = self.__dict__.setdefault("_trail_memo", {})
+        if memo.get(ri, (None,))[0] != key:
+            out = {}
+            for f in range(key[2], key[3] + 1):
+                sn = scene._eval_rigs(f, [ri], False, True)[ri]
+                out[f] = {n: np.asarray(m, float).copy() for n, m in sn["ctrl"].items()}
+            scene._eval_rigs(scene.frame, [ri], True, True)       # the rig back on the frame on screen
+            memo[ri] = (key, out)
+        return memo[ri][1]
 
     # ------------------------------------------------------------------ editable motion trails
     def _trail_press(self, e):
@@ -1531,6 +1615,16 @@ class Viewport(QOpenGLWidget):
         """Returns (center, axes 3x3 rows, size) for the primary selection or None."""
         if self.tool == "select":
             return None
+        comp = getattr(self.app, "model_comp", None)
+        if comp and getattr(self.app, "model_mode", "object") != "object":
+            vs = self.model_tools.comp_vertices()
+            m = self.app.scene.model(comp["name"])
+            if not vs or m is None:
+                return None
+            M = self.model_tools.world(comp["name"], snaps)
+            P = (np.c_[np.asarray(m["mesh"]["points"], float)[vs], np.ones(len(vs))] @ M)[:, :3]
+            c = P.mean(0)
+            return c, np.identity(3), np.linalg.norm(self.cam.eye() - c) * 0.12 * self.manip_scale
         if self.set_sel is not None and not self.app.selection:
             g = self._set_mesh(*self.set_sel)
             if g is None:
@@ -1581,12 +1675,25 @@ class Viewport(QOpenGLWidget):
         axes[idx[a]] = E[idx[a]] @ Rax[b] @ Rax[c] @ JO @ A
         return mu.normalize_rows(axes)
 
+    # handle ids: 0-2 axes · 3 view ring · 4 trackball · 5-7 planes (normal x, y, z) · 8 centre (view plane / uniform)
+    PLANE_OF = {5: (1, 2), 6: (0, 2), 7: (0, 1)}
+
+    def _plane_square(self, gf, h):
+        """Maya move / scale plane handle: a small square between two axes."""
+        c, axes, size = gf
+        i, j = self.PLANE_OF[h]
+        a, b = axes[i] * size, axes[j] * size
+        lo, hi = 0.18, 0.40
+        return np.array([c + a * lo + b * lo, c + a * hi + b * lo, c + a * hi + b * hi, c + a * lo + b * hi])
+
     def _gizmo_geometry(self, gf):
         c, axes, size = gf
         segs = {}
         if self.tool in ("translate", "scale"):
             for i in range(3):
                 segs[i] = np.array([c, c + axes[i] * size])
+            for h in (5, 6, 7):
+                segs[h] = self._plane_square(gf, h)
         else:
             ts = np.linspace(0, 2 * math.pi, 97)
             for i in range(3):
@@ -1622,7 +1729,7 @@ class Viewport(QOpenGLWidget):
         active = self.drag.get("axis") if self.drag else None
         for i, pts in segs.items():
             hot = self.hover_axis == i or active == i
-            col = (1, 1, 0.2, 1) if hot else cols[i]
+            col = (1, 1, 0.2, 1) if hot else cols[i if i < 5 else i - 5]     # Maya: a plane square takes its normal's colour
             if self.tool == "rotate" and i < 3:
                 front = self._ring_front(pts, gf[0])
                 dim = tuple(x * 0.38 for x in col[:3]) + (1.0,)
@@ -1639,13 +1746,77 @@ class Viewport(QOpenGLWidget):
                 gl.glLineWidth(3.0 if hot else 2.0)
             else:
                 gl.glLineWidth(3.0)
+            if i in (5, 6, 7):                            # plane square: translucent fill + outline
+                gl.glEnable(gl.GL_BLEND); gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+                fill = (col[0], col[1], col[2], 0.55 if hot else 0.32)
+                self._draw_dyn(pts[[0, 1, 2, 0, 2, 3]], gl.GL_TRIANGLES, fill)
+                gl.glDisable(gl.GL_BLEND)
+                gl.glLineWidth(1.5)
+                self._draw_dyn(np.vstack([pts, pts[:1]]), gl.GL_LINE_STRIP, col)
+                continue
             self._draw_dyn(pts, gl.GL_LINE_STRIP, col)
+            if self.tool == "translate" and i < 3:      # Maya move: an arrow cone at the end of each axis
+                self._draw_dyn(self._cone(gf, i), gl.GL_TRIANGLES, col)
             if self.tool == "scale":          # Maya scale handles: little cubes at the axis ends
-                gl.glPointSize(9.0)
-                self._draw_dyn(pts[-1:], gl.GL_POINTS, col)
-                gl.glPointSize(1.0)
+                self._draw_dyn(self._cube(pts[-1], gf[2] * 0.06), gl.GL_TRIANGLES, col)
+        if self.tool in ("translate", "scale"):         # centre: view-plane move / uniform scale
+            hot = self.hover_axis == 8 or active == 8
+            ccol = (1, 1, 0.2, 1) if hot else ((0.45, 0.85, 1.0, 1) if self.tool == "translate" else (0.85, 0.85, 0.85, 1))
+            sq = self._center_square(gf)
+            gl.glLineWidth(2.0 if hot else 1.5)
+            self._draw_dyn(np.vstack([sq, sq[:1]]), gl.GL_LINE_STRIP, ccol)
+        if self.tool == "rotate" and self.drag and "rot" in self.drag and self.drag.get("axis", 9) < 4:
+            self._draw_rotate_slice(gf)
         gl.glLineWidth(1.0)
         gl.glEnable(gl.GL_DEPTH_TEST)
+
+    def _cone(self, gf, i):
+        c, axes, size = gf
+        ax = axes[i] / max(np.linalg.norm(axes[i]), 1e-9)
+        u = np.cross(ax, [0.0, 1.0, 0.0] if abs(ax[1]) < 0.9 else [1.0, 0.0, 0.0]); u /= np.linalg.norm(u)
+        v = np.cross(ax, u)
+        tip = c + ax * size * 1.18
+        base = c + ax * size * 0.96
+        r = size * 0.055
+        ts = np.linspace(0, 2 * math.pi, 13)
+        ring = base + r * (np.outer(np.cos(ts), u) + np.outer(np.sin(ts), v))
+        tris = []
+        for k in range(12):
+            tris += [tip, ring[k], ring[k + 1], base, ring[k + 1], ring[k]]
+        return np.array(tris)
+
+    def _cube(self, p, h):
+        o = np.array([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], float)
+        v = p + o * h
+        f = [(0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4), (2, 3, 7, 6), (1, 2, 6, 5), (0, 3, 7, 4)]
+        return np.array([v[q[k]] for q in f for k in (0, 1, 2, 0, 2, 3)])
+
+    def _center_square(self, gf):
+        """Screen-facing square at the manipulator centre (Maya: move in the view plane)."""
+        c, axes, size = gf
+        vinv = np.linalg.inv(self.cam.view())
+        r = vinv[0, :3] / np.linalg.norm(vinv[0, :3]) * size * 0.09
+        u = vinv[1, :3] / np.linalg.norm(vinv[1, :3]) * size * 0.09
+        return np.array([c - r - u, c + r - u, c + r + u, c - r + u])
+
+    def _draw_rotate_slice(self, gf):
+        """Maya rotate feedback: the swept angle as a translucent pie slice on the ring being dragged."""
+        d = self.drag
+        ang = d.get("last_ang")
+        p0 = d["rot"].get("p0")
+        if ang is None or p0 is None or abs(ang) < 1e-4:
+            return
+        c = gf[0]
+        ax = self._rot_axis(d["axis"], gf)
+        v0 = p0 - c
+        pts = [c]
+        for t in np.linspace(0.0, ang, 33):
+            pts.append(c + v0 @ mu.axis_angle_mat(ax, t)[:3, :3])
+        pts = np.array(pts)
+        tris = np.array([x for k in range(1, len(pts) - 1) for x in (pts[0], pts[k], pts[k + 1])])
+        gl.glEnable(gl.GL_BLEND); gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+        self._draw_dyn(tris, gl.GL_TRIANGLES, (1.0, 0.85, 0.3, 0.28))
+        gl.glDisable(gl.GL_BLEND)
 
     def _pick_axis(self, pos):
         gf = self.gizmo_frame()
@@ -1655,8 +1826,20 @@ class Viewport(QOpenGLWidget):
         m = np.array([pos.x(), pos.y()])
         geo = self._gizmo_geometry(gf)
         if self.tool != "rotate":
+            cs, okc = self.project(gf[0][None], vp)
+            sq, _ = self.project(self._center_square(gf), vp)
+            half = max(6.0, float(np.abs(sq - cs[0]).max()) + 3.0)
+            if okc[0] and np.abs(m - cs[0]).max() <= half:
+                return 8                                   # centre: view plane / uniform scale
+            for h in (5, 6, 7):                            # plane squares
+                sp, ok = self.project(geo[h], vp)
+                if ok.all() and _in_quad(m, sp):
+                    return h
             best, bd = None, 14.0
-            for i, pts in geo.items():
+            for i in range(3):
+                pts = geo[i]
+                if self.tool == "translate":
+                    pts = np.vstack([pts, gf[0] + (pts[-1] - gf[0]) * 1.18])   # the cone counts too
                 sp, ok = self.project(pts, vp)
                 if not ok.all():
                     continue
@@ -1717,6 +1900,7 @@ class Viewport(QOpenGLWidget):
         h = 1e-3
         a2 = self.project(np.array([p, p + tang * h]), vp)[0]
         sd = (a2[1] - a2[0]) / h                       # screen pixels per radian along the ring
+        st["p0"] = p
         st["tdir"] = sd / max(np.linalg.norm(sd), 1e-9)
         st["px_per_rad"] = float(np.linalg.norm(sd))
         st["a0"] = math.atan2(m[1] - cs[1], m[0] - cs[0])
@@ -1759,6 +1943,7 @@ class Viewport(QOpenGLWidget):
             ang = math.atan2(m[1] - cc[1], m[0] - cc[0]) - st["a0"]
             if np.dot(ax, self.cam.eye() - gf[0]) > 0:
                 ang = -ang
+        d["last_ang"] = ang
         return mu.axis_angle_mat(ax, ang)[:3, :3], ang
 
     # ------------------------------------------------------------------ picking
@@ -2371,6 +2556,12 @@ void main() {
         if self.drag:
             self._end_drag()
             return
+        if self.marquee and getattr(self.app, "model_comp", None) and getattr(self.app, "model_mode", "object") != "object":
+            a, b = self.marquee
+            self.marquee = None
+            self._select_components(a, b, e.modifiers())
+            self.update()
+            return
         if self.marquee:
             a, b = self.marquee
             self.marquee = None
@@ -2382,6 +2573,11 @@ void main() {
                 return
             if (b - a).manhattanLength() < 4:
                 hit = None if self.set_dressing else self.pick_curve(a)
+                if hit is None and getattr(self.app.scene, "models", None):
+                    mh = self.model_tools.ray_hit(a.x(), a.y())
+                    if mh is not None:                    # a polygon model: select its transform
+                        mr = self.app.scene.model_rig()
+                        hit = (self.app.scene.rigs.index(mr), mh[0])
                 if hit is None:
                     hit, pid = self.pick_mesh(a)
                 if hit and hit[0] == "set":
@@ -2401,6 +2597,15 @@ void main() {
                     sp, ok = self.project(m[3:4, :3])
                     if ok[0] and rect.contains(QtCore.QPointF(sp[0, 0], sp[0, 1])):
                         hits.append((ri, n.name))
+                mr = self.app.scene.model_rig() if getattr(self.app.scene, "models", None) else None
+                if mr is not None:                          # models whose centre is in the box
+                    mri = self.app.scene.rigs.index(mr)
+                    for m in self.app.scene.models:
+                        W = self.model_tools.world(m["name"])
+                        c3 = (np.c_[np.asarray(m["mesh"]["points"], float), np.ones(len(m["mesh"]["points"]))] @ W)[:, :3].mean(0)
+                        sp, ok = self.project(c3[None])
+                        if ok[0] and rect.contains(QtCore.QPointF(sp[0, 0], sp[0, 1])):
+                            hits.append((mri, m["name"]))
                 if self.select_visible:
                     # Rumba "select visible": also catch controls whose curve (not pivot) is in the box
                     allc = [(ri, n.name) for ri, n in self.pick_targets]
@@ -2585,6 +2790,26 @@ void main() {
                 sn["nrm"][mi] = N
         return out
 
+    # ------------------------------------------------------------------ component selection (F9 / F10 / F11)
+    def _select_components(self, a, b, mods):
+        app = self.app
+        comp = app.model_comp
+        kind = app.model_mode
+        if (b - a).manhattanLength() < 4:
+            hit = self.model_tools.pick_component(a.x(), a.y(), comp["name"], kind)
+            got = set() if hit is None else {hit}
+        else:
+            got = self.model_tools.components_in_rect(QtCore.QRectF(a, b).normalized(), comp["name"], kind)
+        items = set(comp.get("items", set()))
+        if mods & QtCore.Qt.ShiftModifier:
+            items ^= got                                 # Maya: Shift toggles
+        elif mods & QtCore.Qt.ControlModifier:
+            items -= got
+        else:
+            items = got
+        comp["items"] = items
+        app.status.showMessage("%d %s%s selected" % (len(items), kind, "" if len(items) == 1 else "s"), 2000)
+
     # ------------------------------------------------------------------ crowd edit (Crowd panel: Edit agents)
     def _ground_hit(self, x, y, height):
         """Point under the cursor on the horizontal plane y = height."""
@@ -2746,6 +2971,19 @@ void main() {
 
     # ------------------------------------------------------------------ manipulation
     def _begin_drag(self, axis, pos):
+        comp = getattr(self.app, "model_comp", None)
+        if comp and getattr(self.app, "model_mode", "object") != "object":
+            gf = self.gizmo_frame()
+            m = self.app.scene.model(comp["name"])
+            self.app.scene.checkpoint()
+            self.drag = {"axis": axis, "start": np.array([pos.x(), pos.y()]), "gf": gf, "comps": comp["name"],
+                         "verts": self.model_tools.comp_vertices(), "P0": np.asarray(m["mesh"]["points"], float).copy(),
+                         "M": self.model_tools.world(comp["name"])}
+            if self.tool == "rotate":
+                self.drag["rot"] = self._rotation_start(axis, pos, gf)
+            if self.tool == "translate":
+                self.drag["p0"] = self._move_point(axis, pos, gf)
+            return
         if self.set_sel is not None and not self.app.selection:
             gf = self.gizmo_frame()
             si, path = self.set_sel
@@ -2767,13 +3005,12 @@ void main() {
         si, path = d["set"]
         ov = {k: list(v) for k, v in d["ov0"].items()}
         if self.tool == "translate":
-            sp, _ = self.project(np.array([c, c + ax * size]))
-            sdir = sp[1] - sp[0]
-            L2 = float(np.dot(sdir, sdir))
-            if L2 < 1e-6:
+            if "p0" not in d:
+                d["p0"] = self._move_point(d["axis"], QtCore.QPointF(*d["start"]), d["gf"])
+            p1 = self._move_point(d["axis"], pos, d["gf"])
+            if d["p0"] is None or p1 is None:
                 return
-            t = float(np.dot(m - d["start"], sdir)) / L2 * size
-            ov["t"] = list(np.asarray(ov["t"], float) + ax * t)
+            ov["t"] = list(np.asarray(ov["t"], float) + (p1 - d["p0"]))
         else:
             D, _ang = self._rotation_delta(pos)
             R = euler_xyz(ov["r"]) @ D
@@ -2805,8 +3042,114 @@ void main() {
         self.drag = {"axis": axis, "start": np.array([pos.x(), pos.y()]), "gf": gf, "items": items}
         if self.tool == "rotate":
             self.drag["rot"] = self._rotation_start(axis, pos, gf)
+        if self.tool == "translate":
+            self.drag["p0"] = self._move_point(axis, pos, gf)
+            if len(items) <= 24:
+                for it in items:
+                    it["J"] = self._translate_jacobian(it)
+
+    def _mouse_ray(self, pos):
+        W, H = max(1, self.width()), max(1, self.height())
+        iVP = np.linalg.inv(self.view_proj())
+        nx, ny = pos.x() / W * 2 - 1, 1 - pos.y() / H * 2
+        a = np.array([nx, ny, -1.0, 1.0]) @ iVP; b = np.array([nx, ny, 1.0, 1.0]) @ iVP
+        a = a[:3] / a[3]; b = b[:3] / b[3]
+        d = b - a
+        return a, d / max(np.linalg.norm(d), 1e-12)
+
+    def _move_point(self, axis, pos, gf):
+        """World point the move handle follows: on the axis line (closest to the mouse ray), on the handle's plane
+        or on the view plane (Maya: the control stays under the cursor)."""
+        c, axes, size = gf
+        o, r = self._mouse_ray(pos)
+        if axis in (0, 1, 2):
+            u = axes[axis] / max(np.linalg.norm(axes[axis]), 1e-9)
+            w0 = c - o
+            b = float(np.dot(u, r)); dd = float(np.dot(u, w0)); e = float(np.dot(r, w0))
+            den = 1.0 - b * b
+            if den < 1e-6:                                  # axis pointing at the camera
+                return None
+            t = (b * e - dd) / den
+            return c + u * t
+        if axis in (5, 6, 7):
+            n = axes[axis - 5]
+        else:
+            n = self.cam.eye() - c
+        n = n / max(np.linalg.norm(n), 1e-9)
+        den = float(np.dot(n, r))
+        if abs(den) < 1e-6:
+            return None
+        t = float(np.dot(n, c - o)) / den
+        return o + r * t
+
+    def _translate_jacobian(self, it):
+        """World position change per unit of each translate channel, measured on the rig (pivots, offset
+        parents, controls that also drive their parent): moving by world delta dw is solving J @ dt = dw."""
+        scene = self.app.scene
+        inst = scene.rigs[it["ri"]]
+        node = it["node"]
+        keys = [k for k in ("tx", "ty", "tz") if k in it["chans"]]
+        if not keys:
+            return None
+        pend = {cid: v for (r_, cid), v in scene.pending.items() if r_ == it["ri"]}
+        base = {it["chans"][k]: it["vals"][k] for k in keys}
+
+        def pos(vals):
+            p_ = dict(pend); p_.update(vals)
+            inst.apply(scene.frame, p_, False)
+            W = node.out.get("worldMatrix")
+            return None if W is None else np.asarray(W, float)[3, :3]
+        p0 = pos(base)
+        if p0 is None:
+            return None
+        J = np.zeros((3, 3))
+        for j, k in enumerate(("tx", "ty", "tz")):
+            if k not in keys:
+                continue
+            v = dict(base); v[it["chans"][k]] = base[it["chans"][k]] + 1.0
+            p1 = pos(v)
+            if p1 is None:
+                return None
+            J[:, j] = p1 - p0
+        pos(base)
+        return J
+
+    def _drag_comps(self, pos):
+        """Move / rotate / scale the selected vertices (in the model's space, about the selection centre)."""
+        d = self.drag
+        c, axes, size = d["gf"]
+        M = d["M"]; iM = np.linalg.inv(M)
+        P0 = d["P0"]; vs = d["verts"]
+        W0 = (np.c_[P0[vs], np.ones(len(vs))] @ M)[:, :3]
+        if self.tool == "translate":
+            p1 = self._move_point(d["axis"], pos, d["gf"])
+            if p1 is None or d.get("p0") is None:
+                return
+            W1 = W0 + (p1 - d["p0"])
+        elif self.tool == "rotate":
+            D, _ang = self._rotation_delta(pos)
+            W1 = (W0 - c) @ D + c
+        else:
+            m = np.array([pos.x(), pos.y()])
+            f = max(0.01, 1.0 + float(m[0] - d["start"][0]) / 120.0)
+            k = np.ones(3)
+            if d["axis"] in (0, 1, 2):
+                k[d["axis"]] = f
+            elif d["axis"] in (5, 6, 7):
+                k[list(self.PLANE_OF[d["axis"]])] = f
+            else:
+                k[:] = f
+            W1 = (W0 - c) * k + c
+        P = P0.copy()
+        P[vs] = (np.c_[W1, np.ones(len(vs))] @ iM)[:, :3]
+        mdl = self.app.scene.model(d["comps"])
+        mdl["mesh"] = {"points": P.tolist(), "faces": mdl["mesh"]["faces"]}
+        mdl["rev"] = mdl.get("rev", 0) + 1
+        self.update()
 
     def _update_drag(self, pos):
+        if "comps" in self.drag:
+            return self._drag_comps(pos)
         if "set" in self.drag:
             return self._drag_set(pos)
         d = self.drag
@@ -2820,24 +3163,41 @@ void main() {
             L2 = float(np.dot(sdir, sdir))
             if L2 < 1e-6:
                 return
-            f = max(0.01, 1.0 + float(np.dot(m - d["start"], sdir)) / L2)
-            k = ("sx", "sy", "sz")[d["axis"]]
+            if d["axis"] == 8:                               # centre: uniform (Maya: drag right grows)
+                f = max(0.01, 1.0 + float(m[0] - d["start"][0]) / 120.0)
+                ks = ("sx", "sy", "sz")
+            elif d["axis"] in (5, 6, 7):
+                f = max(0.01, 1.0 + float(m[0] - d["start"][0]) / 120.0)
+                ks = tuple(("sx", "sy", "sz")[i] for i in self.PLANE_OF[d["axis"]])
+            else:
+                f = max(0.01, 1.0 + float(np.dot(m - d["start"], sdir)) / L2)
+                ks = (("sx", "sy", "sz")[d["axis"]],)
             for it in d["items"]:
-                if k in it["chans"]:
-                    scene.set_value(it["ri"], it["chans"][k], it["vals"][k] * f)
+                for k in ks:
+                    if k in it["chans"]:
+                        scene.set_value(it["ri"], it["chans"][k], it["vals"][k] * f)
             self.poseEdited.emit(False)
             self.update()
             return
         if self.tool == "translate":
-            sp, _ = self.project(np.array([c, c + ax * size]))
-            sdir = sp[1] - sp[0]
-            L2 = float(np.dot(sdir, sdir))
-            if L2 < 1e-6:
-                return
-            t = float(np.dot(m - d["start"], sdir)) / L2 * size
-            dw = ax * t
+            p1 = self._move_point(d["axis"], pos, d["gf"]) if d.get("p0") is not None else None
+            if p1 is not None:
+                dw = p1 - d["p0"]
+            else:                                           # fall back to the screen projection of the axis
+                sp, _ = self.project(np.array([c, c + ax * size]))
+                sdir = sp[1] - sp[0]
+                L2 = float(np.dot(sdir, sdir))
+                if L2 < 1e-6:
+                    return
+                dw = ax * (float(np.dot(m - d["start"], sdir)) / L2 * size)
             for it in d["items"]:
-                dl = dw @ mu.inv(np.pad(it["A"], ((0, 1), (0, 1))) + np.diag([0, 0, 0, 1]))[:3, :3]
+                J = it.get("J")
+                if J is not None and np.linalg.matrix_rank(J, 1e-9) > 0:
+                    cols = [j for j, k in enumerate(("tx", "ty", "tz")) if k in it["chans"]]
+                    sol = np.linalg.lstsq(J[:, cols], dw, rcond=None)[0]
+                    dl = np.zeros(3); dl[cols] = sol
+                else:
+                    dl = dw @ mu.inv(np.pad(it["A"], ((0, 1), (0, 1))) + np.diag([0, 0, 0, 1]))[:3, :3]
                 for i, k in enumerate(("tx", "ty", "tz")):
                     if k in it["chans"]:
                         scene.set_value(it["ri"], it["chans"][k], it["vals"][k] + dl[i])
@@ -2868,6 +3228,10 @@ void main() {
         self.update()
 
     def _end_drag(self):
+        if self.drag is not None and "comps" in self.drag:
+            self.drag = None
+            self.update()
+            return
         was_set = self.drag is not None and "set" in self.drag
         self.drag = None
         if was_set:
@@ -2875,6 +3239,15 @@ void main() {
             return
         self.poseEdited.emit(True)
         self.update()
+
+
+def _in_quad(p, q):
+    """Point inside a convex screen quad (either winding)."""
+    s = []
+    for k in range(4):
+        a, b = q[k], q[(k + 1) % 4]
+        s.append((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]))
+    return all(x >= 0 for x in s) or all(x <= 0 for x in s)
 
 
 def _seg_dist(p, a, b):

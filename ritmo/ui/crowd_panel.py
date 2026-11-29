@@ -144,7 +144,8 @@ class CrowdPanel(QtWidgets.QWidget):
         for ri in ris:
             inst = s.rigs[ri]
             path = getattr(inst.rig, "path", None)
-            if not path or getattr(inst.rig, "is_deformer_rig", False) or getattr(inst.rig, "is_constraint_rig", False):
+            if not path or getattr(inst.rig, "is_deformer_rig", False) or getattr(inst.rig, "is_constraint_rig", False) or \
+                    getattr(inst.rig, "is_light_rig", False) or getattr(inst.rig, "is_model_rig", False):
                 continue
             s.checkpoint()
             cr.add_source(s, path, inst.namespace.split(":")[-1], getattr(inst, "source", None))

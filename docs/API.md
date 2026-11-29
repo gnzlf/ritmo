@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.10.1). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.11.0). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -393,6 +393,16 @@ Make a deformer like Maya's Deform menu: bend, twist, flare, sine, squash, wave 
 deltaMush. targets: ["rig:mesh", ...] (or just "mesh"); None = the selected geometry, else every mesh of the selected
 characters. Returns the name of its handle control ("deformers:bend1"): animate it with set_attr / set_key.
 
+### `ta.create_light(type='directional', position=None, rotation=None, intensity=1.0, color=(1.0, 1.0, 1.0))`
+
+Maya Create > Lights: "ambient", "directional", "point" or "spot" (shines down its -Z). Returns
+"lights:NAME": move / key it with set_attr / set_key (intensity, colorR/G/B, coneAngle, emitShadows...).
+
+### `ta.create_polygon(kind='cube', size=1.0, position=None, **params)`
+
+Maya Create > Polygon Primitives: "cube", "sphere", "cylinder", "cone", "plane", "torus" (Maya default
+proportions times size; params such as sx / sa / sh subdivide). Returns "models:NAME".
+
 ### `ta.deformers()`
 
 Deformers made in toolanim: [{'name', 'type', 'targets'}].
@@ -401,6 +411,16 @@ Deformers made in toolanim: [{'name', 'type', 'targets'}].
 
 Delete a deformer made in toolanim (its handle name, e.g. 'deformers:bend1').
 
+### `ta.delete_light(name)`
+
+Remove a light.
+
+### `ta.edit_mesh(model, operation, components=None, **options)`
+
+Modelling on a model: operation = "extrude" (faces, offset=), "inset" (faces, amount=), "bevel" (edges as
+(a, b), width=), "loop" (an edge), "delete" (faces), "mirror" (axis=), "smooth" (levels=), "merge" (tol=).
+Returns the number of faces.
+
 ### `ta.euler_filter(targets=None)`
 
 Fix rotation flips (±180°/360° jumps) on the keys of the controls.
@@ -408,6 +428,10 @@ Fix rotation flips (±180°/360° jumps) on the keys of the controls.
 ### `ta.insert_time(frames=1, at=None)`
 
 Insert (positive) or remove (negative) frames at a frame, shifting every later key of every rig.
+
+### `ta.lights()`
+
+Lights in the scene: [{"name", "type"}].
 
 ### `ta.mirror(targets=None, mode='mirror')`
 
@@ -550,6 +574,10 @@ Active manipulator: select, translate, rotate, scale or sculpt (Q W E R).
 ### `ta.show_panel(name, visible=True)`
 
 Show / hide a panel: 'Outliner', 'Channel Box', 'Attribute Editor', 'Graph Editor', 'Pose Library'...
+
+### `ta.use_all_lights(on=True)`
+
+Maya Lighting > Use All Lights (7): shade with the scene's lights (and their shadows).
 
 
 ## Undo

@@ -1,5 +1,5 @@
 """toolanim — open source animation for Maya rigs (Python package: ritmo)."""
-__version__ = "0.10.2"
+__version__ = "0.11.0"
 APP_NAME = "toolanim"                # name shown to users, exe, installer and install folder
 EXE_NAME = APP_NAME + ".exe"
 SCENE_EXT = ".toolanim"              # scenes; older .ritmo scenes still open

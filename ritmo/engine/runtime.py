@@ -308,7 +308,7 @@ class RigProgram:
         if not hasattr(self, "_watch_idx"):              # still compiling / settling the rest pose
             self._run_full(settle)
             return
-        if not getattr(self, "partial", False) or full:
+        if not getattr(self, "partial", False) or full or not getattr(self, "incremental", True):
             self._run_full(settle)
             self._last_in = self.V[self._watch_idx].copy()
             self._last_settled = settle

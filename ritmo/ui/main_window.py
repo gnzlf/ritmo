@@ -4,6 +4,8 @@ import sys
 import threading
 import time
 
+import numpy as np
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.scene import Scene
@@ -132,6 +134,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_menus()
         self.status = self.statusBar()      # Maya's help line
         mayalayout.dock_setup(self)
+        _st = QtCore.QSettings(*mayalayout.SETTINGS)
+        self.scene.set_evaluation(str(_st.value("eval/mode", "parallel")),
+                                  str(_st.value("eval/cached", True)).lower() not in ("false", "0"))
+        self._sync_eval_ui()
         _lay = QtCore.QSettings(*mayalayout.SETTINGS).value("panes/layout", "single")
         if _lay and _lay != "single" and os.environ.get("RITMO_DEFAULT_LAYOUT") != "1":
             QtCore.QTimer.singleShot(0, lambda: self.panes.set_layout(str(_lay)))
@@ -224,7 +230,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(f, "Import Audio (WAV)…", self.import_audio)
         act(f, "Remove Audio", self.remove_audio)
         f.addSeparator()
-        act(f, "Export Animation to Maya…", self.export_anim, "Ctrl+E")
+        act(f, "Export Animation to Maya…", self._ctrl_e, "Ctrl+E")
         act(f, "Playblast…", self.playblast_dialog, "Ctrl+Shift+B")
         f.addSeparator()
         act(f, "Exit", self.close, "Ctrl+Q")
@@ -239,6 +245,15 @@ class MainWindow(QtWidgets.QMainWindow):
         act(e, "Paste Pose", self.paste_pose, "Ctrl+V")
         act(e, "Reset Selected to Rest Pose", self.reset_selected, "Ctrl+R")
 
+        cr = mb.addMenu("C&reate")                    # Maya: Create, between Edit and Select
+        self.create_menu = cr
+        pp = cr.addMenu("Polygon Primitives")
+        for kind in ("sphere", "cube", "cylinder", "cone", "plane", "torus"):
+            act(pp, kind.capitalize(), lambda k=kind: self.create_model(k))
+        lm = cr.addMenu("Lights")
+        for typ, label in (("ambient", "Ambient Light"), ("directional", "Directional Light"),
+                           ("point", "Point Light"), ("spot", "Spot Light")):
+            act(lm, label, lambda t=typ: self.create_light(t))
         se = mb.addMenu("&Select")
         act(se, "All Controls", self.select_all, "Ctrl+Shift+A")
         act(se, "Controls of the Selected Characters", self.select_character_controls)
@@ -275,7 +290,9 @@ class MainWindow(QtWidgets.QMainWindow):
         act(v, "Wireframe", lambda: self.display_mode("wire"), "4", vp_ctx)
         act(v, "Smooth Shaded", lambda: self.display_mode("shaded"), "5", vp_ctx)
         act(v, "Smooth Shaded + Textured", lambda: self.display_mode("textured"), "6", vp_ctx)
-        act(v, "Use Lights (on / off)", lambda: self.vpanel.acts["lit"].toggle(), "7", vp_ctx)
+        act(v, "Use All Lights (scene lights, Maya 7)", lambda: self.set_use_all_lights(not self.viewport.use_all_lights), "7", vp_ctx)
+        act(v, "Use Default Lighting", lambda: self.set_use_all_lights(False))
+        act(v, "Lighting on / off", lambda: self.vpanel.acts["lit"].toggle())
         act(v, "Cycle Background (Maya Alt+B)", self.viewport.cycle_background, "Alt+B", vp_ctx)
         self.cull_act = QtGui.QAction("Frustum Culling (skip what the camera does not see)", self, checkable=True)
         _cv = QtCore.QSettings("toolanim", "toolanim").value("viewport/frustumCulling", True)
@@ -350,6 +367,18 @@ class MainWindow(QtWidgets.QMainWindow):
         act(k, "Bake Active Layer into Base", lambda: self.layers_panel.merge("bake"))
 
         n = mb.addMenu("&Playback")
+        em = n.addMenu("Evaluation Mode (Maya)")
+        grp = QtGui.QActionGroup(self)
+        self.eval_acts = {}
+        for key, label in (("parallel", "Parallel (characters in parallel, incremental)"), ("dg", "DG (serial, every node)")):
+            a = QtGui.QAction(label, self, checkable=True)
+            a.triggered.connect(lambda _=False, k=key: self.set_evaluation(mode=k))
+            grp.addAction(a); em.addAction(a)
+            self.eval_acts[key] = a
+        self.cache_act = QtGui.QAction("Cached Playback", self, checkable=True)
+        self.cache_act.triggered.connect(lambda on: self.set_evaluation(cached=on))
+        n.addAction(self.cache_act)
+        n.addSeparator()
         act(n, "Play / Stop", self.toggle_play, "Space")
         act(n, "Play / Stop (Maya)", self.toggle_play, "Alt+V")
         act(n, "Go to Start (Maya)", lambda: self.goto(self.scene.start), "Alt+Shift+V")
@@ -394,6 +423,27 @@ class MainWindow(QtWidgets.QMainWindow):
         act(cm, "Edit Agents (select / move / turn)", lambda: (self.toggle_dock("Crowd", True), self.crowd_panel.edit_b.setChecked(True)))
         act(cm, "Scatter", lambda: (self.toggle_dock("Crowd", True), self.crowd_panel.scatter()))
         act(cm, "Show / Hide Crowd", lambda: self.crowd_panel.toggle_visible())
+
+        msh = mb.addMenu("&Mesh")                     # Maya Modeling: Mesh / Edit Mesh
+        act(msh, "Mirror X", lambda: self.mesh_op("mirror", axis=0))
+        act(msh, "Mirror Y", lambda: self.mesh_op("mirror", axis=1))
+        act(msh, "Mirror Z", lambda: self.mesh_op("mirror", axis=2))
+        act(msh, "Smooth (subdivide)", lambda: self.mesh_op("smooth"))
+        act(msh, "Smooth Mesh Preview on (Maya 3)", lambda: self.smooth_preview(1), "3", vp_ctx)
+        act(msh, "Smooth Mesh Preview off (Maya 1)", lambda: self.smooth_preview(0), "1", vp_ctx)
+        em = mb.addMenu("Edit &Mesh")
+        act(em, "Extrude (Ctrl+E on faces)", lambda: self.mesh_op("extrude"))
+        act(em, "Inset (Extrude with offset)", lambda: self.mesh_op("inset"))
+        act(em, "Bevel (Ctrl+B on edges)", lambda: self.mesh_op("bevel"), "Ctrl+B")
+        act(em, "Insert Edge Loop (on the selected edge)", lambda: self.mesh_op("loop"))
+        act(em, "Delete Faces (Delete)", lambda: self.mesh_op("delete") if self.model_mode == "face" else None,
+            "Delete", vp_ctx)
+        act(em, "Merge Vertices", lambda: self.mesh_op("merge"))
+        em.addSeparator()
+        act(em, "Object Mode (F8)", lambda: self.set_model_mode("object"), "F8")
+        act(em, "Vertex (F9)", lambda: self.set_model_mode("vertex"), "F9")
+        act(em, "Edge (F10)", lambda: self.set_model_mode("edge"), "F10")
+        act(em, "Face (F11)", lambda: self.set_model_mode("face"), "F11")
 
         self.constrain_menu = mb.addMenu("&Constrain")
         for typ, label in (("parent", "Parent"), ("point", "Point"), ("orient", "Orient"), ("scale", "Scale")):
@@ -492,12 +542,18 @@ class MainWindow(QtWidgets.QMainWindow):
             self.attr_editor.refresh_values()
         self.viewport.update()
         self.timeline.update()
-        if hasattr(self, "dopesheet"):
-            self.dopesheet.update()
         if final:
+            if hasattr(self, "dopesheet"):
+                self.dopesheet.update()
             self.graph.refresh()
         else:
-            self.graph.canvas.update()
+            # while dragging, the editors follow at ~10 Hz: the viewport gets the time (Maya does the same)
+            now = time.perf_counter()
+            if now - getattr(self, "_last_editor_paint", 0.0) > 0.1:
+                self._last_editor_paint = now
+                self.graph.canvas.update()
+                if hasattr(self, "dopesheet"):
+                    self.dopesheet.update()
 
     def _on_invalidate(self):
         if not self.playing and not self.cache_timer.isActive():
@@ -661,7 +717,8 @@ class MainWindow(QtWidgets.QMainWindow):
     # ----------------------------------------------------------------- constraints (Constrain menu)
     def _helper_rig(self, ri):
         r = self.scene.rigs[ri].rig
-        return getattr(r, "is_deformer_rig", False) or getattr(r, "is_constraint_rig", False)
+        return getattr(r, "is_deformer_rig", False) or getattr(r, "is_constraint_rig", False) or \
+            getattr(r, "is_light_rig", False) or getattr(r, "is_model_rig", False)
 
     def create_constraint(self, typ):
         """Maya order: select the target(s), then the control to constrain last."""
@@ -1164,6 +1221,165 @@ class MainWindow(QtWidgets.QMainWindow):
                 out.append((ri, cid, c))
         return out
 
+    # ----------------------------------------------------------------- polygon modelling (Create / Mesh / Edit Mesh)
+    model_mode = "object"
+    model_comp = None
+
+    def create_model(self, kind):
+        vp = self.viewport
+        c = np.asarray(vp.cam.target if getattr(vp.cam, "target", None) is not None else (0, 0, 0), float)
+        size = max(0.1, float(getattr(vp.cam, "dist", 10.0)) * 0.12)
+        name = self.scene.add_model(kind, size=size, t=[float(c[0]), float(c[1]), float(c[2])])
+        self._chan_cache = {}
+        self.viewport.rebuild(); self.outliner.rebuild()
+        mr = self.scene.model_rig()
+        self.set_model_mode("object")
+        self.set_selection([(self.scene.rigs.index(mr), name)])
+        self.status.showMessage("%s: W / E / R move it; F9 / F10 / F11 vertices / edges / faces" % name, 5000)
+        return name
+
+    def _model_target(self):
+        mr = self.scene.model_rig()
+        if mr is None:
+            return None
+        ri = self.scene.rigs.index(mr)
+        names = [n for r, n in self.selection if r == ri]
+        if names:
+            return names[-1]
+        return (self.model_comp or {}).get("name")
+
+    def set_model_mode(self, mode):
+        """Maya F8 object / F9 vertex / F10 edge / F11 face on the selected model."""
+        if mode == "object":
+            target = (self.model_comp or {}).get("name")
+            self.model_mode = "object"
+            self.model_comp = None
+            if target and self.scene.model(target) is not None:
+                mr = self.scene.model_rig()
+                self.set_selection([(self.scene.rigs.index(mr), target)])
+            self.viewport.update()
+            return
+        name = self._model_target()
+        if name is None:
+            self.status.showMessage("Select a polygon model first (Create > Polygon Primitives)", 4000)
+            return
+        if self.model_comp is None or self.model_comp.get("name") != name or self.model_mode != mode:
+            self.model_comp = {"name": name, "items": set()}
+        self.model_mode = mode
+        self.selection = []
+        self.refresh_panels()
+        self.status.showMessage("%s mode on %s: click / box select (Shift toggles), W / E / R move them" % (mode.capitalize(), name), 4000)
+        self.viewport.update()
+
+    def mesh_op(self, op, **kw):
+        """Edit Mesh / Mesh operations on the selected model or its selected components."""
+        from ..core import polymesh as pm
+        name = (self.model_comp or {}).get("name") if self.model_mode != "object" else self._model_target()
+        name = name or self._model_target()
+        m = self.scene.model(name) if name else None
+        if m is None:
+            self.status.showMessage("Select a polygon model (or its faces / edges)", 4000)
+            return
+        mesh = pm.PolyMesh.from_dict(m["mesh"])
+        items = set((self.model_comp or {}).get("items", set())) if self.model_mode != "object" else set()
+        new_sel = None
+        if op in ("extrude", "inset", "delete") and (self.model_mode != "face" or not items):
+            self.status.showMessage("Select faces first (F11)", 3000); return
+        if op in ("bevel", "loop") and (self.model_mode != "edge" or not items):
+            self.status.showMessage("Select edges first (F10)", 3000); return
+        if op == "extrude":
+            mesh, new_sel = pm.extrude(mesh, items, 0.0)            # Maya: then drag the manipulator
+            self.set_tool("translate")
+        elif op == "inset":
+            mesh, new_sel = pm.inset(mesh, items, 0.2)
+        elif op == "delete":
+            mesh = pm.delete_faces(mesh, items); new_sel = set()
+        elif op == "bevel":
+            mesh = pm.bevel(mesh, sorted(items), kw.get("width", 0.08 * float(np.ptp(mesh.points, axis=0).max())))
+            new_sel = set()
+        elif op == "loop":
+            for e in sorted(items)[:1]:
+                mesh = pm.insert_edge_loop(mesh, e, 0.5)
+            new_sel = set()
+        elif op == "merge":
+            mesh = pm.merge_vertices(mesh, kw.get("tol", 1e-3 * float(np.ptp(mesh.points, axis=0).max())))
+            new_sel = set()
+        elif op == "mirror":
+            mesh = pm.mirror(mesh, kw.get("axis", 0), tol=1e-3 * float(np.ptp(mesh.points, axis=0).max()))
+            new_sel = set()
+        elif op == "smooth":
+            mesh = pm.smooth(mesh, 1); new_sel = set()
+        self.scene.set_model_mesh(name, mesh)
+        if self.model_comp is not None and new_sel is not None:
+            self.model_comp["items"] = set(new_sel)
+        self.viewport.update()
+        self.status.showMessage("%s: %s (%d faces)" % (name, op, len(mesh.faces)), 3000)
+
+    def smooth_preview(self, level):
+        """Maya 3 / 1: smooth mesh preview of the selected models (display only, exported as Maya's)."""
+        mr = self.scene.model_rig()
+        if mr is None:
+            return
+        ri = self.scene.rigs.index(mr)
+        names = [n for r, n in self.selection if r == ri] or ([self.model_comp["name"]] if self.model_comp else [])
+        for n in names:
+            m = self.scene.model(n)
+            if m is not None:
+                m["smooth"] = int(level) * 2 if level else 0
+        self.viewport.update()
+
+    def _ctrl_e(self):
+        """Ctrl+E: Extrude on selected faces (Maya), else Export Animation."""
+        if self.model_mode == "face" and (self.model_comp or {}).get("items"):
+            self.mesh_op("extrude")
+        else:
+            self.export_anim()
+
+    # ----------------------------------------------------------------- lights (Create > Lights)
+    def create_light(self, typ):
+        vp = self.viewport
+        c = np.asarray(vp.cam.target if getattr(vp.cam, "target", None) is not None else (0, 0, 0), float)
+        d = float(getattr(vp.cam, "dist", 100.0))
+        t = c + np.array([0.0, d * 0.35, d * 0.2]) if typ != "ambient" else c + np.array([0.0, d * 0.25, 0.0])
+        name = self.scene.add_light(typ, t=t.tolist(), icon=max(1.0, d * 0.04))
+        self._chan_cache = {}
+        self.viewport.rebuild(); self.outliner.rebuild()
+        self.set_use_all_lights(True)
+        lr = self.scene.light_rig()
+        self.set_selection([(self.scene.rigs.index(lr), name)])
+        self.status.showMessage("%s: move / rotate it, intensity and colour in the Channel Box (7: Use All Lights)" % name, 5000)
+        return name
+
+    def set_use_all_lights(self, on):
+        for v in getattr(self, "all_viewports", [self.viewport]):
+            v.use_all_lights = bool(on)
+        self.viewport.update()
+
+    def set_evaluation(self, mode=None, cached=None):
+        """Maya Evaluation mode (DG / Parallel) and Cached Playback, remembered between sessions."""
+        from . import mayalayout
+        self.scene.set_evaluation(mode, cached)
+        st = QtCore.QSettings(*mayalayout.SETTINGS)
+        st.setValue("eval/mode", self.scene.eval_mode); st.setValue("eval/cached", self.scene.cached_playback)
+        self._sync_eval_ui()
+        if self.scene.cached_playback:
+            self._on_invalidate()
+        self.timeline.update()
+        self.status.showMessage("Evaluation: %s, cached playback %s" % (
+            "Parallel" if self.scene.eval_mode == "parallel" else "DG", "on" if self.scene.cached_playback else "off"), 4000)
+
+    def _sync_eval_ui(self):
+        for k, a in getattr(self, "eval_acts", {}).items():
+            a.setChecked(self.scene.eval_mode == k)
+        if hasattr(self, "cache_act"):
+            self.cache_act.setChecked(self.scene.cached_playback)
+        b = getattr(self, "eval_combo", None)
+        if b is not None:
+            b.blockSignals(True); b.setCurrentIndex(0 if self.scene.eval_mode == "parallel" else 1); b.blockSignals(False)
+        c = getattr(self, "cache_btn", None)
+        if c is not None:
+            c.blockSignals(True); c.setChecked(self.scene.cached_playback); c.blockSignals(False)
+
     def set_stepped_preview(self, on):
         self.scene.set_stepped_preview(on)
         if self.stepped_act.isChecked() != bool(on):
@@ -1396,6 +1612,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _after_load(self):
         self._chan_cache = {}
         self.selection = []
+        if hasattr(self, "eval_combo"):              # a new scene keeps the Maya evaluation settings
+            self.scene.set_evaluation("parallel" if self.eval_combo.currentIndex() == 0 else "dg",
+                                      self.cache_btn.isChecked())
         self.crowd_sel = []
         if hasattr(self, "crowd_panel"):
             self.crowd_panel.refresh()

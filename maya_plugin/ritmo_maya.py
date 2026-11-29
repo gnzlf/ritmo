@@ -826,6 +826,12 @@ def import_animation(path=None, namespace=None):
     made = import_deformers(data.get("deformers") or [], namespace)
     import_display_layers(data.get("displayLayers") or {}, namespace)
     cons = import_constraints(data.get("constraints") or [], namespace)
+    lts = import_lights(data.get("lights") or [])
+    mds = import_models(data.get("models") or [])
+    if mds:
+        print("toolanim: models: %s" % ", ".join(mds))
+    if lts:
+        print("toolanim: lights: %s" % ", ".join(lts))
     if data.get("crowd"):
         import_crowd(data["crowd"])
     if cons:
@@ -833,6 +839,60 @@ def import_animation(path=None, namespace=None):
     print("toolanim: applied %d curves%s%s" % (count, (", missing: %s" % missing[:10]) if missing else "",
                                                 (", deformers: %s" % ", ".join(made)) if made else ""))
     return count
+
+
+# ----------------------------------------------------------------------------- polygon models made in toolanim
+def import_models(defs):
+    """Polygon meshes modelled in toolanim (OpenMaya MFnMesh) with their keyed transform."""
+    made = []
+    TR = [a + x for a in ("translate", "rotate", "scale") for x in "XYZ"]
+    for e in defs:
+        pts = [om.MPoint(*p) for p in e["points"]]
+        counts = [len(f) for f in e["faces"]]
+        conn = [v for f in e["faces"] for v in f]
+        fn = om.MFnMesh()
+        mobj = fn.create(pts, counts, conn)
+        xf = om.MFnDagNode(mobj).fullPathName() if not mobj.hasFn(om.MFn.kTransform) else om.MFnDagNode(mobj).fullPathName()
+        xf = cmds.rename(xf, e["name"])
+        shp = (cmds.listRelatives(xf, shapes=True) or [None])[0]
+        if shp:
+            cmds.sets(shp, edit=True, forceElement="initialShadingGroup")
+            if e.get("smooth"):
+                cmds.setAttr(shp + ".displaySmoothMesh", 2)
+                cmds.setAttr(shp + ".smoothLevel", int(e["smooth"]))
+        for a in TR:
+            _set_channel(xf, a, e)
+        made.append(xf)
+    return made
+
+
+# ----------------------------------------------------------------------------- lights made in toolanim
+def import_lights(defs):
+    """Maya lights from toolanim (ambient / directional / point / spot) with their keyed transform and attributes."""
+    makers = {"ambient": cmds.ambientLight, "directional": cmds.directionalLight, "point": cmds.pointLight,
+              "spot": cmds.spotLight}
+    made = []
+    TR = [a + x for a in ("translate", "rotate", "scale") for x in "XYZ"]
+    for e in defs:
+        if cmds.objExists(e["name"]):
+            shape = (cmds.listRelatives(e["name"], shapes=True) or [e["name"]])[0]
+            xf = e["name"]
+        else:
+            shape = makers[e["type"]](name=e["name"] + "Shape")
+            xf = cmds.listRelatives(shape, parent=True)[0]
+            xf = cmds.rename(xf, e["name"])
+            shape = cmds.listRelatives(xf, shapes=True)[0]
+        for a in TR:
+            _set_channel(xf, a, e)
+        for a in ("intensity", "colorR", "colorG", "colorB", "coneAngle", "penumbraAngle"):
+            if cmds.attributeQuery(a, node=shape, exists=True):
+                _set_channel(shape, a, e)
+        if "emitShadows" in e.get("static", {}) or "emitShadows" in e.get("curves", {}):
+            if cmds.attributeQuery("useDepthMapShadows", node=shape, exists=True):
+                v = e["static"].get("emitShadows", 1.0)
+                cmds.setAttr(shape + ".useDepthMapShadows", bool(v > 0.5))
+        made.append(xf)
+    return made
 
 
 # ----------------------------------------------------------------------------- crowds made in toolanim

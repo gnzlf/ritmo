@@ -37,6 +37,13 @@ uniform vec3 keyDir;
 uniform vec3 fillDir;
 uniform float shadowTexel;
 uniform float normalOffset;
+uniform int nLights;
+uniform int lightType[8];
+uniform vec3 lightPos[8];
+uniform vec3 lightDir[8];
+uniform vec3 lightCol[8];
+uniform vec2 lightCone[8];
+uniform int shadowLight;
 layout(location=0) out vec4 frag;
 layout(location=1) out vec4 frag2;
 
@@ -96,6 +103,23 @@ void main(){
         + vec3(spec * sh) + vec3(0.2) * rim * ao * 0.5;
     c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);   // ACES filmic
     c = pow(c, vec3(1.0 / 2.2));
+  } else if(lit == 3){
+    // Maya "Use All Lights": the scene's lights (shine down their -Z), shadow of one light
+    vec3 acc = vec3(0.0);
+    for(int i = 0; i < nLights; i++){
+      vec3 col = lightCol[i];
+      if(lightType[i] == 0){ acc += col; continue; }                       // ambient
+      vec3 L = lightType[i] == 1 ? -lightDir[i] : normalize(lightPos[i] - vP);
+      float f = max(dot(n, L), 0.0);
+      if(lightType[i] == 3){                                                // spot: cone + penumbra
+        float cs = dot(-L, lightDir[i]);
+        f *= smoothstep(lightCone[i].x, max(lightCone[i].y, lightCone[i].x + 1e-4), cs);
+      }
+      if(i == shadowLight && useShadow == 1) f *= shadowAt(vP, n);
+      float spec = pow(max(dot(n, normalize(L + v)), 0.0), 40.0) * 0.12 * f;
+      acc += col * f + col * spec;
+    }
+    c = clamp(albedo * acc, 0.0, 1.0);
   } else if(lit == 2){
     // Maya viewport "default lighting": one directional light from the camera, no tone mapping
     c = clamp(albedo * mayaGain * max(dot(n, v), 0.0) + vec3(mayaLift), 0.0, 1.0);

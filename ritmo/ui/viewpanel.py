@@ -304,6 +304,7 @@ class ViewportPanel(QtWidgets.QWidget):
         toggle("ao", "Ambient occlusion", "ssao", "ao", shading)
         shading.addSeparator()
         toggle("mayalight", "Maya default lighting (like a playblast)", "maya_lighting", None, shading)
+        toggle("alllights", "Use All Lights (scene lights, 7)", "use_all_lights", None, shading)
         show = self.menu.addMenu("Show")
         show.addAction("All", lambda: self._show_all(True))
         show.addAction("None", lambda: self._show_all(False))
@@ -396,6 +397,6 @@ class ViewportPanel(QtWidgets.QWidget):
                     "mesh": "show_mesh", "sets": "show_sets", "floor": "floor", "ghosts": "ghosts", "trails": "show_trails",
                     "mayalight": "maya_lighting", "selvis": "select_visible", "grid": "show_grid",
                     "filmgate": "show_film_gate", "resgate": "show_res_gate", "gatemask": "gate_mask",
-                    "panzoom": "pan_zoom_ui", "dof": "show_dof"}[k]
+                    "panzoom": "pan_zoom_ui", "dof": "show_dof", "alllights": "use_all_lights"}[k]
             if a.isChecked() != bool(getattr(self.vp, attr)):
                 a.blockSignals(True); a.setChecked(bool(getattr(self.vp, attr))); a.blockSignals(False)

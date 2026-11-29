@@ -152,6 +152,16 @@ def build_top(app):
     for v in (0, 25, 50, 75, 100):
         st.addWidget(_btn("%d" % v, "Tween %d%%" % v, lambda _=None, x=v: (app.scene.checkpoint(), app._tween(x)), 40))
     app.ghost_act = app.vpanel.acts["ghosts"]
+    st.addSeparator()
+    app.eval_combo = QtWidgets.QComboBox(); app.eval_combo.addItems(["Parallel", "DG"])
+    app.eval_combo.setToolTip("Evaluation mode (Maya): Parallel = characters in parallel threads + incremental "
+                              "evaluation; DG = one after the other, every node every time")
+    app.eval_combo.currentIndexChanged.connect(lambda i: app.set_evaluation(mode="parallel" if i == 0 else "dg"))
+    st.addWidget(app.eval_combo)
+    app.cache_btn = QtWidgets.QToolButton(); app.cache_btn.setText("Cache"); app.cache_btn.setCheckable(True)
+    app.cache_btn.setToolTip("Cached Playback (Maya): frames are evaluated in the background and played from memory")
+    app.cache_btn.toggled.connect(lambda on: app.set_evaluation(cached=on))
+    st.addWidget(app.cache_btn)
 
     app.addToolBarBreak(QtCore.Qt.TopToolBarArea)
     sh = _tb(app, "Shelf")

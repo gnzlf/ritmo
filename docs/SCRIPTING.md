@@ -79,6 +79,10 @@ print(ta.keyframes("hero:FKShoulder_L.rz"))   # [(12.0, 45.0, 'auto', 'auto')]
 | `cmds.filterCurve(f="simplify")` / suavizar | `ta.simplify_curves(tolerance=0.05)` / `ta.smooth_keys(strength=0.5)` |
 | overlap entre controles | `ta.offset_keys_progressive(["FKTail1_M", "FKTail2_M", "FKTail3_M"], step=2)` |
 | `cmds.imagePlane(fileName="ref.0001.png")` | `ta.add_image_plane("ref.0001.png", depth="back")` |
+| `cmds.polyCube()` / `polySphere` / `polyCylinder`… | `ta.create_polygon("cube", size=10)` |
+| `cmds.polyExtrudeFacet("pCube1.f[1]", ltz=2)` | `ta.edit_mesh("pCube1", "extrude", [1], offset=2)` |
+| `cmds.polyBevel`, `polySplitRing`, `polyMirrorFace`, `polySmooth` | `ta.edit_mesh(m, "bevel" / "loop" / "mirror" / "smooth", ...)` |
+| `cmds.directionalLight()` / `spotLight` / `pointLight` | `ta.create_light("directional", position=(0, 300, 0))` |
 | `cmds.file("x.ma", o=True)` | `ta.open_scene("x.ma")` (abre la escena de Maya con sus rigs) |
 
 ## Ejemplos

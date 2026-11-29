@@ -450,6 +450,93 @@ def offset_keys_progressive(controls, step=2):
     _changed()
 
 
+@command("Tools")
+def create_polygon(kind="cube", size=1.0, position=None, **params):
+    """Maya Create > Polygon Primitives: "cube", "sphere", "cylinder", "cone", "plane", "torus" (Maya default
+    proportions times size; params such as sx / sa / sh subdivide). Returns "models:NAME"."""
+    s = _scene()
+    name = s.add_model(kind, size=size, t=position, **params)
+    a = _app()
+    if a is not None:
+        a._chan_cache = {}
+        a.viewport.rebuild(); a.outliner.rebuild()
+    return "models:" + name
+
+
+@command("Tools")
+def edit_mesh(model, operation, components=None, **options):
+    """Modelling on a model: operation = "extrude" (faces, offset=), "inset" (faces, amount=), "bevel" (edges as
+    (a, b), width=), "loop" (an edge), "delete" (faces), "mirror" (axis=), "smooth" (levels=), "merge" (tol=).
+    Returns the number of faces."""
+    from .core import polymesh as pm
+    s = _scene()
+    name = model.split(":")[-1]
+    m = s.model(name)
+    if m is None:
+        raise ToolanimError("no model %r" % model)
+    mesh = pm.PolyMesh.from_dict(m["mesh"])
+    comps = list(components or [])
+    if operation == "extrude":
+        mesh, _ = pm.extrude(mesh, comps, options.get("offset", 0.0), options.get("keep_together", True))
+    elif operation == "inset":
+        mesh, _ = pm.inset(mesh, comps, options.get("amount", 0.2))
+    elif operation == "bevel":
+        mesh = pm.bevel(mesh, [tuple(e) for e in comps], options.get("width", 0.1))
+    elif operation == "loop":
+        mesh = pm.insert_edge_loop(mesh, tuple(comps[0]), options.get("t", 0.5))
+    elif operation == "delete":
+        mesh = pm.delete_faces(mesh, comps)
+    elif operation == "mirror":
+        mesh = pm.mirror(mesh, options.get("axis", 0))
+    elif operation == "smooth":
+        mesh = pm.smooth(mesh, options.get("levels", 1))
+    elif operation == "merge":
+        mesh = pm.merge_vertices(mesh, options.get("tol", 1e-4))
+    else:
+        raise ToolanimError("operations: extrude, inset, bevel, loop, delete, mirror, smooth, merge")
+    s.set_model_mesh(name, mesh)
+    _changed()
+    return len(mesh.faces)
+
+
+@command("Tools")
+def create_light(type="directional", position=None, rotation=None, intensity=1.0, color=(1.0, 1.0, 1.0)):
+    """Maya Create > Lights: "ambient", "directional", "point" or "spot" (shines down its -Z). Returns
+    "lights:NAME": move / key it with set_attr / set_key (intensity, colorR/G/B, coneAngle, emitShadows...)."""
+    s = _scene()
+    name = s.add_light(type, t=position, r=rotation, params={"intensity": float(intensity), "colorR": color[0],
+                                                               "colorG": color[1], "colorB": color[2]})
+    a = _app()
+    if a is not None:
+        a._chan_cache = {}
+        a.viewport.rebuild(); a.outliner.rebuild(); a.set_use_all_lights(True)
+    return "lights:" + name
+
+
+@command("Tools")
+def lights():
+    """Lights in the scene: [{"name", "type"}]."""
+    return [{"name": "lights:" + L["name"], "type": L["type"]} for L in _scene().lights]
+
+
+@command("Tools")
+def delete_light(name):
+    """Remove a light."""
+    _scene().delete_light(name.split(":")[-1])
+    a = _app()
+    if a is not None:
+        a._chan_cache = {}
+        a.viewport.rebuild(); a.outliner.rebuild()
+
+
+@command("Viewport and UI")
+def use_all_lights(on=True):
+    """Maya Lighting > Use All Lights (7): shade with the scene's lights (and their shadows)."""
+    a = _app()
+    if a is not None:
+        a.set_use_all_lights(on)
+
+
 @command("Constraints")
 def create_constraint(type, targets, driven, maintain_offset=True):
     """Maya-style constraint (parent, point, orient, scale): `driven` ("rig:control") follows `targets`
