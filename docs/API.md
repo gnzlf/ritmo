@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.9.9). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.9.11). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -469,6 +469,11 @@ Redraw every panel (after many low-level changes).
 ### `ta.set_camera_attr(attr, value, camera=None)`
 
 Change a camera attribute (overrides the animation from Maya, saved with the scene). value=None removes the edit.
+
+### `ta.set_frustum_culling(on=True)`
+
+Skip drawing the objects the camera does not see (Display > Frustum Culling). Returns (drawn, visible)
+objects of the last frame drawn.
 
 ### `ta.set_gates(film_gate=None, resolution_gate=None, gate_mask=None, mask_opacity=None)`
 

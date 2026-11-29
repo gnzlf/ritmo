@@ -412,7 +412,12 @@ class Scene:
             inst = self.rigs[ri]
             if not inst.loaded and inst._frozen is not None:
                 return inst._frozen
-            inst.apply(frame, self.pending_for(ri) if use_pending else None, settle)
+            pend = self.pending_for(ri) if use_pending else None
+            if pend:                     # an edit on this character: incremental evaluation from now on
+                prog = getattr(inst.rig, "prog", None)
+                if prog is not None and not getattr(prog, "_partial_ready", True):
+                    prog.prepare_partial()
+            inst.apply(frame, pend, settle)
             return inst.apply_sculpt(inst.rig.snapshot(), frame)
         if len(ris) > 1:
             from concurrent.futures import ThreadPoolExecutor

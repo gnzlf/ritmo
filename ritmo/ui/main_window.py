@@ -256,6 +256,12 @@ class MainWindow(QtWidgets.QMainWindow):
         act(v, "Smooth Shaded + Textured", lambda: self.display_mode("textured"), "6", vp_ctx)
         act(v, "Use Lights (on / off)", lambda: self.vpanel.acts["lit"].toggle(), "7", vp_ctx)
         act(v, "Cycle Background (Maya Alt+B)", self.viewport.cycle_background, "Alt+B", vp_ctx)
+        self.cull_act = QtGui.QAction("Frustum Culling (skip what the camera does not see)", self, checkable=True)
+        _cv = QtCore.QSettings("toolanim", "toolanim").value("viewport/frustumCulling", True)
+        self.viewport.frustum_culling = str(_cv).lower() not in ("false", "0")
+        self.cull_act.setChecked(self.viewport.frustum_culling)
+        self.cull_act.toggled.connect(self.set_frustum_culling)
+        v.addAction(self.cull_act)
         v.addSeparator()
         act(v, "Show / Hide Controls", self.toggle_controls, "Alt+A")
         act(v, "Show / Hide Joints", lambda: self.vpanel.acts["joints"].toggle())
@@ -406,6 +412,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timeline.update()
         self.viewport.update()
 
+    def set_frustum_culling(self, on):
+        self.viewport.frustum_culling = bool(on)
+        if self.cull_act.isChecked() != bool(on):
+            self.cull_act.setChecked(bool(on))
+        QtCore.QSettings("toolanim", "toolanim").setValue("viewport/frustumCulling", bool(on))
+        self.viewport.update()
+
     def pose_changed(self, final=True):
         if final and hasattr(self, "sculpt_panel"):
             self.sculpt_panel.refresh()
@@ -438,6 +451,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timeline.update()
         if done:
             self.cache_timer.stop()
+            QtCore.QTimer.singleShot(1500, self._prepare_rigs_idle)
+
+    def _prepare_rigs_idle(self):
+        """Idle time: get one character's incremental evaluation ready (so its first edit does not pause)."""
+        if getattr(self, "_loading", False) or self.playing or self.cache_timer.isActive()                 or self.viewport.drag or self.viewport.stroke is not None or QtWidgets.QApplication.mouseButtons():
+            return
+        for inst in self.scene.rigs:
+            prog = getattr(inst.rig, "prog", None)
+            if prog is not None and hasattr(prog, "prepare_partial") and not prog._partial_ready:
+                prog.prepare_partial()
+                QtCore.QTimer.singleShot(400, self._prepare_rigs_idle)
+                return
             self.viewport.update()
             # undo copies of every rig made while idle, so the first click on a control does not stall
             QtCore.QTimer.singleShot(0, self._prewarm_undo)

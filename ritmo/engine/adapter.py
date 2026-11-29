@@ -243,6 +243,7 @@ class EngineRig:
         key = (name, "rotateOrder")
         if key in c.vslots:
             s = c.vslots[key][0]
+            self.prog.watch(s, 1, name)
             self.prog.V[s] = float(ro)
             self.prog.V0[s] = float(ro)
         n = self.nodes.get(name)
@@ -260,6 +261,7 @@ class EngineRig:
         if key not in slots:
             return False
         s = slots[key][0]
+        self.prog.watch(s, len(vec), name)
         self.prog.V[s:s + len(vec)] = vec
         return True
 

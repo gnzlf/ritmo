@@ -582,6 +582,12 @@
   "doc": "Change a camera attribute (overrides the animation from Maya, saved with the scene). value=None removes the edit."
  },
  {
+  "name": "set_frustum_culling",
+  "category": "Viewport and UI",
+  "signature": "ta.set_frustum_culling(on=True)",
+  "doc": "Skip drawing the objects the camera does not see (Display > Frustum Culling). Returns (drawn, visible)\nobjects of the last frame drawn."
+ },
+ {
   "name": "set_gates",
   "category": "Viewport and UI",
   "signature": "ta.set_gates(film_gate=None, resolution_gate=None, gate_mask=None, mask_opacity=None)",

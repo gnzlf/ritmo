@@ -2,9 +2,33 @@
 import math
 
 import numpy as np
+from numba import njit
 
 from .compiler import Compiler
 from . import vm
+
+
+@njit(cache=True)
+def _propagate(uptr, uidx, seeds, n):
+    """Parts reachable from the seed parts through their users (dirty propagation)."""
+    dirty = np.zeros(n, np.bool_)
+    stack = np.empty(n, np.int64)             # a part is pushed once (marked when pushed)
+    top = 0
+    for s in seeds:
+        if not dirty[s]:
+            dirty[s] = True
+            stack[top] = s
+            top += 1
+    while top > 0:
+        top -= 1
+        i = stack[top]
+        for k in range(uptr[i], uptr[i + 1]):
+            u = uidx[k]
+            if not dirty[u]:
+                dirty[u] = True
+                stack[top] = u
+                top += 1
+    return dirty
 
 
 class RigProgram:
@@ -74,10 +98,15 @@ class RigProgram:
                 self.V[slot:slot + 9] = 0.0
         self.run(); self.run()
         self.V0 = self.V.copy(); self.G0 = self.G.copy()
+        self.partial = False
+        self._partial_ready = False      # prepare_partial(): when idle, or on the first interactive edit
+        self._plans = {}
+        self._setup_inputs()
 
     def reset(self):
         self.V = self.V0.copy()
         self.G = self.G0.copy()
+        self._last_in = None                  # next run is a full one
 
     def set_channel(self, cid, value, degrees=False):
         ch = self.channels.get(cid)
@@ -99,9 +128,167 @@ class RigProgram:
 
     CYCLE_ITERS = 2
 
-    def run(self, settle=True):
-        """settle=True iterates dependency cycles to their fixed point (exact pose);
-        settle=False runs them once against the previous evaluation (interactive speed)."""
+    # ------------------------------------------------------------------ incremental evaluation
+    # Like Maya's dirty propagation: the program remembers the inputs of its last evaluation; the next run only
+    # executes the parts downstream of the inputs that changed (moving one control re-runs that limb and the skin
+    # it drives, not the whole character). Verified against full runs when the rig loads; a rig whose result
+    # differs keeps full evaluation.
+    PARTIAL_MAX = 0.6              # above this share of the program a full run is cheaper than the bookkeeping
+
+    def _setup_partial(self):
+        c = self.compiler
+        self.partial = False
+        pcs = getattr(c, "part_pc", None)
+        if not pcs:
+            return
+        self._parts = [(n, p) for n, p, a, b in pcs]
+        self._part_rng = np.array([[a, b] for n, p, a, b in pcs], np.int64)
+        index = {k: i for i, k in enumerate(self._parts)}
+        users = [[] for _ in self._parts]
+        dd = getattr(c, "_deps_last", None)
+        for part, ds in (dd if dd is not None else c.deps()).items():
+            i = index.get(part)
+            if i is None:
+                continue
+            for d in ds:
+                j = index.get(d)
+                if j is not None and j != i:
+                    users[j].append(i)
+        self._node_parts = {}
+        for i, (n, p) in enumerate(self._parts):
+            self._node_parts.setdefault(n, []).append(i)
+        # values read through connections are memory aliases of the source attribute (a control's FK/IK switch
+        # read by a blend node): the ordering graph does not need them, the dirty propagation does
+        for part, reads in (getattr(c, "reads", None) or {}).items():
+            i = index.get(part)
+            if i is None:
+                continue
+            srcs = set()
+            for kind, node, plug in reads:
+                if node not in c.nodes:
+                    continue
+                try:
+                    rs = []
+                    if (node, plug, -1) in c.incoming:
+                        rs.append(c.resolve(node, plug, -1))
+                    for c_, _sn, _sp, _sc in c.comp_in.get((node, plug), ()):
+                        rs.append(c.resolve(node, plug, c_))
+                    if not rs and node != part[0]:
+                        rs.append(("val", node, plug, -1))
+                    for r in rs:
+                        if r[0] != "val":
+                            continue
+                        srcs.add(r[1])
+                        if r[3] is not None and r[3] < 0:
+                            for c2, _a, _b, _c in c.comp_in.get((r[1], r[2]), ()):
+                                r2 = c.resolve(r[1], r[2], c2)
+                                if r2[0] == "val":
+                                    srcs.add(r2[1])
+                except Exception:
+                    continue
+            for sn in srcs:
+                if sn == part[0]:
+                    continue
+                for j in self._node_parts.get(sn, ()):
+                    users[j].append(i)
+        self._users = [list(set(u)) for u in users]
+        cnt = np.array([len(u) for u in self._users], np.int64)
+        self._uptr = np.concatenate([[0], np.cumsum(cnt)]).astype(np.int64)
+        self._uidx = (np.concatenate([np.asarray(u, np.int64) for u in self._users if u])
+                      if cnt.sum() else np.zeros(0, np.int64))
+        # code outside any part (always run) and cycle groups (run whole, iterated)
+        covered = np.zeros(len(self.P) + 1, bool)
+        for a, b in self._part_rng:
+            covered[a:b] = True
+        self._always = []
+        k = 0
+        while k < len(self.P):
+            if not covered[k]:
+                e = k
+                while e < len(self.P) and not covered[e]:
+                    e += 1
+                self._always.append((k, e))
+                k = e
+            else:
+                k += 1
+        self._part_seg = np.full(len(self._parts), -1, np.int64)
+        for si, (a, b) in enumerate(self.segments):
+            inside = (self._part_rng[:, 0] >= a) & (self._part_rng[:, 1] <= b) & (self._part_rng[:, 1] > self._part_rng[:, 0])
+            self._part_seg[inside] = si
+        self._last_in = None
+        self._last_settled = False
+        self._plans = {}
+        self.partial = True
+
+    def _setup_inputs(self):
+        """Watched inputs: every channel slot (more are added by watch(): shot-driven plugs, rotate orders)."""
+        self._watch_slots = []
+        self._watch_node = []
+        for cid, (slot, meta) in self.channels.items():
+            self._watch_slots.append(slot)
+            self._watch_node.append(cid.split(".", 1)[0])
+        self._watch_set = set(self._watch_slots)
+        self._watch_idx = np.asarray(self._watch_slots, np.int64)
+        self._last_in = None
+        self._last_settled = False
+
+    def prepare_partial(self):
+        """Build and verify the incremental evaluation (~0.3-0.5 s for a production character). Called when the
+        application is idle, or by the first run that would use it."""
+        if self._partial_ready:
+            return self.partial
+        self._partial_ready = True
+        import os as _os
+        if _os.environ.get("RITMO_FULL_EVAL") == "1":
+            return False
+        V, G = self.V.copy(), self.G.copy()
+        self._setup_partial()
+        self._verify_partial()
+        self.V[:] = V; self.G[:] = G
+        self._last_in = None
+        return self.partial
+
+    def watch(self, slot, size, node):
+        """An input slot written from outside (shot-driven plug, rotate order): changes re-run its node."""
+        added = False
+        for s in range(slot, slot + size):
+            if s not in self._watch_set:
+                self._watch_set.add(s)
+                self._watch_slots.append(s)
+                self._watch_node.append(node)
+                added = True
+        if added:
+            self._watch_idx = np.asarray(self._watch_slots, np.int64)
+            self._last_in = None
+            self._plans = {}
+
+    def _plan(self, nodes):
+        """Program ranges to run when the given nodes' inputs change (cached per set of nodes)."""
+        key = frozenset(nodes)
+        if key in self._plans:
+            return self._plans[key]
+        seeds = np.asarray([i for n in nodes for i in self._node_parts.get(n, ())], np.int64)
+        dirty = _propagate(self._uptr, self._uidx, seeds, len(self._parts))
+        segs = set(int(x) for x in self._part_seg[dirty] if x >= 0)
+        sel = dirty & (self._part_seg < 0) & (self._part_rng[:, 1] > self._part_rng[:, 0])
+        rng = [(int(a), int(b)) for a, b in self._part_rng[sel]]
+        rng += [tuple(self.segments[si]) + (1,) for si in segs]      # (a, b, 1): a cycle group
+        rng += [(a, b) for a, b in self._always]
+        rng.sort()
+        merged = []
+        for r in rng:
+            if merged and len(r) == 2 and len(merged[-1]) == 2 and r[0] <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], r[1]))
+            else:
+                merged.append(r)
+        cost = sum(r[1] - r[0] for r in merged)
+        pl = None if cost > self.PARTIAL_MAX * len(self.P) else merged
+        if len(self._plans) > 256:
+            self._plans.clear()
+        self._plans[key] = pl
+        return pl
+
+    def _run_full(self, settle):
         P, V, G, D, I = self.P, self.V, self.G, self.D, self.I
         iters = self.CYCLE_ITERS if settle else 1
         pc = 0
@@ -113,6 +300,77 @@ class RigProgram:
             pc = b
         if pc < len(P):
             vm.run(P, V, G, D, I, pc, len(P))
+
+    def run(self, settle=True, full=False):
+        """settle=True iterates dependency cycles to their fixed point (exact pose);
+        settle=False runs them once against the previous evaluation (interactive speed).
+        Only what depends on changed inputs runs (full=True: everything)."""
+        if not hasattr(self, "_watch_idx"):              # still compiling / settling the rest pose
+            self._run_full(settle)
+            return
+        if not getattr(self, "partial", False) or full:
+            self._run_full(settle)
+            self._last_in = self.V[self._watch_idx].copy()
+            self._last_settled = settle
+            return
+        cur = self.V[self._watch_idx]
+        last = self._last_in
+        if last is None:
+            plan = None
+        else:
+            ch = np.nonzero(cur != last)[0]
+            if len(ch) == 0 and (self._last_settled or not settle):
+                return                                   # nothing changed since the last evaluation
+            nodes = {self._watch_node[i] for i in ch}
+            plan = self._plan(nodes) if (len(ch) and len(nodes) <= 64) else None
+            if len(ch) == 0:
+                plan = None                              # settle a live pose: full exact pass
+        if plan is None:
+            self._run_full(settle)
+        else:
+            P, V, G, D, I = self.P, self.V, self.G, self.D, self.I
+            iters = self.CYCLE_ITERS if settle else 1
+            for r in plan:
+                for _ in range(iters if len(r) == 3 else 1):
+                    vm.run(P, V, G, D, I, r[0], r[1])
+        self._last_in = cur.copy()
+        self._last_settled = settle
+
+    def _verify_partial(self, samples=10, seed=7):
+        """Partial runs against full runs on a sample of channels; disables partial evaluation on a mismatch."""
+        if not getattr(self, "partial", False) or not self.channels:
+            return True
+        rng = np.random.RandomState(seed)
+        cids = list(self.channels)
+        pick = [cids[i] for i in rng.choice(len(cids), min(samples, len(cids)), replace=False)]
+        outs = [s for s in self.ctrl_slot.values()]
+        oidx = np.concatenate([np.arange(s, s + 16) for s in outs]) if outs else np.zeros(0, np.int64)
+        gidx = [(m["goff"], m["n"]) for m in self.meshes if "goff" in m]
+        V0, G0 = self.V.copy(), self.G.copy()
+        ok = True
+        try:
+            self.run(True, full=True)
+            for cid in pick:
+                slot, meta = self.channels[cid]
+                old = self.V[slot]
+                self.V[slot] = old + (0.37 if meta.get("type") != "bool" else 0.0) + 0.11
+                self.run(True)
+                pv = self.V[oidx].copy(); pg = [self.G[a:a + 3 * n].copy() for a, n in gidx]
+                self.run(True, full=True)
+                fv = self.V[oidx]; fg = [self.G[a:a + 3 * n] for a, n in gidx]
+                tol = 1e-5 * max(1.0, float(np.abs(fv).max()) if len(fv) else 1.0)
+                if (len(fv) and np.abs(pv - fv).max() > tol) or any(
+                        len(a) and np.abs(a - b).max() > 1e-4 * max(1.0, float(np.abs(b).max())) for a, b in zip(pg, fg)):
+                    ok = False
+                    self.warnings.append("incremental evaluation off: %s does not match a full run" % cid)
+                    break
+                self.V[slot] = old
+                self.run(True, full=True)
+        finally:
+            self.V[:] = V0; self.G[:] = G0
+            self._last_in = None
+        self.partial = ok
+        return ok
 
     def control_world(self, name):
         s = self.ctrl_slot.get(name)

@@ -598,6 +598,7 @@ class Compiler:
         clusters driven by the mesh they deform) are kept contiguous; self.scc_groups lists them so the
         runtime can iterate them to their fixed point inside a single evaluation."""
         deps = self.deps()
+        self._deps_last = deps            # reused by the runtime's dirty propagation
         names = [(n["name"], p) for n in self.nodes.values() for p in self.parts(n)]
         nameset = set(names)
         dl = {n: [x for x in deps.get(n, ()) if x[0] in self.nodes and x in nameset and x != n] for n in names}
@@ -684,7 +685,12 @@ class Compiler:
         gstart = {a_: b_ for a_, b_ in self.scc_groups}
         gend = {}
         self.repeat_ranges = []
+        self.part_pc = []          # (node, part, first pc, end pc): the code of every part, in program order
+        _pc0 = None
         for k, (name, part) in enumerate(self._order_cache):
+            if _pc0 is not None:
+                self.part_pc.append(_pc0 + (len(self.prog.P),))
+            _pc0 = (name, part, len(self.prog.P))
             if k in gstart:
                 gend[gstart[k]] = len(self.prog.P)
             if k in gend:
@@ -707,6 +713,8 @@ class Compiler:
                 import traceback
                 traceback.print_exc()
                 self.warnings.append("compile %s (%s): %s" % (name, n["type"], e))
+        if _pc0 is not None:
+            self.part_pc.append(_pc0 + (len(self.prog.P),))
         for k in list(gend):
             self.repeat_ranges.append((gend.pop(k), len(self.prog.P)))
         self.repeat_ranges = [r for r in self.repeat_ranges if r[1] > r[0]]

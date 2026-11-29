@@ -9,6 +9,12 @@ import OpenGL
 OpenGL.ERROR_CHECKING = False
 OpenGL.ERROR_LOGGING = False
 from OpenGL import GL as gl
+def _box_corners(lo, hi):
+    """(8, 4) homogeneous corners of an axis-aligned box (row vectors)."""
+    lo = np.asarray(lo, float); hi = np.asarray(hi, float)
+    return np.array([[x, y, z, 1.0] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+
+
 # raw entry points (no PyOpenGL argument wrapping) for the per-object draw loop
 from OpenGL.raw.GL.VERSION.GL_1_1 import glDrawElements as _rDrawElements
 from OpenGL.raw.GL.VERSION.GL_2_0 import glUniform1i as _rUniform1i, glUniform1f as _rUniform1f,     glUniform4f as _rUniform4f
@@ -262,6 +268,8 @@ class Viewport(QOpenGLWidget):
         self._pz = None
         self.bg_color = (0.27, 0.28, 0.30)
         self.silhouette = False        # comparison masks: meshes drawn flat white
+        self.frustum_culling = True    # skip objects whose bounding box is outside the camera (Display menu)
+        self.cull_stats = (0, 0)       # (drawn, visible) objects in the last camera pass
         self.set_dressing = False     # sets are locked unless set dressing is on
         self.set_sel = None           # (set index, object path) selected in set dressing
         self.set_pick = []            # pid - SET_PID -> (set index, path)
@@ -648,7 +656,7 @@ class Viewport(QOpenGLWidget):
         gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, idx.nbytes, idx, gl.GL_STATIC_DRAW)
         gl.glBindVertexArray(0)
         self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "dvbo": dvbo, "count": idx.size, "ri": -1, "mi": mi,
-                              "set": si, "static": True, "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
+                              "set": si, "static": True, "bbox": _box_corners(P.min(0), P.max(0)), "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
                               "base_dirs": [base_dir], "path": m.get("path", m["name"]), "pid": spid,
                               "pivot": __import__("ritmo.io.sets", fromlist=["x"]).mesh_pivot(P), "anim": m.get("anim"),
                               "vis": m.get("vis"),
@@ -897,6 +905,8 @@ class Viewport(QOpenGLWidget):
         gl.glUniform1f(self._uloc(p, "mayaGain"), float(self.maya_gain))
         gl.glUniform1f(self._uloc(p, "mayaLift"), 0.0)
         cur = (0, 1.0, False, 0, 0, None, None, None)     # uniform state already set (useTex, gain, pbr, tex, tile, rgb)
+        if self.frustum_culling:
+            vis = self._cull(vis, snaps, vp, count=(mode == 0 and color is None))
         # every object keeps its own buffers (nothing is merged): the per-object loop uses PyOpenGL's raw entry
         # points, so hundreds of set objects cost a few milliseconds
         l_base = self._uloc(p, "base"); l_mid = self._uloc(p, "meshId")
@@ -919,6 +929,50 @@ class Viewport(QOpenGLWidget):
             _rUniform4f(l_col, c[0], c[1], c[2], alpha)
             _rDrawElements(TRI, g["count"], UINT, None)
         _rBindVertexArray(0)
+
+    # ------------------------------------------------------------------ frustum culling
+    def _cull(self, vis, snaps, vp, count=False):
+        """vis with the objects outside the view frustum of vp turned off. Set objects test their box (moved by
+        their override / Alembic motion), deformed meshes the box of the frame's points (kept with the cached
+        frame). Objects without a box (GPU-skinned v1 meshes) are always drawn."""
+        ks, boxes = [], []
+        live = {ri for ri, _c in self.app.scene.pending}   # the character being edited: always drawn
+        for k, g in enumerate(self.mesh_gpu):
+            if not vis[k]:
+                continue
+            if g.get("static"):
+                bb = g.get("bbox")
+                if bb is None:
+                    continue
+                M = self.set_matrix(g)
+                boxes.append(bb if M is _IDENT else bb @ M)
+                ks.append(k)
+            elif g.get("dynamic") and g["ri"] not in live and g["ri"] < len(snaps) and snaps[g["ri"]] is not None:
+                sn = snaps[g["ri"]]
+                memo = sn.get("_bb")
+                if memo is None:
+                    memo = sn["_bb"] = {}
+                bb = memo.get(g["mi"])
+                if bb is None:
+                    P = np.asarray(sn["mesh"][g["mi"]])
+                    if P.ndim != 2 or len(P) == 0:
+                        continue
+                    bb = memo[g["mi"]] = _box_corners(P.min(0), P.max(0))
+                boxes.append(bb)
+                ks.append(k)
+        if not ks:
+            return vis
+        C = np.stack(boxes) @ vp                       # (n, 8, 4) clip space
+        w = C[..., 3]
+        out = ((C[..., 0] < -w).all(1) | (C[..., 0] > w).all(1) | (C[..., 1] < -w).all(1) | (C[..., 1] > w).all(1)
+               | (C[..., 2] < -w).all(1) | (C[..., 2] > w).all(1))
+        vis = list(vis)
+        for k, o in zip(ks, out):
+            if o:
+                vis[k] = False
+        if count:
+            self.cull_stats = (sum(1 for v in vis if v), sum(1 for v in vis if v) + int(out.sum()))
+        return vis
 
     def _group_states(self, g):
         """Draw list built once per mesh: (first, count, uniform state) per material group."""

@@ -1147,6 +1147,17 @@ def set_camera_attr(attr, value, camera=None):
 
 
 @command("Viewport and UI")
+def set_frustum_culling(on=True):
+    """Skip drawing the objects the camera does not see (Display > Frustum Culling). Returns (drawn, visible)
+    objects of the last frame drawn."""
+    a = _app()
+    if a is None:
+        return None
+    a.set_frustum_culling(bool(on))
+    return a.viewport.cull_stats
+
+
+@command("Viewport and UI")
 def set_gates(film_gate=None, resolution_gate=None, gate_mask=None, mask_opacity=None):
     """Show / hide the film gate, the resolution gate and the gate mask (None leaves it as it is)."""
     a = _app()
