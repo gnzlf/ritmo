@@ -89,7 +89,16 @@ class AttributeEditor(QtWidgets.QWidget):
         self.tabs.currentChanged.connect(lambda _i: self.rebuild(force=True))
 
     # ------------------------------------------------------------------ build
+    def showEvent(self, e):
+        super().showEvent(e)
+        if getattr(self, "_dirty", False):
+            self._dirty = False
+            self.refresh()
+
     def refresh(self):
+        if not self.isVisible():                 # behind another tab: catch up when shown
+            self._dirty = True
+            return
         sel = self.app.selection
         key = tuple(sel[-1]) if sel else None
         if key != self._key:

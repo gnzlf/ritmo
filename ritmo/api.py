@@ -314,6 +314,55 @@ def mirror_name(control):
     return _full(ri, m) if m and m in _scene().rigs[ri].rig.nodes else None
 
 
+@command("Scene")
+def references():
+    """The Maya files this scene references: {'shot': Maya scene, 'rigs': {namespace: Maya rig file}, 'sets': [...]}"""
+    s = _scene()
+    return {"shot": (s.maya_reference or {}).get("scene"),
+            "rigs": {r.namespace: r.source for r in s.rigs},
+            "sets": [st.get("source") or st.get("path") for st in s.sets]}
+
+
+@command("Scene")
+def unload_reference(rig):
+    """Unload a rig: hidden and not evaluated (lighter), its animation is kept (Maya: Unload Reference)."""
+    _scene().set_rig_loaded(_rig_index(rig), False)
+    _refresh_refs()
+
+
+@command("Scene")
+def load_reference(rig):
+    """Load an unloaded rig again."""
+    _scene().set_rig_loaded(_rig_index(rig), True)
+    _refresh_refs()
+
+
+@command("Scene")
+def reload_reference(rig, maya_file=None):
+    """Read a rig again from its Maya file (or from `maya_file`, e.g. a new version), keeping the animation."""
+    from . import mayashot
+    s = _scene()
+    ri = _rig_index(rig)
+    src = maya_file or s.rigs[ri].source
+    path = s.rigs[ri].path
+    if src and os.path.exists(src) and not src.endswith(".rrig.json"):
+        path, _c = mayashot.export_rig_cached(src)
+    elif src and src.endswith(".rrig.json"):
+        path = src
+    _checkpoint()
+    s.reload_rig(ri, path, src)
+    a = _app()
+    if a is not None:
+        a.viewport.rebuild(); a._after_load_light()
+    _refresh_refs()
+
+
+def _refresh_refs():
+    a = _app()
+    if a is not None:
+        a.ref_editor.rebuild(); a.outliner.rebuild(); a.viewport.update()
+
+
 @command("Rigs and controls")
 def set_rig_visible(rig, visible=True):
     """Show / hide a whole rig (Outliner eye)."""

@@ -1007,6 +1007,10 @@ class Viewport(QOpenGLWidget):
 
     def paintGL(self):
         t0 = time.perf_counter()
+        if getattr(self.app, "_loading", False):       # the scene is being read in the background
+            gl.glClearColor(*self.bg_color, 1.0)
+            gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
+            return
         self._pal_key = None
         gl.glViewport(0, 0, int(self.width() * self.devicePixelRatioF()), int(self.height() * self.devicePixelRatioF()))
         # QPainter (overlay) changes GL state: restore what the 3D passes need
@@ -1516,6 +1520,27 @@ class Viewport(QOpenGLWidget):
 
     # ------------------------------------------------------------------ picking
     def pick_curve(self, pos, radius=8.0):
+        """Control under the cursor: the closest curve segment within `radius` pixels. Uses the control buffer of the
+        last frame drawn (every visible control of every rig), projected and measured at once."""
+        data = getattr(self, "_cb_data", None)
+        idx = getattr(self, "_cb_idx", None)
+        if data is not None and idx is not None and len(data) >= 2 and len(idx) == len(data):
+            sp, ok = self.project(data[:, :3])
+            A, B = sp[0::2], sp[1::2]
+            okk = ok[0::2] & ok[1::2]
+            q = np.array([pos.x(), pos.y()])
+            ab = B - A
+            t = np.clip(((q - A) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-9), 0.0, 1.0)
+            d = np.linalg.norm(A + ab * t[:, None] - q, axis=1)
+            d[~okk] = np.inf
+            owner = self._cb_owner[idx[0::2]]
+            ctrl_ok = np.asarray([self.curve_draws[k][1].is_control for k in range(len(self.curve_draws))], bool)
+            d[~ctrl_ok[owner]] = np.inf
+            j = int(np.argmin(d)) if len(d) else -1
+            if j < 0 or d[j] >= radius:
+                return None
+            ri, n = self.curve_draws[owner[j]][0], self.curve_draws[owner[j]][1]
+            return (ri, n.name)
         best, bd = None, radius
         vp = self.view_proj()
         snaps = self.snaps

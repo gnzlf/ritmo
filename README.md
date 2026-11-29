@@ -194,6 +194,17 @@ Los scripts se ejecutan desde *Windows → Script* (con un menú *Examples*), de
 - **Panel *Camera Attributes*:** edita cualquier parámetro de la cámara actual (incluida la persp) y la resolución de render. Los cambios se guardan con la escena y se ven en amarillo; *Reset* vuelve a lo que exportó Maya.
 - **Playblasts:** siempre usan la región de render exacta.
 
+**Referencias como en Maya.** Una escena abierta desde Maya sigue siendo una referencia al plano y a los archivos de Maya.
+- **Archivo pequeño:** el `.toolanim` guarda las referencias (plano, rigs y sets) y solo lo que cambiaste en toolanim (curvas editadas, nuevas o borradas, y statics), comprimido. Con 18 personajes pasa de 88 MB a 25 KB y se guarda en 0,04 s.
+- **Al abrir:** se lee la animación del plano de Maya y encima se aplican tus cambios. Si la caché se borró, se vuelve a leer de Maya.
+- **Reference Editor** (*File → Reference Editor*):
+  - *Unload*: el personaje se oculta y no se evalúa, pero conserva su animación.
+  - *Load*: lo vuelve a cargar.
+  - *Reload*: lo vuelve a leer cuando su archivo de Maya cambió.
+  - *Replace*: lo cambia por otra versión.
+  - *Folder*: abre la carpeta del archivo.
+- **Desde scripts:** `ta.references`, `ta.unload_reference`, `ta.load_reference` y `ta.reload_reference`.
+
 **Navegación y manipuladores como Maya.**
 - **Alt + arrastrar:** orbita, desplaza y hace dolly en las mismas direcciones que Maya (arrastrar hacia arriba gira el mundo hacia arriba).
 - **Manipulador de rotación:**

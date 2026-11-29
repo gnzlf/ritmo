@@ -123,6 +123,7 @@ def open_maya_scene(scene, progress=print, mayapy=None):
             res.setdefault("skipped", []).append(ref["namespace"])
             continue
         rigs.append((ref["namespace"], path))
+        res.setdefault("rig_sources", {})[ref["namespace"]] = ref["path"]     # the Maya file it references
     res["rig_files"] = rigs
     return res
 

@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.9.6). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.9.7). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -55,6 +55,10 @@ Export the animation for Maya (.ranim.json; in Maya: ritmo_maya.import_animation
 
 Apply a .ranim.json (from toolanim or Maya) to the rigs it names, or to `rig`. Returns (rigs, channels, missing).
 
+### `ta.load_reference(rig)`
+
+Load an unloaded rig again.
+
 ### `ta.load_rig(path, namespace=None)`
 
 Load a rig (.rrig.json exported from Maya). Returns its namespace.
@@ -71,6 +75,14 @@ Open a toolanim scene (.toolanim) or a Maya scene (.ma / .mb, needs Maya install
 
 Reference an environment / prop (FBX, Alembic, USD).
 
+### `ta.references()`
+
+The Maya files this scene references: {'shot': Maya scene, 'rigs': {namespace: Maya rig file}, 'sets': [...]}
+
+### `ta.reload_reference(rig, maya_file=None)`
+
+Read a rig again from its Maya file (or from `maya_file`, e.g. a new version), keeping the animation.
+
 ### `ta.save_scene(path=None)`
 
 Save the scene (to `path`, or where it was last saved). Returns the path.
@@ -78,6 +90,10 @@ Save the scene (to `path`, or where it was last saved). Returns the path.
 ### `ta.scene_path()`
 
 Path of the current scene file, or None.
+
+### `ta.unload_reference(rig)`
+
+Unload a rig: hidden and not evaluated (lighter), its animation is kept (Maya: Unload Reference).
 
 
 ## Rigs and controls

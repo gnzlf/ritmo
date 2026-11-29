@@ -84,6 +84,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dyn_panel = extras.DynamicsPanel(self)
         dyn_dock = self._dock("Dynamics", self.dyn_panel, QtCore.Qt.LeftDockWidgetArea)
         self.tabifyDockWidget(ctrl_dock, dyn_dock)
+        from .refeditor import ReferenceEditor
+        self.ref_editor = ReferenceEditor(self)
+        ref_dock = self._dock("Reference Editor", self.ref_editor, QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(ctrl_dock, ref_dock)
         from .grease import GreasePanel
         self.grease_panel = GreasePanel(self)
         gp_dock = self._dock("Grease Pencil", self.grease_panel, QtCore.Qt.LeftDockWidgetArea)
@@ -178,6 +182,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(f, "Import animation (.ranim.json)…", self.import_animation_dialog)
         act(f, "Import camera (Alembic, USD, .rcam.json)…", self.import_camera_dialog)
         act(f, "Open Maya scene (.ma / .mb, needs Maya)…", self.import_maya_shot)
+        act(f, "Reference Editor…", lambda: (self.toggle_dock("Reference Editor", True), self.ref_editor.rebuild()))
         act(f, "Import audio (WAV)…", self.import_audio)
         act(f, "Remove audio", self.remove_audio)
         act(f, "Playblast…", self.playblast_dialog, "Ctrl+Shift+B")
@@ -371,6 +376,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cache_timer.start(0)
 
     def _cache_step(self):
+        if getattr(self, "_loading", False):
+            return
         if self.viewport.drag or self.channelbox.drag or self.graph.canvas.drag:
             return
         done = self.scene.fill_cache(0.008)
@@ -934,6 +941,14 @@ class MainWindow(QtWidgets.QMainWindow):
             inst.rig.evaluate()
         return (time.perf_counter() - t0) / 20
 
+    def _after_load_light(self):
+        """After a reference reload: panels that list controls / rigs."""
+        self._chan_cache = {}
+        self.selection = [x for x in self.selection if x[0] < len(self.scene.rigs) and x[1] in self.scene.rigs[x[0]].rig.nodes]
+        self.outliner.rebuild()
+        self.picker.rebuild()
+        self.refresh_panels()
+
     def _after_load(self):
         self._chan_cache = {}
         self.selection = []
@@ -945,6 +960,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.anim_end.setValue(self.scene.end)
         self.fps_spin.setValue(self.scene.fps)
         self.grease_panel.refresh()
+        self.ref_editor.rebuild()
         self.outliner.rebuild()
         self.layers_panel.rebuild()
         self.layer_editor.rebuild()
@@ -1091,10 +1107,16 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "Open Maya scene", "No referenced rig was found in this scene.")
             return
         loaded = {r.namespace for r in self.scene.rigs}
+        srcs = res.get("rig_sources", {})
         for ns, rig in res.get("rig_files", []):
-            if ns not in loaded:
-                self.load_rig(rig, namespace=ns)
-        touched, nch, missing = self.scene.import_animation(res["anim"])
+            if ns not in loaded:           # the rigs stay references to their Maya files
+                inst = self.scene.add_rig(rig, ns)
+                inst.source = srcs.get(ns)
+                if inst.rig.warnings:
+                    print("Rig warnings: " + "; ".join(inst.rig.warnings))
+        # the scene references the Maya shot: only what changes in toolanim is saved
+        self.scene.maya_reference = {"scene": os.path.abspath(path), "anim": res["anim"]}
+        touched, nch, missing = self.scene.import_animation(res["anim"], reference=True)
         self._after_load()
         have = {os.path.normcase(st["path"]) for st in self.scene.sets}
         layers = {}
@@ -1199,7 +1221,27 @@ class MainWindow(QtWidgets.QMainWindow):
         if path and path.lower().endswith((".ma", ".mb")):
             return self.import_maya_shot(path)
         if path:
-            self.scene.load(path)
+            # a scene that references a Maya shot may need Maya to read it again: load in the background
+            dlg = QtWidgets.QProgressDialog("Opening %s…" % os.path.basename(path), None, 0, 0, self)
+            dlg.setWindowTitle("Open scene"); dlg.setMinimumWidth(460)
+            dlg.setWindowModality(QtCore.Qt.WindowModal); dlg.show(); QtWidgets.QApplication.processEvents()
+            box = {}
+
+            def work():
+                try:
+                    self.scene.load(path)
+                except Exception as e:
+                    box["err"] = e
+            self.selection = []
+            self._loading = True               # panels must not draw a half-loaded scene
+            th = threading.Thread(target=work, daemon=True); th.start()
+            while th.is_alive():
+                QtWidgets.QApplication.processEvents(); th.join(0.05)
+            self._loading = False
+            dlg.close()
+            if "err" in box:
+                QtWidgets.QMessageBox.warning(self, "Open scene", "Could not open the scene:" + chr(10) + "%s" % box["err"])
+                return
             self._after_load()
             self.setWindowTitle(APP_NAME + " — " + os.path.basename(path))
 

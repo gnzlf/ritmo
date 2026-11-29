@@ -12,6 +12,12 @@
   "doc": "Apply a .ranim.json (from toolanim or Maya) to the rigs it names, or to `rig`. Returns (rigs, channels, missing)."
  },
  {
+  "name": "load_reference",
+  "category": "Scene",
+  "signature": "ta.load_reference(rig)",
+  "doc": "Load an unloaded rig again."
+ },
+ {
   "name": "load_rig",
   "category": "Scene",
   "signature": "ta.load_rig(path, namespace=None)",
@@ -36,6 +42,18 @@
   "doc": "Reference an environment / prop (FBX, Alembic, USD)."
  },
  {
+  "name": "references",
+  "category": "Scene",
+  "signature": "ta.references()",
+  "doc": "The Maya files this scene references: {'shot': Maya scene, 'rigs': {namespace: Maya rig file}, 'sets': [...]}"
+ },
+ {
+  "name": "reload_reference",
+  "category": "Scene",
+  "signature": "ta.reload_reference(rig, maya_file=None)",
+  "doc": "Read a rig again from its Maya file (or from `maya_file`, e.g. a new version), keeping the animation."
+ },
+ {
   "name": "save_scene",
   "category": "Scene",
   "signature": "ta.save_scene(path=None)",
@@ -46,6 +64,12 @@
   "category": "Scene",
   "signature": "ta.scene_path()",
   "doc": "Path of the current scene file, or None."
+ },
+ {
+  "name": "unload_reference",
+  "category": "Scene",
+  "signature": "ta.unload_reference(rig)",
+  "doc": "Unload a rig: hidden and not evaluated (lighter), its animation is kept (Maya: Unload Reference)."
  },
  {
   "name": "attribute_info",

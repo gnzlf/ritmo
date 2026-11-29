@@ -29,6 +29,10 @@ class RigInstance:
         self.sculpt_weight = 1.0
         self._topo = {}
         self.visible = True
+        self.source = None                     # Maya rig file this rig references (Reference Editor)
+        self.loaded = True                     # unloaded references are not evaluated (lighter scene)
+        self._frozen = None                    # snapshot shown while unloaded
+        self._import_state = None              # curves / statics as read from the Maya shot (save keeps only edits)
         self.engine = getattr(rig, "engine", False)
         self.pick_map = {} if self.engine else self._build_pick_map()
 
@@ -220,6 +224,7 @@ class Scene:
         self.bookmarks = []        # time slider bookmarks (Maya / Rumba): {"name", "start", "end", "color"}
         self.camera_overrides = {} # camera name -> {Maya camera attribute: value} edited in toolanim
         self.grease = None         # grease pencil drawings (ritmo.ui.grease)
+        self.maya_reference = None # {"scene": Maya .ma/.mb, "anim": exported animation}: the shot this scene references
         self.render_resolution = [1920, 1080, 16 / 9.0, 1.0]   # width, height, device aspect, pixel aspect
         self.selection_sets = []   # {name, items: [[rig index, control]]}
         self.audio = None          # {path, offset (frame where the sound starts)}
@@ -261,12 +266,13 @@ class Scene:
         self.sets.append(st)
         return st
 
-    def import_animation(self, path, ri=None):
+    def import_animation(self, path, ri=None, reference=False):
         """Apply a .ranim.json (toolanim or Maya shot export) to the rig instances it names.
         Curves replace the base layer; statics set un-keyed channels. Returns (rigs touched, channels, missing)."""
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         touched = 0; nch = 0; missing = []
+        seen = []
         for rd in data.get("rigs", []):
             if ri is not None:
                 targets = [ri]
@@ -279,6 +285,8 @@ class Scene:
             for ti in targets:
                 inst = self.rigs[ti]
                 touched += 1
+                if reference:
+                    seen.append(inst)
                 for cid, cd in rd.get("curves", {}).items():
                     if cid not in inst.rig.channels:
                         missing.append(cid); continue
@@ -300,9 +308,56 @@ class Scene:
             self.start, self.end = int(data["start"]), int(data["end"])
         if "fps" in data:
             self.fps = float(data["fps"])
+        for inst in seen:      # the animation as Maya has it: saving keeps only what changes in toolanim
+            inst._import_state = ({cid: (id(c), c.rev) for cid, c in inst.layer_curves[0].items()}, dict(inst.static))
         self.pending.clear()
         self.invalidate()
         return touched, nch, missing
+
+    # ------------------------------------------------------------- references (Reference Editor)
+    def reload_rig(self, ri, path=None, source=None):
+        """Read a rig again (new version of the Maya file, or another file): the animation, statics, sculpt,
+        looks... stay on the controls that still exist."""
+        old = self.rigs[ri]
+        p = path or old.path
+        with open(p, "r", encoding="utf-8") as f:
+            head = f.read(400)
+        if '"version": 2' in head or '"version":2' in head:
+            from ..engine.adapter import EngineRig
+            rig = EngineRig(p)
+        else:
+            rig = Rig(p)
+        inst = RigInstance(rig, old.namespace)
+        inst.path = os.path.abspath(p)
+        inst.source = source or old.source
+        inst.layers_meta = self.layers
+        inst.layer_curves = [{cid: c for cid, c in lc.items() if cid in rig.channels} for lc in old.layer_curves]
+        inst.static.update({cid: v for cid, v in old.static.items() if cid in rig.channels})
+        for k in ("rotate_orders", "mesh_vis", "driven", "look", "sculpt_on", "sculpt_weight", "visible", "active"):
+            setattr(inst, k, getattr(old, k))
+        inst._import_state = old._import_state
+        for node, ro in inst.rotate_orders.items():
+            if node in rig.nodes and hasattr(rig, "set_rotate_order"):
+                rig.set_rotate_order(node, int(ro))
+        if inst.look:
+            inst.apply_look()
+        self.rigs[ri] = inst
+        self.invalidate()
+        return inst
+
+    def set_rig_loaded(self, ri, loaded):
+        """Unload: the rig keeps its animation but is hidden and not evaluated (Maya: Unload Reference)."""
+        inst = self.rigs[ri]
+        if not loaded and inst.loaded:
+            snaps = self.snapshot(self.frame)
+            inst._frozen = snaps[ri] if ri < len(snaps) else None
+            inst.loaded = False
+            inst.visible = False
+        elif loaded and not inst.loaded:
+            inst.loaded = True
+            inst._frozen = None
+            inst.visible = True
+        self.invalidate(rigs=[ri])
 
     # ------------------------------------------------------------- evaluation
     def pending_for(self, ri):
@@ -338,6 +393,8 @@ class Scene:
     def _eval_rigs(self, frame, ris, use_pending, settle):
         def one(ri):
             inst = self.rigs[ri]
+            if not inst.loaded and inst._frozen is not None:
+                return inst._frozen
             inst.apply(frame, self.pending_for(ri) if use_pending else None, settle)
             return inst.apply_sculpt(inst.rig.snapshot(), frame)
         if len(ris) > 1:
@@ -664,11 +721,23 @@ class Scene:
     def save(self, path, set_path=True):
         data = {"format": "ritmo-scene", "version": 1, "fps": self.fps, "start": self.start,
                 "end": self.end, "frame": self.frame, "rigs": []}
+        if self.maya_reference:
+            data["mayaReference"] = self.maya_reference
         for r in self.rigs:
-            data["rigs"].append({"path": r.path, "namespace": r.namespace,
-                                 "curves": {k: c.to_dict() for k, c in r.layer_curves[0].items()},
+            ref = self.maya_reference and r._import_state is not None
+            if ref:      # only what changed since the Maya shot was read: the file stays small
+                orig_c, orig_s = r._import_state
+                curves = {k: c.to_dict() for k, c in r.layer_curves[0].items() if orig_c.get(k) != (id(c), c.rev)}
+                removed = [k for k in orig_c if k not in r.layer_curves[0]]
+                static = {k: v for k, v in r.static.items() if orig_s.get(k) != v}
+            else:
+                curves = {k: c.to_dict() for k, c in r.layer_curves[0].items()}
+                removed, static = [], r.static
+            data["rigs"].append({"path": r.path, "namespace": r.namespace, "source": r.source, "loaded": r.loaded,
+                                 "animDiff": bool(ref), "removedCurves": removed,
+                                 "curves": curves,
                                  "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in r.layer_curves[1:]],
-                                 "static": r.static, "rotateOrders": r.rotate_orders,
+                                 "static": static, "rotateOrders": r.rotate_orders,
                                  "sculpt": __import__("ritmo.core.sculpt", fromlist=["x"]).serialize(r.sculpt),
                                  "meshVisibility": r.mesh_vis, "driven": r.driven, "look": r.look})
         data["layers"] = self.layers
@@ -681,15 +750,72 @@ class Scene:
         data["cameras"] = self.cameras
         data["audio"] = {k: v for k, v in self.audio.items() if not k.startswith("_")} if self.audio else None
         tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=1)
+        import gzip
+        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=5) as f:    # compact + compressed
+            json.dump(data, f, separators=(",", ":"))
         os.replace(tmp, path)          # atomic: a crash never leaves a half-written scene
         if set_path:
             self.path = path
 
+    def _resolve_maya_reference(self):
+        """Animation file of the referenced Maya shot; exported again with Maya when the cache is gone."""
+        ref = self.maya_reference
+        anim = ref.get("anim")
+        if anim and os.path.exists(anim):
+            return anim
+        scene_path = ref.get("scene")
+        if scene_path and os.path.exists(scene_path):
+            from .. import mayashot
+            res = mayashot.export_shot(scene_path)
+            ref["anim"] = res["anim"]
+            ref["dir"] = os.path.dirname(res["anim"])
+            return res["anim"]
+        raise IOError("The Maya scene this file references was not found: %s" % scene_path)
+
+    def _add_referenced_rig(self, rd, base):
+        p = rd["path"]
+        if not os.path.exists(p):
+            alt = os.path.join(base, os.path.basename(p))
+            if os.path.exists(alt):
+                p = alt
+            elif rd.get("source") and os.path.exists(rd["source"]):
+                from .. import mayashot                      # cache gone: read the referenced Maya rig again
+                p, _cached = mayashot.export_rig_cached(rd["source"])
+        inst = self.add_rig(p, rd["namespace"])
+        inst.source = rd.get("source")
+        return inst
+
+    def _load_rig_extras(self, inst, rd):
+        if rd.get("sculpt"):
+            from .sculpt import deserialize
+            inst.sculpt = deserialize(rd["sculpt"], lambda mi, _i=inst: _i.rig.meshes[mi]["n"])
+        if rd.get("meshVisibility"):
+            inst.mesh_vis = rd["meshVisibility"]
+        if rd.get("driven"):
+            inst.driven = rd["driven"]
+        if rd.get("look"):
+            inst.look = rd["look"]
+            inst.apply_look()
+        for node, ro in rd.get("rotateOrders", {}).items():
+            inst.rotate_orders[node] = int(ro)
+            if hasattr(inst.rig, "set_rotate_order"):
+                inst.rig.set_rotate_order(node, int(ro))
+        if rd.get("loaded") is False:
+            inst.loaded = True
+            self._unload_after_load = getattr(self, "_unload_after_load", []) + [inst]
+
     def load(self, path):
-        with open(path) as f:
-            data = json.load(f)
+        with open(path, "rb") as f:
+            magic = f.read(2)
+        if magic == b"\x1f\x8b":
+            import gzip
+            with gzip.open(path, "rt", encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        self.maya_reference = data.get("mayaReference")
+        ref_anim = self._resolve_maya_reference() if self.maya_reference else None
         self.rigs = []
         self.layers[:] = data.get("layers", [])
         self.selection_sets = data.get("selectionSets", [])
@@ -709,11 +835,35 @@ class Scene:
             self.sets.append(st)
         self.active_layer = 0
         base = os.path.dirname(os.path.abspath(path))
-        for rd in data["rigs"]:
+        if ref_anim:
+            # referenced shot: read the rigs (from the Maya files if the cache is gone) and Maya's animation first,
+            # then the edits saved in this scene on top
+            for rd in data["rigs"]:
+                self._add_referenced_rig(rd, base)
+            self.import_animation(ref_anim, reference=True)
+        for k, rd in enumerate(data["rigs"]):
+            if ref_anim:
+                inst = self.rigs[k]
+                for cid, cd in rd.get("curves", {}).items():
+                    if cid in inst.rig.channels:
+                        inst.layer_curves[0][cid] = AnimCurve.from_dict(cd)
+                for cid in rd.get("removedCurves", []):
+                    inst.layer_curves[0].pop(cid, None)
+                inst.static.update({k2: v for k2, v in rd.get("static", {}).items() if k2 in inst.rig.channels})
+                for lc in rd.get("layerCurves", []):
+                    inst.layer_curves.append({c: AnimCurve.from_dict(d) for c, d in lc.items()})
+                while len(inst.layer_curves) < len(self.layers) + 1:
+                    inst.layer_curves.append({})
+                inst.active = 0
+                self._load_rig_extras(inst, rd)
+                continue
             p = rd["path"]
             if not os.path.exists(p):
                 p = os.path.join(base, os.path.basename(p))
             inst = self.add_rig(p, rd["namespace"])
+            inst.source = rd.get("source")
+            if rd.get("loaded") is False:
+                self._unload_after_load = getattr(self, "_unload_after_load", []) + [inst]
             if rd.get("sculpt"):
                 from .sculpt import deserialize
                 inst.sculpt = deserialize(rd["sculpt"], lambda mi, _i=inst: _i.rig.meshes[mi]["n"])
@@ -739,6 +889,10 @@ class Scene:
         self.path = path
         self.undo_stack.clear(); self.redo_stack.clear()
         self.invalidate()
+        for inst in getattr(self, "_unload_after_load", []):       # references saved as unloaded
+            if inst in self.rigs:
+                self.set_rig_loaded(self.rigs.index(inst), False)
+        self._unload_after_load = []
 
     def export_animation(self, path):
         """Write .ranim.json that ritmo_maya.import_animation() applies in Maya."""
