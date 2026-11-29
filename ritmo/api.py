@@ -1247,6 +1247,23 @@ def set_camera_attr(attr, value, camera=None):
 
 
 @command("Viewport and UI")
+def set_panel_layout(layout="four"):
+    """Maya panel layout: single, side, stacked, three_top, three_left, four, persp_graph, persp_dope."""
+    a = _app()
+    if a is not None:
+        a.panes.set_layout(layout)
+
+
+@command("Viewport and UI")
+def set_panel_view(pane, view):
+    """What a pane shows: "persp", "top", "front", "side" or an editor ("Graph Editor", "Dope Sheet",
+    "Outliner", "Node Editor"). pane: 0 = main perspective, 1-3 = the other panes of the layout."""
+    a = _app()
+    if a is not None:
+        a.panes.set_content(int(pane), view)
+
+
+@command("Viewport and UI")
 def add_image_plane(path, camera=None, depth="back", opacity=1.0, offset=0):
     """Reference image / sequence on a camera (None: the current one, "*": every camera), "back" or "front",
     fitted to the resolution gate. A file name ending in a number is a sequence (frame + offset)."""

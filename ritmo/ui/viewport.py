@@ -207,6 +207,43 @@ class Camera(CameraBase):
         return self.vertical_fov(self._aspect)
 
 
+def ortho_matrix(l, r, b, t, n, f):
+    m = np.identity(4)
+    m[0, 0] = 2 / (r - l); m[1, 1] = 2 / (t - b); m[2, 2] = -2 / (f - n)
+    m[0, 3] = -(r + l) / (r - l); m[1, 3] = -(t + b) / (t - b); m[2, 3] = -(f + n) / (f - n)
+    return m.T  # row-vector form
+
+
+class OrthoCamera(Camera):
+    """Maya's top / front / side cameras: orthographic, no tumbling; pan and zoom (the orthographic width)."""
+    ortho = True
+    VIEWS = {"top": ((0.0, 1.0, 0.0), (0.0, 0.0, -1.0)), "front": ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0)),
+             "side": ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))}
+
+    def __init__(self, scene=None, view="front"):
+        super().__init__(scene)
+        self.name = view
+        self.target = np.array([0.0, 8.0, 0.0])
+        self.dist = 40.0
+
+    def eye(self):
+        d = np.array(self.VIEWS[self.name][0])
+        return self.target + d * self.dist * 20.0
+
+    def view(self):
+        return look_at(self.eye(), self.target, np.array(self.VIEWS[self.name][1]))
+
+    def proj(self, aspect):
+        self._aspect = aspect
+        h = self.dist * math.tan(math.radians(37.8) / 2)
+        w = h * aspect
+        return ortho_matrix(-w, w, -h, h, self.dist * 0.1, self.dist * 60.0)
+
+    @property
+    def fov(self):
+        return 37.8
+
+
 class Viewport(QOpenGLWidget):
     selectionChanged = QtCore.Signal()
     poseEdited = QtCore.Signal(bool)   # bool: drag finished
@@ -215,6 +252,10 @@ class Viewport(QOpenGLWidget):
     def __init__(self, app, parent=None):
         super().__init__(parent)
         self.app = app
+        # every viewport pane of the window (Maya panel layouts): they repaint / rebuild together
+        if not hasattr(app, "all_viewports"):
+            app.all_viewports = []
+        app.all_viewports.append(self)
         self.persp = Camera(app.scene)
         self.scene_cam = None        # SceneCamera when looking through an imported camera
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
@@ -293,8 +334,35 @@ class Viewport(QOpenGLWidget):
         self.scene_cam = cam
         self.update()
 
+    def set_view(self, name):
+        """Panel camera: "persp" (this pane's perspective) or an orthographic "top" / "front" / "side"."""
+        self.scene_cam = None
+        if name == "persp":
+            self.persp = getattr(self, "_persp_cam", None) or self.persp
+            if getattr(self.persp, "ortho", False):
+                self.persp = Camera(self.app.scene)
+        else:
+            if not getattr(self.persp, "ortho", False):
+                self._persp_cam = self.persp
+            prev = self.persp
+            self.persp = OrthoCamera(self.app.scene, name)
+            self.persp.target = np.array(prev.target, float).copy()
+            self.persp.dist = prev.dist
+        self.update()
+
     # ------------------------------------------------------------------ GL setup
     def initializeGL(self):
+        # Qt gives a pane a new GL context when it moves to another place of a panel layout: everything made in
+        # the old context is gone (ids would collide with new ones), so forget it without deleting
+        for k in ("_ulocs", "cb_vao", "cb_vbo", "_dof", "_dof_prog", "_pal_layout", "_cb_ranges", "_cb_src"):
+            self.__dict__.pop(k, None)
+        self._cb_data_key = None
+        self._pal_key = None
+        self.mesh_gpu = []
+        if hasattr(self, "crowd"):
+            self.crowd.pairs = {}; self.crowd.prog = None
+        if hasattr(self, "image_planes"):
+            self.image_planes.tex = {}; self.image_planes.order = []
         gl.glClearColor(*self.bg_color, 1.0)
         gl.glEnable(gl.GL_DEPTH_TEST)
         gl.glEnable(gl.GL_MULTISAMPLE)
@@ -317,7 +385,7 @@ class Viewport(QOpenGLWidget):
         self.textures = TextureCache()
         self.show_textures = True
         self.ready = True
-        self.rebuild()
+        self.rebuild(_all=False)   # this pane only: its context is the current one
 
     def _upload(self, vao, vbo, data, layout):
         gl.glBindVertexArray(vao)
@@ -384,11 +452,24 @@ class Viewport(QOpenGLWidget):
         self._upload(vao, vbo, data, [(0, 3), (1, 3)])
         return vao, len(data)
 
-    def rebuild(self):
+    def rebuild(self, _all=True):
         self._vis_key = None
         self._pal_key = None
         self._bounds = (None, None)
         self._rebuild()
+        if _all:                                     # the other panes show the same scene
+            for v in getattr(self.app, "all_viewports", ()):
+                if v is not self:
+                    v.rebuild(_all=False)
+            if self.ready:
+                self.makeCurrent()
+
+    def update(self, *a):
+        """Repaint this pane and every other visible pane (they show the same scene)."""
+        QOpenGLWidget.update(self, *a)
+        for v in getattr(self.app, "all_viewports", ()):
+            if v is not self and v.isVisible():
+                QOpenGLWidget.update(v)
 
     def _rebuild(self):
         """(Re)upload static geometry for all rigs."""
@@ -787,14 +868,15 @@ class Viewport(QOpenGLWidget):
         memo = sn.get("_gpu")
         if memo is None:
             memo = sn["_gpu"] = {}
-        buf = memo.get(id(g))
+        key = (g["ri"], g["mi"])        # stable across panes / rebuilds (an id() can be reused by a new object)
+        buf = memo.get(key)
         if buf is None:
             pts = sn["mesh"][g["mi"]]
             nrm = sn["nrm"][g["mi"]]
             if g.get("remap") is not None:
                 pts = pts[g["remap"]]
                 nrm = nrm[g["remap"]]
-            buf = memo[id(g)] = np.concatenate([np.asarray(pts, np.float32).reshape(-1),
+            buf = memo[key] = np.concatenate([np.asarray(pts, np.float32).reshape(-1),
                                                 np.asarray(nrm, np.float32).reshape(-1)])
         return buf
 
@@ -1087,6 +1169,11 @@ class Viewport(QOpenGLWidget):
         if getattr(self, "show_grid", True) and not self.silhouette:
             g = self._grid_lines.copy()
             g[:, :3] *= cell
+            cv = getattr(self.cam, "name", "") if getattr(self.cam, "ortho", False) else ""
+            if cv == "front":                       # Maya: the grid lies in the view plane of front / side
+                g[:, [1, 2]] = g[:, [2, 1]]
+            elif cv == "side":
+                g[:, [0, 1]] = g[:, [1, 0]]
             self._draw_dyn(g, gl.GL_LINES, (1, 1, 1, 1), vertex_color=True)
         if self.show_mesh and getattr(self.app.scene, "crowd", None):
             if self.wire:
@@ -2218,6 +2305,9 @@ void main() {
             self._persp_from_scene_cam()
         if e.modifiers() & QtCore.Qt.AltModifier and btn:
             if btn & QtCore.Qt.LeftButton:
+                if getattr(self.cam, "ortho", False):     # Maya: orthographic views do not tumble
+                    self.update()
+                    return
                 self.cam.yaw -= d.x() * 0.008
                 self.cam.pitch = max(-1.55, min(1.55, self.cam.pitch - d.y() * 0.008))   # Maya: drag up tumbles the world up
             elif btn & QtCore.Qt.MiddleButton:

@@ -232,7 +232,7 @@ class MarkingMenu(QtWidgets.QWidget):
 
 
 class ViewportPanel(QtWidgets.QWidget):
-    def __init__(self, app, viewport):
+    def __init__(self, app, viewport, toolbox=True):
         super().__init__()
         self.app = app
         self.vp = viewport
@@ -263,6 +263,8 @@ class ViewportPanel(QtWidgets.QWidget):
         tl.addWidget(self.space_btn, 0, QtCore.Qt.AlignHCenter)
         tl.addStretch(1)
         outer.addWidget(tools)
+        tools.setVisible(toolbox)            # Maya: one tool box, on the left of the window
+        self.toolbox = tools
         # ---- panel: menus + icon bar + viewport
         right = QtWidgets.QVBoxLayout(); right.setContentsMargins(0, 0, 0, 0); right.setSpacing(0)
         self.menu = QtWidgets.QMenuBar(); self.menu.setObjectName("vpMenu"); self.menu.setNativeMenuBar(False)
@@ -316,9 +318,21 @@ class ViewportPanel(QtWidgets.QWidget):
         toggle("ghosts", "Ghosts (onion skin)", "ghosts", "ghosts", show, "G")
         toggle("trails", "Motion trails", "show_trails", "trails", show)
         panels = self.menu.addMenu("Panels")
-        self.cam_menu2 = panels.addMenu("Look through")
-        self.cam_menu2.aboutToShow.connect(lambda: app._fill_cam_menu(self.cam_menu2))
-        panels.addAction("Default perspective", lambda: app.look_through(-1))
+        self.panels_menu = panels
+
+        def fill_panels():
+            host = getattr(app, "panes", None)
+            if host is not None:
+                host.set_active(getattr(self, "slot", 0))
+                host.fill_panels_menu(panels, getattr(self, "slot", 0))
+            else:
+                panels.clear()
+                lt = panels.addMenu("Look through")
+                lt.aboutToShow.connect(lambda: app._fill_cam_menu(lt))
+                panels.addAction("Default perspective", lambda: app.look_through(-1))
+        panels.aboutToShow.connect(fill_panels)
+        for mn in (view, shading, show):
+            mn.aboutToShow.connect(lambda: getattr(app, "panes", None) and app.panes.set_active(getattr(self, "slot", 0)))
 
         # icon bar: camera, frame, show toggles, shading toggles
         cam_b = QtWidgets.QToolButton(); cam_b.setIcon(_icon("camera", 18)); cam_b.setToolTip("Look through camera")
@@ -376,7 +390,7 @@ class ViewportPanel(QtWidgets.QWidget):
             b.setChecked(self.vp.tool == name)
         self.space_btn.setText({"world": "Wld", "local": "Obj", "gimbal": "Gmb"}.get(self.vp.space, "?"))
         sc = self.vp.scene_cam
-        self.cam_label.setText(" %s " % (sc.name if sc is not None else "persp"))
+        self.cam_label.setText(" %s " % (sc.name if sc is not None else getattr(self.vp.persp, "name", "persp")))
         for k, a in self.acts.items():
             attr = {"lit": "lit", "shadows": "shadows", "ao": "ssao", "controls": "show_curves", "joints": "show_joints",
                     "mesh": "show_mesh", "sets": "show_sets", "floor": "floor", "ghosts": "ghosts", "trails": "show_trails",

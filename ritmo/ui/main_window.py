@@ -45,7 +45,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._central_lay = QtWidgets.QVBoxLayout(central)
         self._central_lay.setContentsMargins(0, 0, 0, 0)
         self._central_lay.setSpacing(0)
-        self._central_lay.addWidget(self.vpanel, 1)
+        from .panes import PaneHost
+        self.panes = PaneHost(self, self.vpanel)       # Maya panel layouts (1 to 4 panes)
+        self._central_lay.addWidget(self.panes, 1)
         self.setCentralWidget(central)
         self.viewport.poseEdited.connect(self.pose_changed)
 
@@ -130,6 +132,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_menus()
         self.status = self.statusBar()      # Maya's help line
         mayalayout.dock_setup(self)
+        _lay = QtCore.QSettings(*mayalayout.SETTINGS).value("panes/layout", "single")
+        if _lay and _lay != "single" and os.environ.get("RITMO_DEFAULT_LAYOUT") != "1":
+            QtCore.QTimer.singleShot(0, lambda: self.panes.set_layout(str(_lay)))
         mayalayout.windows_menu(self, self.windows_menu)
 
         self.play_timer = QtCore.QTimer(self)
@@ -288,6 +293,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cam_menu = v.addMenu("Look Through")
         self.cam_menu.aboutToShow.connect(self._fill_cam_menu)
         act(v, "Camera Attributes…", self.camera_attributes)
+        pl = v.addMenu("Panel Layouts")
+        from .panes import LAYOUTS
+        for key, label in LAYOUTS:
+            act(pl, label, lambda k=key: self.panes.set_layout(k))
+        act(v, "Maximize / Restore Pane", lambda: self.panes.toggle_maximize(), "Shift+Space")
         act(v, "Image Plane…", self.image_plane_dialog)
         act(v, "Remove Image Planes", self.remove_image_planes)
 
@@ -976,7 +986,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ----------------------------------------------------------------- editing
     def set_tool(self, name):
-        self.viewport.tool = name
+        for v in getattr(self, "all_viewports", [self.viewport]):
+            v.tool = name                            # Maya: the tool is the same in every pane
+        for p in getattr(getattr(self, "panes", None), "panels", {}).values():
+            p.sync()
         self.vpanel.sync()
         if hasattr(self, "grease_panel"):
             self.grease_panel.refresh()
@@ -1063,7 +1076,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.vpanel.acts["controls"].toggle()
 
     def set_space(self, space):
-        self.viewport.space = space
+        for v in getattr(self, "all_viewports", [self.viewport]):
+            v.space = space
         self.vpanel.sync()
         self.viewport.update()
         self.status.showMessage("Manipulator space: %s" % {"local": "Object"}.get(space, space.capitalize()), 2000)

@@ -530,6 +530,15 @@ Show / hide the film gate, the resolution gate and the gate mask (None leaves it
 
 Grease pencil onion skin: drawings shown before / after the current one and their opacity.
 
+### `ta.set_panel_layout(layout='four')`
+
+Maya panel layout: single, side, stacked, three_top, three_left, four, persp_graph, persp_dope.
+
+### `ta.set_panel_view(pane, view)`
+
+What a pane shows: "persp", "top", "front", "side" or an editor ("Graph Editor", "Dope Sheet",
+"Outliner", "Node Editor"). pane: 0 = main perspective, 1-3 = the other panes of the layout.
+
 ### `ta.set_resolution(width, height)`
 
 Render resolution used by the resolution gate.
