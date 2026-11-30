@@ -450,6 +450,50 @@ def offset_keys_progressive(controls, step=2):
     _changed()
 
 
+@command("Scene")
+def export_obj(path, nodes=None, frame=None):
+    """Write the characters' deformed meshes and the polygon models of a frame as an OBJ (nodes: namespaces /
+    model names to keep; None = everything)."""
+    import numpy as np
+    s = _scene()
+    f = s.frame if frame is None else frame
+    snaps = s.snapshot(f)
+    want = set(n.split(":")[0] for n in nodes) if nodes else None
+    lines = ["# toolanim %s frame %s" % (__import__("ritmo").__version__, f)]
+    base = 1
+    for ri, inst in enumerate(s.rigs):
+        if getattr(inst.rig, "is_model_rig", False) or any(getattr(inst.rig, k, False) for k in ("is_deformer_rig", "is_constraint_rig", "is_light_rig")):
+            continue
+        if want is not None and inst.namespace not in want:
+            continue
+        for mi, m in enumerate(inst.rig.meshes):
+            P = np.asarray(snaps[ri]["mesh"][mi])
+            if P.ndim != 2 or len(P) != m["n"]:
+                continue
+            lines.append("o %s:%s" % (inst.namespace, m.get("name", "mesh%d" % mi)))
+            lines += ["v %.6f %.6f %.6f" % tuple(p) for p in P]
+            T = np.asarray(m["tris"]).reshape(-1, 3) + base
+            lines += ["f %d %d %d" % tuple(t) for t in T]
+            base += len(P)
+    if getattr(s, "models", None):
+        from .core import polymesh as pm
+        mr = s.model_rig()
+        mri = s.rigs.index(mr) if mr is not None else None
+        for mdl in s.models:
+            if want is not None and mdl["name"] not in want:
+                continue
+            W = np.asarray(snaps[mri]["ctrl"].get(mdl["name"], np.identity(4))) if mri is not None else np.identity(4)
+            mesh = pm.PolyMesh.from_dict(mdl["mesh"])
+            P = (np.c_[mesh.points, np.ones(len(mesh.points))] @ W)[:, :3]
+            lines.append("o %s" % mdl["name"])
+            lines += ["v %.6f %.6f %.6f" % tuple(p) for p in P]
+            lines += ["f " + " ".join(str(v + base) for v in fc) for fc in mesh.faces]
+            base += len(P)
+    with open(path, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return path
+
+
 @command("Tools")
 def create_polygon(kind="cube", size=1.0, position=None, **params):
     """Maya Create > Polygon Primitives: "cube", "sphere", "cylinder", "cone", "plane", "torus" (Maya default

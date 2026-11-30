@@ -33,6 +33,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("%s %s — open source animation" % (APP_NAME, __version__))
+        self.setObjectName("toolanimMainWindow")      # Prism's Toolanim plugin finds the window by this name
+        self.pcore = None
         self.resize(1600, 950)
         self.scene = Scene()
         self.selection = []
@@ -464,6 +466,9 @@ class MainWindow(QtWidgets.QMainWindow):
         act(self.constrain_menu, "Bake Constraints of Selected", self.bake_selected_constraints)
         act(self.constrain_menu, "Delete Constraints of Selected", self.delete_selected_constraints)
 
+        self.prism_menu = mb.addMenu("&Prism")         # Prism Pipeline (like in Maya); filled when Prism starts
+        act(self.prism_menu, "Load Prism", self.load_prism)
+
         h = mb.addMenu("&Help")
         act(h, "Scripting Reference (docs/API.md)", self.open_api_docs)
         act(h, "Rig Report", self.rig_report)
@@ -890,6 +895,152 @@ class MainWindow(QtWidgets.QMainWindow):
             self.scene.checkpoint()
             self.scene.image_planes = []
             self.viewport.update()
+
+    # ----------------------------------------------------------------- Prism Pipeline
+    def load_prism(self):
+        """Start Prism in this window (it also starts by itself when Prism is installed)."""
+        if self.pcore is not None:
+            return self.pcore
+        from .. import prism_bridge
+        if prism_bridge.find_prism() is None:
+            QtWidgets.QMessageBox.information(self, "Prism", "Prism 2 was not found (set PRISM_ROOT to its folder).")
+            return None
+        try:
+            prism_bridge.start(self)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            QtWidgets.QMessageBox.warning(self, "Prism", "Prism could not start:\n%s" % e)
+            return None
+        return self.pcore
+
+    def prism_started(self, core):
+        """Called by the Toolanim Prism plugin: the Prism menu and shelf, like Maya's."""
+        self.pcore = core
+        m = self.prism_menu
+        m.clear()
+        for label, fn in (("Save Version", core.saveScene), ("Save with Comment...", core.saveWithComment),
+                          ("Project Browser...", core.projectBrowser), ("State Manager...", core.stateManager),
+                          (None, None),
+                          ("Import (State Manager)...", lambda: self._prism_state("ImportFile")),
+                          ("Export (State Manager)...", lambda: self._prism_state("Export")),
+                          ("Playblast (State Manager)...", lambda: self._prism_state("Playblast")),
+                          (None, None), ("Settings...", core.prismSettings)):
+            if label is None:
+                m.addSeparator()
+            else:
+                m.addAction(label, lambda f=fn: f())
+        tabs = getattr(self, "_shelf_tabs", None)
+        if tabs is not None and not any(tabs.tabText(i) == "Prism" for i in range(tabs.count())):
+            w = QtWidgets.QWidget(); lay = QtWidgets.QHBoxLayout(w); lay.setContentsMargins(2, 2, 2, 2); lay.setSpacing(2)
+            for text, tip, fn in (("Save", "Save Version", core.saveScene), ("Comment", "Save with Comment", core.saveWithComment),
+                                  ("Browser", "Project Browser", core.projectBrowser), ("States", "State Manager", core.stateManager),
+                                  ("Import", "Import a product (rig, set, camera...)", lambda: self._prism_state("ImportFile")),
+                                  ("Export", "Export animation / meshes", lambda: self._prism_state("Export")),
+                                  ("Playblast", "Playblast to the project", lambda: self._prism_state("Playblast")),
+                                  ("Settings", "Prism Settings", core.prismSettings)):
+                b = QtWidgets.QPushButton(text); b.setToolTip(tip); b.clicked.connect(lambda _=False, f=fn: f())
+                lay.addWidget(b)
+            lay.addStretch(1)
+            tabs.addTab(w, "Prism")
+        self.status.showMessage("Prism %s loaded" % getattr(core, "version", ""), 5000)
+
+    def _prism_state(self, kind):
+        """Open the State Manager with a new state of that kind (Maya shelf: Import / Export / Playblast)."""
+        core = self.pcore
+        if core is None:
+            return
+        core.stateManager()
+        sm = getattr(core, "sm", None)
+        if sm is not None:
+            try:
+                sm.createState(kind)
+            except Exception:
+                pass
+
+    def prism_import_rig(self, path, namespace, replace=None):
+        """A Maya rig file as a reference (exported once with mayapy, cached); replace: the namespace of a rig to
+        swap to this file / version (its animation stays). Returns the rig index."""
+        from .. import mayashot
+        dlg = QtWidgets.QProgressDialog("Reading the rig %s in Maya (mayapy)…" % os.path.basename(path), None, 0, 0, self)
+        dlg.setWindowModality(QtCore.Qt.WindowModal); dlg.show(); QtWidgets.QApplication.processEvents()
+        try:
+            rrig, cached = mayashot.export_rig_cached(path)
+        finally:
+            dlg.close()
+        if replace:
+            ri = next((i for i, r in enumerate(self.scene.rigs) if r.namespace == replace), None)
+            if ri is not None:
+                self.scene.reload_rig(ri, rrig, source=path)
+                self._after_load_light(); self.viewport.rebuild()
+                return ri
+        used = {r.namespace for r in self.scene.rigs}
+        ns, k = namespace, 1
+        while ns in used:
+            k += 1; ns = "%s%d" % (namespace, k)
+        inst = self.scene.add_rig(rrig, ns)
+        inst.source = path
+        self._after_load()
+        return self.scene.rigs.index(inst)
+
+    def prism_import_file(self, path, replace=None):
+        """Sets / props (.abc .fbx .usd): a referenced set, or the cameras of a shot-camera file.
+        Returns ("set", index) or ("cam", name)."""
+        from ..io.sets import load_cameras
+        try:
+            cams = load_cameras(path, self.scene.fps)
+        except Exception:
+            cams = []
+        meshes = True
+        try:
+            from ..io import sets as setio
+            meshes = bool(setio.load(path)[0])
+        except Exception:
+            pass
+        if cams and not meshes:
+            self.import_camera_dialog(path)
+            return "cam", cams[0]["name"]
+        if replace is not None and str(replace).isdigit() and int(replace) < len(self.scene.sets):
+            self.replace_set(int(replace), path)
+            return "set", int(replace)
+        self.reference_set(path)
+        return "set", len(self.scene.sets) - 1
+
+    def prism_playblast(self, output_name, start, end, camera=None, resolution=None, padding=4):
+        """Prism Playblast state: images named like Prism wants (<name>.####.jpg) through a camera."""
+        import re as _re
+        out = output_name
+        m = _re.search(r"#+", os.path.basename(out))
+        fmt = out.replace(m.group(0), "%%0%dd" % len(m.group(0))) if m else \
+            os.path.splitext(out)[0] + ".%%0%dd" % padding + os.path.splitext(out)[1]
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        prev = self.viewport.scene_cam
+        if camera and camera != "persp":
+            idx = next((i for i, c in enumerate(self.scene.cameras) if c["name"] == camera), None)
+            if idx is not None:
+                self.look_through(idx)
+        elif camera == "persp":
+            self.look_through(None)
+        vp = self.viewport
+        s = self.scene
+        keep = s.frame
+        old = getattr(vp, "hide_overlay", False)
+        vp.hide_overlay = True
+        w, h = resolution or tuple(getattr(s, "render_resolution", None) or (1920, 1080))
+        try:
+            for f in range(int(start), int(end) + 1):
+                s.set_frame(f)
+                img = vp.grabFramebuffer()
+                if w and h:
+                    img = img.scaled(int(w), int(h), QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+                img.save(fmt % f, "JPG" if fmt.lower().endswith((".jpg", ".jpeg")) else None, 92)
+                QtWidgets.QApplication.processEvents()
+        finally:
+            vp.hide_overlay = old
+            s.set_frame(keep)
+            vp.scene_cam = prev
+            vp.update()
+        return fmt
 
     def open_node_editor(self):
         self.toggle_dock("Node Editor", True)
@@ -2012,6 +2163,16 @@ class MainWindow(QtWidgets.QMainWindow):
         super().keyPressEvent(e)
 
 
+def _autostart_prism(w):
+    """Prism starts with toolanim when it is installed (like the Maya integration); off with RITMO_NO_PRISM=1
+    or ~/.ritmo/prism.json {"enabled": false}."""
+    from .. import prism_bridge
+    if os.environ.get("RITMO_NO_PRISM") == "1" or prism_bridge.config().get("enabled", True) is False:
+        return
+    if prism_bridge.find_prism() is not None:
+        QtCore.QTimer.singleShot(400, w.load_prism)
+
+
 def main(argv=None):
     argv = argv if argv is not None else sys.argv
     fmt = QtGui.QSurfaceFormat()
@@ -2025,6 +2186,7 @@ def main(argv=None):
     app.setStyleSheet(STYLE)
     w = MainWindow()
     w.show()
+    _autostart_prism(w)
     t0 = time.time()
     for a in argv[1:]:
         if a.lower().endswith((SCENE_EXT, ".ritmo")):

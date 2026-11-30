@@ -276,6 +276,9 @@ class Scene:
         self.constraints = []
         self.crowd = {}                # crowds (ritmo.core.crowd): sources, clips, agents
         self.lights = []               # lights made in toolanim (ritmo.core.lights)
+        self.prism_states = None       # Prism State Manager states (saved with the scene, like in Maya)
+        self.prism_imports = []
+        self.prism_import_paths = None
         # polygon models made in toolanim (ritmo.core.polymesh): {"name", "mesh": {points, faces}, "t", "r", "s",
         # "color", "smooth"}; their transforms are nodes of the "models" helper rig (keyable)
         self.models = []
@@ -1718,6 +1721,9 @@ class Scene:
         data["deformers"] = self.deformers
         data["constraints"] = self.constraints
         data["lights"] = self.lights
+        if self.prism_states is not None or self.prism_imports:
+            data["prism"] = {"states": self.prism_states, "imports": self.prism_imports,
+                             "importPaths": self.prism_import_paths}
         data["models"] = self.models
         mr = self.model_rig()
         if mr is not None:
@@ -1831,6 +1837,10 @@ class Scene:
         self.deformers = data.get("deformers", [])
         self.constraints = data.get("constraints", [])
         self.lights = data.get("lights", [])
+        pr = data.get("prism") or {}
+        self.prism_states = pr.get("states")
+        self.prism_imports = pr.get("imports") or []
+        self.prism_import_paths = pr.get("importPaths")
         self.models = data.get("models", [])
         self.crowd = data.get("crowd") or {}
         self.image_planes = data.get("imagePlanes") or []

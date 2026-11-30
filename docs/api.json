@@ -6,6 +6,12 @@
   "doc": "Export the animation for Maya (.ranim.json; in Maya: ritmo_maya.import_animation())."
  },
  {
+  "name": "export_obj",
+  "category": "Scene",
+  "signature": "ta.export_obj(path, nodes=None, frame=None)",
+  "doc": "Write the characters' deformed meshes and the polygon models of a frame as an OBJ (nodes: namespaces /\nmodel names to keep; None = everything)."
+ },
+ {
   "name": "import_animation",
   "category": "Scene",
   "signature": "ta.import_animation(path, rig=None)",

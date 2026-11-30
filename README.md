@@ -395,6 +395,22 @@ Cada par variante × clip se hornea una vez (el rig evaluado con el clip, unos s
 
 Tests: `tests/test_layers.py`, `tests/test_tools.py`, `tests/ui_tools_test.py` y `tests/ui_sets_test.py` (versiones de sets en FBX, Alembic y USD), más `tests/shot_compare.py` y `tests/compare_playblast.py` (contra Maya).
 
+## Prism Pipeline (como en Maya)
+
+toolanim trae un plugin de app para **Prism 2** (`prism_plugin/Toolanim`). Si Prism está instalado, se carga solo al abrir toolanim y aparecen el menú **Prism** y una pestaña *Prism* en la shelf, igual que en Maya. También se puede cargar con *Prism → Load Prism*.
+
+- **Instalación:** no hay que hacer nada. La primera vez, toolanim agrega el plugin a `Documents/Prism2/PluginPaths.json` (deja una copia `PluginPaths.json.toolanim.bak`). Prism se busca en `PRISM_ROOT`, en `~/.ritmo/prism.json` o en `C:\Program Files\Prism2`. Para no cargarlo: `RITMO_NO_PRISM=1` o `{"enabled": false}` en `~/.ritmo/prism.json`. Desde *Prism Settings → DCC apps → Toolanim* se activa o quita la integración.
+- **Project Browser:** abre las escenas `.toolanim` de cada shot o asset, y los `.ma` / `.mb` también (los abre como shot de Maya, con el *Open in toolanim* del menú contextual).
+- **Save Version / Save with Comment:** guardan en la estructura del proyecto (`Scenefiles/<dep>/<task>/..._v0002.toolanim`), con la versión, el comentario, el rango de frames y la miniatura del viewport.
+- **State Manager:**
+  - *Import*: los **rigs de Maya** (`.ma` / `.mb`) entran como referencia, con el namespace del asset. Se exportan una vez con mayapy y quedan en caché. Al pasar a una versión nueva del producto, se cambia la referencia y la animación se mantiene, como en Maya. Los **sets y props** (`.abc`, `.fbx`, `.usd*`) entran como set referenciado, y al cambiar de versión mantienen sus overrides. Los archivos que solo tienen cámaras se importan como **cámara del shot**. También acepta animación de toolanim (`.ranim.json`) y **audio** (`.wav`).
+  - *Playblast*: graba la secuencia por la cámara elegida, en la carpeta de playblasts del proyecto. Prism hace el MP4 si tiene ffmpeg.
+  - *Export*: la animación para Maya (`.ranim.json`, que el plugin de Maya aplica a los rigs) o las mallas del frame en `.obj`, ya sea de toda la escena o de los personajes elegidos.
+  - Los states se guardan dentro de la escena, como en Maya.
+- **Limitaciones:** todavía no exporta cámaras (se exportan desde Maya) y no hay render; toolanim solo hace playblasts.
+
+Test: `python tests/prism_integration_test.py [rig.ma|.mb]`. Usa preferencias de Prism y un proyecto temporales, así que no toca la configuración real.
+
 ## Hoja de ruta para igualar o superar a Rumba
 
 1. **Núcleo de evaluación en C++ o Rust** (pybind11). El evaluador en Python cuesta unos 65 µs por nodo. Con miles de nodos, posar en vivo se vuelve lento, aunque el playback cacheado siga siendo fluido. Hay que llevar el mismo programa plano a código nativo y añadir evaluación multihilo e invalidación parcial del caché.
