@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.11.0). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.11.1). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta

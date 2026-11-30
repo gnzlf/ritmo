@@ -87,10 +87,41 @@ def body():
     check("maximize shows the active pane alone", host.panels[0].isVisible() and not host.panels[1].isVisible())
     host.toggle_maximize(); settle()
     check("restore brings the layout back", all(host.panels[s].isVisible() for s in (0, 1, 2, 3)))
+    # Maya space bar: tap over a pane maximizes it, tap again restores; hold shows the hotbox
+    import time as _t
+    def key(t, vp_):
+        vp_.setFocus(); app.processEvents()
+        QtWidgets.QApplication.sendEvent(vp_, QtGui.QKeyEvent(t, QtCore.Qt.Key_Space, QtCore.Qt.NoModifier, " "))
+    host.set_active(2); front = host.panels[2].vp
+    QtGui.QCursor.setPos(front.mapToGlobal(QtCore.QPoint(front.width() // 2, front.height() // 2)))
+    settle()
+    key(QtCore.QEvent.KeyPress, front); key(QtCore.QEvent.KeyRelease, front); settle()
+    check("space tap maximizes the pane under the mouse", host.panels[2].isVisible() and not host.panels[0].isVisible())
+    key(QtCore.QEvent.KeyPress, front); key(QtCore.QEvent.KeyRelease, front); settle()
+    check("space tap again restores the layout", all(host.panels[s].isVisible() for s in (0, 1, 2, 3)))
+    key(QtCore.QEvent.KeyPress, front)
+    t0 = _t.time()
+    while _t.time() - t0 < 0.45:
+        app.processEvents()
+    check("holding space shows the hotbox (every menu)", w.spacebar.hotbox.isVisible() and len(w.spacebar.hotbox.buttons) >= 10,
+          "%d menus" % len(w.spacebar.hotbox.buttons))
+    key(QtCore.QEvent.KeyRelease, front); settle()
+    check("releasing space hides it", not w.spacebar.hotbox.isVisible())
+    w.cmd_line.setFocus(); app.processEvents()
+    le = QtWidgets.QApplication.focusWidget()
+    if isinstance(le, QtWidgets.QLineEdit):
+        n0 = host.layout_name
+        QtWidgets.QApplication.sendEvent(le, QtGui.QKeyEvent(QtCore.QEvent.KeyPress, QtCore.Qt.Key_Space, QtCore.Qt.NoModifier, " "))
+        QtWidgets.QApplication.sendEvent(le, QtGui.QKeyEvent(QtCore.QEvent.KeyRelease, QtCore.Qt.Key_Space, QtCore.Qt.NoModifier, " "))
+        check("a text field keeps its space", host.layout_name == n0 and le.text().endswith(" "))
     for name in ("side", "stacked", "three_top", "three_left", "persp_graph", "single"):
         host.set_layout(name); settle()
     check("every layout builds; back to single", host.panels[0].isVisible() and not host.panels[1].isVisible()
           and w.viewport is main_vp)
+    host.set_active(0)
+    key(QtCore.QEvent.KeyPress, host.panels[0].vp); key(QtCore.QEvent.KeyRelease, host.panels[0].vp); settle()
+    check("space from a single pane opens the four views", host.layout_name == "four")
+    host.set_layout("single"); settle()
     w.grab().save(os.path.join(os.environ.get("TEMP", "."), "panes.png"))
     host.set_layout("four"); settle()
     w.grab().save(os.path.join(os.environ.get("TEMP", "."), "panes4.png"))

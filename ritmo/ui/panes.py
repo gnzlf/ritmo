@@ -236,7 +236,10 @@ class PaneHost(QtWidgets.QWidget):
             self.set_layout(name, keep_content=True)
             return
         if self.layout_name == "single":
+            # Maya: from a single pane the space bar opens the four views (or the last multi-pane layout)
+            self.set_layout(getattr(self, "_last_multi", None) or "four")
             return
+        self._last_multi = self.layout_name
         cur = self.active
         self._max = (self.layout_name, cur)
         content = dict(self.content)

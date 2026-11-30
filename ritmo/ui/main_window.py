@@ -109,6 +109,10 @@ class MainWindow(QtWidgets.QMainWindow):
         crd = self._dock("Crowd", self.crowd_panel, QtCore.Qt.LeftDockWidgetArea)
         self.tabifyDockWidget(ctrl_dock, crd)
         crd.hide()
+        from .collab_panel import CollabPanel
+        self.collab_panel = CollabPanel(self)
+        cld = self._dock("Collaboration", self.collab_panel, QtCore.Qt.RightDockWidgetArea)
+        cld.hide()
         from .dopesheet import DopeSheet
         self.dopesheet = DopeSheet(self)
         dsd = self._dock("Dope Sheet", self.dopesheet, QtCore.Qt.BottomDockWidgetArea)
@@ -134,6 +138,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_menus()
         self.status = self.statusBar()      # Maya's help line
         mayalayout.dock_setup(self)
+        from .hotbox import SpaceBar
+        self.spacebar = SpaceBar(self)                 # Maya: tap = maximize pane, hold = hotbox
         _st = QtCore.QSettings(*mayalayout.SETTINGS)
         self.scene.set_evaluation(str(_st.value("eval/mode", "parallel")),
                                   str(_st.value("eval/cached", True)).lower() not in ("false", "0"))
@@ -231,6 +237,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(f, "Remove Audio", self.remove_audio)
         f.addSeparator()
         act(f, "Export Animation to Maya…", self._ctrl_e, "Ctrl+E")
+        act(f, "Collaboration…", lambda: self.toggle_dock("Collaboration", True))
         act(f, "Playblast…", self.playblast_dialog, "Ctrl+Shift+B")
         f.addSeparator()
         act(f, "Exit", self.close, "Ctrl+Q")
@@ -314,7 +321,7 @@ class MainWindow(QtWidgets.QMainWindow):
         from .panes import LAYOUTS
         for key, label in LAYOUTS:
             act(pl, label, lambda k=key: self.panes.set_layout(k))
-        act(v, "Maximize / Restore Pane", lambda: self.panes.toggle_maximize(), "Shift+Space")
+        act(v, "Maximize / Restore Pane (space bar tap)", lambda: self.panes.toggle_maximize(), "Shift+Space")
         act(v, "Image Plane…", self.image_plane_dialog)
         act(v, "Remove Image Planes", self.remove_image_planes)
 
@@ -326,6 +333,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(wn, "Graph Editor", lambda: self.toggle_dock("Graph Editor"))
         act(wn, "Node Editor", self.open_node_editor)
         act(wn, "Dope Sheet", lambda: self.toggle_dock("Dope Sheet", True))
+        act(wn, "Collaboration (several animators, one master)", lambda: self.toggle_dock("Collaboration", True))
         act(wn, "Crowd", lambda: self.toggle_dock("Crowd", True))
         act(wn, "Reference Editor", lambda: (self.toggle_dock("Reference Editor", True), self.ref_editor.rebuild()))
         act(wn, "Camera Attributes", self.camera_attributes)
@@ -379,7 +387,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cache_act.triggered.connect(lambda on: self.set_evaluation(cached=on))
         n.addAction(self.cache_act)
         n.addSeparator()
-        act(n, "Play / Stop", self.toggle_play, "Space")
+        act(n, "Play / Stop (Alt+V; the space bar is the hotbox / pane maximize, like Maya)", self.toggle_play)
         act(n, "Play / Stop (Maya)", self.toggle_play, "Alt+V")
         act(n, "Go to Start (Maya)", lambda: self.goto(self.scene.start), "Alt+Shift+V")
         act(n, "Go to Start", lambda: self.goto(self.scene.start), "Home")
@@ -1612,6 +1620,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _after_load(self):
         self._chan_cache = {}
         self.selection = []
+        if hasattr(self, "collab_panel"):            # another scene: join again to collaborate on it
+            self.collab_panel.collab = None
+            self.collab_panel.refresh()
         if hasattr(self, "eval_combo"):              # a new scene keeps the Maya evaluation settings
             self.scene.set_evaluation("parallel" if self.eval_combo.currentIndex() == 0 else "dg",
                                       self.cache_btn.isChecked())

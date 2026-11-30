@@ -1409,6 +1409,9 @@ class Scene:
                     if off:
                         for mi in meshes:
                             inst.rig.meshes[mi]["layer_hidden"] = True
+        for r in self.rigs:                          # collaboration: claimed by another animator = not editable
+            if getattr(r, "collab_locked", False):
+                r.layer_locked = True
         self.layer_hidden_ctrls = hidden_ctrls
         self.layer_locked_ctrls = locked_ctrls
 
