@@ -55,8 +55,16 @@ py -3.13 -m venv .venv; .venv\Scripts\pip install -r requirements.txt
 ```python
 import ritmo_maya
 ritmo_maya.show_ui()      # selecciona el grupo raíz del rig -> "Export selected rig to toolanim"
-ritmo_maya.import_animation("C:/shots/sh010.ranim.json", namespace="hero01")
+ritmo_maya.import_animation("C:/shots/sh010.ranim.json")   # cada rig va a su namespace de toolanim
 ```
+
+**Volver a Maya con todo armado:** *File > Export to Maya Scene (.ma)…* crea una escena de Maya lista para abrir:
+- Si la escena vino de un shot de Maya, parte de ese shot (con sus cámaras, luces y referencias). Si no, crea una escena nueva con los fps de toolanim.
+- Referencia cada rig (su `.ma`/`.mb`) y cada set (`.ma`/`.mb`/`.abc`/`.fbx`/`.usd`) con el mismo namespace que tienen en toolanim, sin duplicar lo que el shot ya tiene.
+- Aplica la animación de todos los rigs. Los canales que en Maya mueve un constraint, un blendParent o una capa de animación se dejan como están y se avisa cuáles son.
+- Solo escribe el archivo que elegiste: el shot y los archivos de los rigs nunca se sobrescriben.
+
+Desde un script: `ta.export_maya_scene("C:/shots/sh010_anim.ma")`.
 
 ### Atajos (estilo Maya)
 `Q/W/E` seleccionar/mover/rotar · `X` mundo/local · `S` key · `Shift+W/E` key de traslación/rotación ·
@@ -396,6 +404,7 @@ Cada par variante × clip se hornea una vez (el rig evaluado con el clip, unos s
 | **Reference Editor como Maya** | *File > Reference Editor* | Menús *File* y *Edit*, lista plana con *Reference Node*, *Namespace* y ruta (las que faltan en rojo), check para cargar/descargar y un recuadro *Reference File* con los detalles. Crear, recargar, reemplazar, duplicar, quitar y seleccionar el contenido de una referencia. |
 | **Shots de Maya más fieles** | abrir un `.ma`/`.mb` | Las texturas con rutas de otra unidad o de otro proyecto (por ejemplo una ruta mapeada que no existe en esta máquina) se buscan solas dentro del proyecto. Los rigs colgados de grupos del shot o de nodos estáticos movidos en el shot quedan donde están en Maya. Las caras escondidas con *Hide > Faces* no se dibujan. Un rig puesto dentro del grupo de un set ya no aparece dos veces. |
 | **Depth of field en perspectiva** | *Show > Depth of Field* | En la cámara de perspectiva libre el foco sigue al punto que miras, así que el desenfoque ya no impide acercarte. Al hacer zoom muy cerca, la cámara avanza en vez de chocar contra el punto de interés. |
+| **Exportar escena de Maya** | *File > Export to Maya Scene (.ma)…* | Una escena de Maya lista para abrir con los rigs y sets referenciados y la animación aplicada (ver *Uso*). |
 | **Atajos Rumba** | | `J`/`K` frame anterior/siguiente y `U`/`I` key anterior/siguiente (además de los de Maya). |
 
 Tests: `tests/test_layers.py`, `tests/test_tools.py`, `tests/ui_tools_test.py` y `tests/ui_sets_test.py` (versiones de sets en FBX, Alembic y USD), más `tests/shot_compare.py` y `tests/compare_playblast.py` (contra Maya).

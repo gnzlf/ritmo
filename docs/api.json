@@ -6,6 +6,12 @@
   "doc": "Export the animation for Maya (.ranim.json; in Maya: ritmo_maya.import_animation())."
  },
  {
+  "name": "export_maya_scene",
+  "category": "Scene",
+  "signature": "ta.export_maya_scene(path)",
+  "doc": "Write a Maya scene (.ma / .mb) ready to open: the Maya shot this came from (or a new scene), every rig and\nset referenced with its namespace and the animation applied. Needs Maya. Only `path` is written."
+ },
+ {
   "name": "export_obj",
   "category": "Scene",
   "signature": "ta.export_obj(path, nodes=None, frame=None)",

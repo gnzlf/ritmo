@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.12.1). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.12.2). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -51,6 +51,11 @@ Outside the program (no window) the same commands work on a scene of their own:
 ### `ta.export_animation(path)`
 
 Export the animation for Maya (.ranim.json; in Maya: ritmo_maya.import_animation()).
+
+### `ta.export_maya_scene(path)`
+
+Write a Maya scene (.ma / .mb) ready to open: the Maya shot this came from (or a new scene), every rig and
+set referenced with its namespace and the animation applied. Needs Maya. Only `path` is written.
 
 ### `ta.export_obj(path, nodes=None, frame=None)`
 

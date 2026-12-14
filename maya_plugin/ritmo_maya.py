@@ -765,6 +765,9 @@ def export_selected_rig(path=None):
 
 # ----------------------------------------------------------------------------- animation back to Maya
 
+LAST_IMPORT = {"missing": [], "driven": []}
+
+
 def import_animation(path=None, namespace=None):
     """Apply a toolanim .ranim.json to the matching rig in the open Maya scene.
 
@@ -787,26 +790,43 @@ def import_animation(path=None, namespace=None):
             "fixed": oma.MFnAnimCurve.kTangentFixed}
     count = 0
     missing = []
-    for rig in data.get("rigs", []):
-        for node, ro in rig.get("rotateOrders", {}).items():
+    driven = []
+    rigs = data.get("rigs", [])
+    for rig in rigs:
+        # each rig goes to its own namespace (the one it has in toolanim); an explicit namespace only
+        # overrides it when the file holds a single rig
+        nss = [namespace] if (namespace and len(rigs) == 1) else [rig.get("namespace"), namespace]
+        nss = [n for n in dict.fromkeys(nss) if n]
+
+        def _target(node, attr, nss=nss):
             short = node.split("|")[-1]
-            target = (namespace + ":" + short) if namespace else node
-            if cmds.objExists(target + ".rotateOrder"):
+            for c in [n + ":" + short for n in nss] + ([node, short] if not nss else []):
+                if cmds.objExists(c + "." + attr):
+                    return c
+            return None
+        for node, ro in rig.get("rotateOrders", {}).items():
+            target = _target(node, "rotateOrder")
+            if target:
                 try:
                     cmds.setAttr(target + ".rotateOrder", int(ro))
                 except Exception:
                     missing.append(node + ".rotateOrder")
         for cid, cd in rig["curves"].items():
             node, attr = cid.rsplit(".", 1)
-            short = node.split("|")[-1]
-            target = (namespace + ":" + short) if namespace else node
-            if not cmds.objExists(target):
-                target = short if not namespace else target
-            if not cmds.objExists(target + "." + attr):
-                missing.append(cid)
+            target = _target(node, attr)
+            if target is None:
+                missing.append(((nss[0] + ":") if nss else "") + cid)
+                continue
+            plug = om.MFnDependencyNode(_mobj(target)).findPlug(attr, False)
+            src = plug.source()
+            if not src.isNull and not src.node().hasFn(om.MFn.kAnimCurve):
+                # driven in Maya (constraint, pairBlend, animation layer, expression...): leave it alone
+                driven.append(target + "." + attr)
+                continue
+            if plug.isLocked:
+                driven.append(target + "." + attr)
                 continue
             cmds.cutKey(target, attribute=attr, clear=True)
-            plug = om.MFnDependencyNode(_mobj(target)).findPlug(attr, False)
             fn = oma.MFnAnimCurve()
             fn.create(plug)
             for k in cd["keys"]:
@@ -836,6 +856,10 @@ def import_animation(path=None, namespace=None):
         import_crowd(data["crowd"])
     if cons:
         print("toolanim: constraints: %s" % ", ".join(cons))
+    global LAST_IMPORT
+    LAST_IMPORT = {"missing": missing, "driven": driven}
+    if driven:
+        print("toolanim: %d channels driven in Maya were left as they are: %s" % (len(driven), driven[:10]))
     print("toolanim: applied %d curves%s%s" % (count, (", missing: %s" % missing[:10]) if missing else "",
                                                 (", deformers: %s" % ", ".join(made)) if made else ""))
     return count

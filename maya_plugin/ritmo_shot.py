@@ -551,11 +551,105 @@ def export_rig_file(rig_file, out):
     return {"rig": out, "name": data.get("name"), "controls": sum(1 for n in data["nodes"] if n.get("isControl"))}
 
 
+# ----------------------------------------------------------------------------- toolanim scene -> Maya scene
+UNIT_OF_FPS = {v: k for k, v in FPS.items()}
+REF_TYPES = {".ma": ("mayaAscii", None), ".mb": ("mayaBinary", None), ".abc": ("Alembic", "AbcImport"),
+             ".fbx": ("FBX", "fbxmaya"), ".usd": ("USD Import", "mayaUsdPlugin"), ".usda": ("USD Import", "mayaUsdPlugin"),
+             ".usdc": ("USD Import", "mayaUsdPlugin"), ".usdz": ("USD Import", "mayaUsdPlugin")}
+
+
+def _norm(p):
+    return os.path.normcase(os.path.normpath(p or ""))
+
+
+def _ns_name(text):
+    import re
+    t = re.sub(r"[^A-Za-z0-9_]", "_", text or "set")
+    return ("_" + t) if t[:1].isdigit() else t
+
+
+def build_scene(spec):
+    """A Maya scene for what was animated in toolanim: the Maya shot it came from (or a new scene), every rig
+    and set referenced with the namespace it has in toolanim, and the animation applied. Saved to spec["out"]
+    only (the shot and the referenced files are never written). {"out", "rigs", "sets", "curves", "warnings"}"""
+    import ritmo_maya
+    out, warnings = spec["out"], []
+    protected = {_norm(spec.get("shot"))} | {_norm(r.get("source")) for r in spec["rigs"]} | \
+                {_norm(st.get("path")) for st in spec["sets"]}
+    if _norm(out) in protected:
+        raise RuntimeError("the Maya scene must be saved to a new file, not over a referenced one")
+    if spec.get("shot") and os.path.exists(spec["shot"]):
+        cmds.file(spec["shot"], open=True, force=True, prompt=False, ignoreVersion=True)
+    else:
+        cmds.file(new=True, force=True)
+        fps = float(spec.get("fps") or 24)
+        unit = UNIT_OF_FPS.get(int(fps)) if fps == int(fps) else None
+        try:
+            cmds.currentUnit(time=unit or "%gfps" % fps)
+        except Exception:
+            warnings.append("frame rate %g fps could not be set" % fps)
+    have = {_norm(cmds.referenceQuery(r, filename=True, withoutCopyNumber=True))
+            for r in cmds.ls(type="reference") or [] if _safe_ref(r)}
+    rigs_done = []
+    for r in spec["rigs"]:
+        ns = r["namespace"]
+        if cmds.namespace(exists=":" + ns):
+            rigs_done.append(ns); continue                 # already in the shot
+        src = r.get("source")
+        if not src or not os.path.exists(src):
+            warnings.append("rig %s: Maya file not found (%s)" % (ns, src or "none")); continue
+        cmds.file(src, reference=True, namespace=ns, prompt=False, ignoreVersion=True)
+        rigs_done.append(ns)
+    sets_done = []
+    for st in spec["sets"]:
+        src = st.get("path")
+        if not src or not os.path.exists(src):
+            warnings.append("set %s: file not found (%s)" % (st.get("name"), src)); continue
+        if _norm(src) in have:
+            sets_done.append(st.get("name")); continue      # the shot already references it
+        ext = os.path.splitext(src)[1].lower()
+        rtype, plugin = REF_TYPES.get(ext, (None, None))
+        if rtype is None:
+            warnings.append("set %s: %s files cannot be referenced in Maya" % (st.get("name"), ext)); continue
+        if plugin and not cmds.pluginInfo(plugin, q=True, loaded=True):
+            try:
+                cmds.loadPlugin(plugin, quiet=True)
+            except Exception:
+                warnings.append("set %s: Maya plug-in %s is not available" % (st.get("name"), plugin)); continue
+        ns = _ns_name(st.get("name") or os.path.splitext(os.path.basename(src))[0])
+        nodes = cmds.file(src, reference=True, type=rtype, namespace=ns, prompt=False, returnNewNodes=True) or []
+        if st.get("visible") is False:
+            for t in cmds.ls(nodes, assemblies=True) or []:
+                cmds.setAttr(t + ".visibility", 0)
+        sets_done.append(st.get("name"))
+    curves = ritmo_maya.import_animation(spec["anim"]) if spec.get("anim") else 0
+    last = getattr(ritmo_maya, "LAST_IMPORT", {})
+    if last.get("driven"):
+        warnings.append("%d channels are driven in Maya (constraint, blendParent, animation layer...) and were left "
+                        "as they are: %s" % (len(last["driven"]), ", ".join(last["driven"][:6])))
+    if last.get("missing"):
+        warnings.append("%d channels were not found in Maya: %s" % (len(last["missing"]), ", ".join(last["missing"][:6])))
+    cmds.file(rename=out)
+    cmds.file(save=True, force=True, type="mayaBinary" if out.lower().endswith(".mb") else "mayaAscii")
+    return {"out": out, "rigs": rigs_done, "sets": sets_done, "curves": curves, "warnings": warnings}
+
+
+def _safe_ref(r):
+    try:
+        return cmds.referenceQuery(r, filename=True)
+    except Exception:
+        return None
+
+
 if __name__ == "__main__":
     import maya.standalone
     maya.standalone.initialize(name="python")
     if sys.argv[1] == "--rig":
         print("RITMO_SHOT", json.dumps(export_rig_file(sys.argv[2], sys.argv[3])))
+        sys.exit(0)
+    if sys.argv[1] == "--build":
+        with open(sys.argv[2], encoding="utf-8") as fh:
+            print("RITMO_SHOT", json.dumps(build_scene(json.load(fh))))
         sys.exit(0)
     scene, out = sys.argv[1], sys.argv[2]
     cmds.file(scene, open=True, force=True, prompt=False, ignoreVersion=True)

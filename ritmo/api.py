@@ -246,6 +246,14 @@ def import_animation(path, rig=None):
 
 
 @command("Scene")
+def export_maya_scene(path):
+    """Write a Maya scene (.ma / .mb) ready to open: the Maya shot this came from (or a new scene), every rig and
+    set referenced with its namespace and the animation applied. Needs Maya. Only `path` is written."""
+    from . import mayashot
+    return mayashot.build_maya_scene(_scene(), path)
+
+
+@command("Scene")
 def export_animation(path):
     """Export the animation for Maya (.ranim.json; in Maya: ritmo_maya.import_animation())."""
     _scene().export_animation(path)

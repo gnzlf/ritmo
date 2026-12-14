@@ -102,6 +102,46 @@ def export_rig_cached(rig_file, mayapy=None, timeout=3600, force=False):
     return out, False
 
 
+def build_maya_scene(scene, out, mayapy=None, timeout=3600):
+    """Write a Maya scene (out: .ma / .mb) for a toolanim scene: the Maya shot it came from or a new scene,
+    every rig and set referenced with its toolanim namespace, and the animation applied. Only `out` is written."""
+    import tempfile
+    mayapy = mayapy or find_mayapy()
+    if not mayapy:
+        raise RuntimeError("Maya (mayapy.exe) was not found on this computer.")
+    if not out.lower().endswith((".ma", ".mb")):
+        out += ".ma"
+    out = os.path.abspath(out)
+    tmp = tempfile.mkdtemp(prefix="toolanim_maya_")
+    anim = os.path.join(tmp, "anim.ranim.json")
+    rigs = []
+    for r in scene.rigs:
+        if r.rig.name and any(getattr(r.rig, k, False) for k in
+                              ("is_deformer_rig", "is_constraint_rig", "is_light_rig", "is_model_rig")):
+            continue
+        src = r.source
+        if not src:
+            data_src = (getattr(getattr(r.rig, "prog", None), "data", None) or {}).get("source")
+            src = data_src if data_src and str(data_src).lower().endswith((".ma", ".mb")) else None
+        rigs.append({"namespace": r.namespace, "source": src})
+    sets = []
+    for st in scene.sets:
+        if st.get("name") == "scene props" and scene.maya_reference:
+            continue                                   # the shot's own props are already in the shot
+        sets.append({"name": st.get("name"), "path": st.get("source") or st.get("path"),
+                     "visible": st.get("visible", True)})
+    spec = {"out": out, "anim": anim, "fps": scene.fps, "rigs": rigs, "sets": sets,
+            "shot": (scene.maya_reference or {}).get("scene")}
+    norm = lambda p: os.path.normcase(os.path.abspath(p))
+    if norm(out) in {norm(p) for p in [spec["shot"]] + [r["source"] for r in rigs] + [x["path"] for x in sets] if p}:
+        raise RuntimeError("the Maya scene must be saved to a new file, not over the shot or a referenced file")
+    scene.export_animation(anim)
+    spec_path = os.path.join(tmp, "build.json")
+    with open(spec_path, "w", encoding="utf-8") as fh:
+        json.dump(spec, fh)
+    return _run(mayapy, ["--build", spec_path], timeout)
+
+
 def open_maya_scene(scene, progress=print, mayapy=None):
     """Everything toolanim needs to open a Maya animation scene: {shot..., rigs: [(namespace, rrig_path)]}."""
     mayapy = mayapy or find_mayapy()

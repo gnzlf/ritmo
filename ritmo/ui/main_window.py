@@ -239,6 +239,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(f, "Remove Audio", self.remove_audio)
         f.addSeparator()
         act(f, "Export Animation to Maya…", self._ctrl_e, "Ctrl+E")
+        act(f, "Export to Maya Scene (.ma)…", self.export_maya_scene)
         act(f, "Collaboration…", lambda: self.toggle_dock("Collaboration", True))
         act(f, "Playblast…", self.playblast_dialog, "Ctrl+Shift+B")
         f.addSeparator()
@@ -2101,6 +2102,52 @@ class MainWindow(QtWidgets.QMainWindow):
                 p = os.path.splitext(p)[0] + ".ranim.json"
             self.scene.export_animation(p)
             self.status.showMessage("Exported " + p + " — in Maya: ritmo_maya.import_animation()", 6000)
+
+    def export_maya_scene(self, path=None):
+        """A Maya scene ready to open: the Maya shot this came from (or a new scene), every rig and set
+        referenced with its namespace, and the animation applied. Only the chosen file is written."""
+        from .. import mayashot
+        if not path:
+            shot = (self.scene.maya_reference or {}).get("scene")
+            start = os.path.splitext(shot)[0] + "_toolanim.ma" if shot else ""
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export to Maya scene", start,
+                                                            "Maya ASCII (*.ma);;Maya Binary (*.mb)")
+        if not path:
+            return None
+        protected = {os.path.normcase(os.path.abspath(x)) for x in
+                     [(self.scene.maya_reference or {}).get("scene")] + [r.source for r in self.scene.rigs] if x}
+        if os.path.normcase(os.path.abspath(path)) in protected:
+            QtWidgets.QMessageBox.warning(self, "Export to Maya scene",
+                                          "Choose a new file: the Maya shot and the rig files are never overwritten.")
+            return None
+        dlg = QtWidgets.QProgressDialog("Building %s in Maya (mayapy)…" % os.path.basename(path), None, 0, 0, self)
+        dlg.setWindowTitle("Export to Maya scene"); dlg.setMinimumWidth(520)
+        dlg.setWindowModality(QtCore.Qt.WindowModal); dlg.show(); QtWidgets.QApplication.processEvents()
+        box = {}
+
+        def work():
+            try:
+                box["res"] = mayashot.build_maya_scene(self.scene, path)
+            except Exception as e:
+                box["err"] = e
+        th = threading.Thread(target=work, daemon=True); th.start()
+        t0 = time.time()
+        while th.is_alive():
+            dlg.setLabelText("%s\nReferencing rigs and sets, applying the animation…  (%ds)" % (os.path.basename(path), time.time() - t0))
+            QtWidgets.QApplication.processEvents(); th.join(0.1)
+        dlg.close()
+        if "err" in box:
+            QtWidgets.QMessageBox.warning(self, "Export to Maya scene", "Could not build the Maya scene:\n%s" % box["err"])
+            return None
+        res = box["res"]
+        msg = "Saved %s\n\nRigs: %s\nSets: %s\nAnimated channels: %d" % (
+            res["out"], ", ".join(res["rigs"]) or "none", ", ".join(s for s in res["sets"] if s) or "none", res["curves"])
+        if res.get("warnings"):
+            msg += "\n\nWarnings:\n" + "\n".join(res["warnings"])
+        if not os.environ.get("RITMO_NO_DIALOGS"):
+            QtWidgets.QMessageBox.information(self, "Export to Maya scene", msg)
+        self.status.showMessage("Saved " + res["out"], 6000)
+        return res
 
     # ----------------------------------------------------------------- updates
     def check_updates(self, manual=False):
