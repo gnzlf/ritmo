@@ -15,7 +15,17 @@ def _apply_materials(meshes, side):
     import json
     with open(side) as f:
         mm = json.load(f)
+    excl = set(mm.get("exclude") or ())
+    if excl:
+        # meshes of other references (a rig parented under the set's group) are not part of this set
+        meshes[:] = [m for m in meshes if m.get("path") not in excl]
+    hidden = mm.get("hiddenFaces") or {}
     for m in meshes:
+        hf = hidden.get(m["name"].split(":")[-1])
+        if hf and m.get("tri_face") is not None:
+            # faces hidden in Maya (Hide > Faces) are not drawn there: drop their triangles
+            keep = ~np.isin(m["tri_face"], np.asarray(hf, np.int64))
+            m["tris"] = m["tris"][keep]; m["tri_mat"] = m["tri_mat"][keep]; m["tri_face"] = m["tri_face"][keep]
         mats = []
         for mat in m["materials"]:
             info = mm["sets"].get(mat["name"].split(":")[-1])

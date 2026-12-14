@@ -130,6 +130,20 @@ def references():
         except RuntimeError:        # reference node left over from a removed reference
             continue
         out.append({"path": path, "namespace": ns, "refNode": rn, "isRig": rn in rig_refs})
+    # a reference inside a rig (its model file) is part of that rig, not a set
+    by = {r["refNode"]: r for r in out}
+    for r in out:
+        p = r["refNode"]
+        while True:
+            try:
+                p = cmds.referenceQuery(p, referenceNode=True, parent=True)
+            except Exception:
+                p = None
+            if not p:
+                break
+            if p in by and by[p]["isRig"]:
+                r["inRig"] = p
+                break
     return out
 
 
@@ -141,13 +155,38 @@ def _abc_export(roots, path, start, end):
     cmds.AbcExport(j=job)
 
 
-def _materials(roots, path):
+def _hidden_faces(mesh):
+    """Faces hidden with Maya's Hide > Faces (kept in a <shape>HiddenFacesSet): Maya never draws them."""
+    import re
+    out = []
+    for s in cmds.listConnections(mesh, type="objectSet") or []:
+        if not s.endswith("HiddenFacesSet"):
+            continue
+        for c in cmds.sets(s, q=True) or []:
+            for a, b in re.findall(r"\.f\[(\d+)(?::(\d+))?\]", c):
+                out.extend(range(int(a), int(b or a) + 1))
+    return sorted(set(out))
+
+
+def _foreign(roots, keep):
+    """Mesh transforms under roots whose reference fails keep(refNode): an Alembic root takes everything below
+    it, so a rig parented under a set's group would be drawn twice (as the rig and as a frozen set copy)."""
+    out = []
+    for r in roots:
+        for m in cmds.listRelatives(r, allDescendents=True, type="mesh", fullPath=True) or []:
+            if cmds.getAttr(m + ".intermediateObject") or keep(_owner_ref(m)):
+                continue
+            out.append(cmds.listRelatives(m, parent=True, fullPath=True)[0].replace("|", "/"))
+    return sorted(set(out))
+
+
+def _materials(roots, path, exclude=()):
     """Colours and textures per shading group and per mesh, next to an Alembic (which carries neither)."""
     try:
         from ritmo_export import _material_info
     except ImportError:
         return
-    out = {"sets": {}, "meshes": {}}
+    out = {"sets": {}, "meshes": {}, "hiddenFaces": {}, "exclude": list(exclude)}
     for r in roots:
         for m in cmds.listRelatives(r, allDescendents=True, type="mesh", fullPath=True) or []:
             if cmds.getAttr(m + ".intermediateObject"):
@@ -156,9 +195,12 @@ def _materials(roots, path):
             for sg in dict.fromkeys(sgs):
                 info = _material_info(sg)
                 out["sets"][sg.split(":")[-1]] = info
+            xf = cmds.listRelatives(m, parent=True)[0]
             if sgs:
-                xf = cmds.listRelatives(m, parent=True)[0]
                 out["meshes"][xf.split(":")[-1]] = _material_info(sgs[0])
+            hf = _hidden_faces(m)
+            if hf:
+                out["hiddenFaces"][xf.split(":")[-1]] = hf
     with open(path, "w") as f:
         json.dump(out, f)
 
@@ -191,7 +233,7 @@ def export_sets(out_dir, start, end):
     shot so the animator's edits to it are kept. [{namespace, path, abc}]"""
     res = []
     for r in references():
-        if r["isRig"]:
+        if r["isRig"] or r.get("inRig"):
             continue
         roots = set()
         for m in cmds.ls(type="mesh", long=True, noIntermediate=True) or []:
@@ -205,7 +247,7 @@ def export_sets(out_dir, start, end):
         safe = (r["namespace"] or os.path.splitext(os.path.basename(r["path"]))[0]).replace(":", "_")
         abc = os.path.join(out_dir, "set_%s.abc" % safe)
         _abc_export(roots, abc, start, end)
-        _materials(roots, abc + ".materials.json")
+        _materials(roots, abc + ".materials.json", _foreign(roots, lambda ref, rn=r["refNode"]: ref == rn))
         res.append({"namespace": r["namespace"], "path": r["path"], "abc": abc})
     return res
 
@@ -231,7 +273,7 @@ def export_props(path, start, end):
     if not roots:
         return 0
     _abc_export(roots, path, start, end)
-    _materials(roots, path + ".materials.json")
+    _materials(roots, path + ".materials.json", _foreign(roots, lambda ref: ref not in rig_refs))
     return len(roots)
 
 
@@ -267,6 +309,7 @@ def _shot_driven(namespaces):
     character parented to a prop or a moving platform). They are not in the rig file, so their local
     translate / rotate / scale are baked per frame. -> {namespace: [transform, ...]}"""
     out = {}
+    _DRIVEN_CB.clear()
     for node in cmds.ls(type="transform", long=True) or []:
         try:
             if not cmds.referenceQuery(node, isNodeReferenced=True):
@@ -285,17 +328,70 @@ def _shot_driven(namespaces):
             try:
                 if cmds.referenceQuery(sn, isNodeReferenced=True) or cmds.nodeType(sn).startswith("animCurve"):
                     continue
+                st = cmds.nodeType(sn)
             except RuntimeError:
-                pass
-            out.setdefault(ns, []).append(node)
-            break
+                continue
+            if st.startswith("animBlendNode") or st in ("animLayer",):     # animation layers: keys, not a driver
+                if node not in out.get(ns, ()):
+                    out.setdefault(ns, []).append(node)
+                continue
+            state = ("blend" if st == "pairBlend" else "constraint" if st.endswith("Constraint") else
+                     "expression" if st == "expression" else "connected")
+            info = _DRIVEN_CB.setdefault(node, {})
+            if attr in ("translate", "rotate", "scale"):
+                for ax in "XYZ":
+                    info[attr + ax] = [state, sn.split(":")[-1]]
+            else:
+                info[attr] = [state, sn.split(":")[-1]]
+            if node not in out.get(ns, ()):
+                out.setdefault(ns, []).append(node)
+    return out
+
+
+_DRIVEN_CB = {}     # node -> {attr: [state, source node]}: the Channel Box colours of what the shot drives
+
+
+def _root_parents(namespaces, start, end):
+    """A referenced rig placed inside a group of the shot (moved, rotated, scaled or animated): the world matrix of
+    that group per frame, so toolanim puts the rig where Maya shows it. {ns: {"top", "start", "m": [[16]...]}}
+    (one matrix when the group does not move); rigs at the world origin are left out."""
+    tops = {}
+    for ns in namespaces:
+        if not ns:
+            continue
+        for n in cmds.ls(ns + ":*", long=True, type="transform") or []:
+            parts = n.split("|")
+            for k in range(1, len(parts)):
+                if parts[k].rpartition(":")[0] == ns:
+                    if k > 1:
+                        tops.setdefault(ns, set()).add(("|".join(parts[:k + 1]), "|".join(parts[:k])))
+                    break
+    out = {}
+    if not tops:
+        return out
+    keep = cmds.currentTime(q=True)
+    samples = {}
+    for f in range(start, end + 1):
+        cmds.currentTime(f, update=True)
+        for ns, ts in tops.items():
+            for top, par in ts:
+                samples.setdefault((ns, top), []).append([round(x, 9) for x in cmds.xform(par, q=True, ws=True, matrix=True)])
+    cmds.currentTime(keep, update=True)
+    ident = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    for (ns, top), ms in samples.items():
+        if all(max(abs(a - b) for a, b in zip(m, ident)) < 1e-9 for m in ms):
+            continue
+        static = all(m == ms[0] for m in ms)
+        out.setdefault(ns, {"tops": {}})["tops"][top.split("|")[-1].rpartition(":")[2]] = {
+            "start": start, "m": [ms[0]] if static else ms}
     return out
 
 
 def _bake_driven(driven, start, end):
     """{namespace: {short name: {"start", "t": [[x,y,z]...], "r": radians, "s"}}} sampled on every frame."""
     import math
-    res = {ns: {_split(n)[1]: {"start": start, "t": [], "r": [], "s": []} for n in nodes} for ns, nodes in driven.items()}
+    res = {ns: {_split(n)[1]: {"start": start, "t": [], "r": [], "s": [], "w": [], "cb": _DRIVEN_CB.get(n, {})} for n in nodes}
+           for ns, nodes in driven.items()}
     cur = cmds.currentTime(q=True)
     for f in range(start, end + 1):
         cmds.currentTime(f, update=True)
@@ -305,6 +401,8 @@ def _bake_driven(driven, start, end):
                 d["t"].append(list(cmds.getAttr(n + ".translate")[0]))
                 d["r"].append([math.radians(x) for x in cmds.getAttr(n + ".rotate")[0]])
                 d["s"].append(list(cmds.getAttr(n + ".scale")[0]))
+                # world matrix too: a node the rig export folded into its children's constants is moved through them
+                d["w"].append([round(x, 9) for x in cmds.xform(n, q=True, ws=True, matrix=True)])
     cmds.currentTime(cur, update=True)
     return res
 
@@ -343,6 +441,11 @@ def export_animation(path):
     for ns, r in rigs.items():
         if ns in vis:
             r["meshVisibility"] = {"start": start, "tracks": vis[ns]}
+    try:
+        for ns, rp in _root_parents(set(rigs), start, end).items():
+            rigs[ns]["rootParent"] = rp
+    except Exception as e:
+        print("rig placement export failed:", e)
     try:
         driven = _shot_driven(set(rigs))
         if driven:

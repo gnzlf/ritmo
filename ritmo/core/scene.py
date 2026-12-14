@@ -30,6 +30,8 @@ class RigInstance:
         self.sculpt_weight = 1.0
         self._topo = {}
         self._visible = True
+        self.hidden_nodes = set()             # outliner eye: rig nodes hidden with everything under them
+        self.root_parent = None                # the Maya shot group the rig sits in: {"tops": {node: {"start", "m"}}}
         self.layer_hidden = False              # hidden by a display layer (V off, or P off while playing)
         self.layer_locked = False              # display layer in template / reference mode: not selectable
         self.source = None                     # Maya rig file this rig references (Reference Editor)
@@ -83,14 +85,68 @@ class RigInstance:
                 for shp in n.shapes:
                     shp["color"] = list(col)
 
+    def _apply_root_parent(self, frame):
+        """The shot group's world matrix as the rig top node's offsetParentMatrix (Maya: the rig is a child of it)."""
+        import numpy as _np
+        prog = self.rig.prog
+        base = self.__dict__.setdefault("_opm0", {})
+        for name, d in (self.root_parent.get("tops") or {}).items():
+            ms = d["m"]
+            k = min(max(int(round(float(frame) - d.get("start", 0))), 0), len(ms) - 1)
+            M = _np.asarray(ms[k], float).reshape(4, 4)
+            if name not in base:
+                nd = prog.compiler.nodes.get(name) or {}
+                v = nd.get("values", {}).get("offsetParentMatrix")
+                base[name] = _np.asarray(v, float).reshape(4, 4) if v is not None and _np.size(v) == 16 else _np.identity(4)
+            self.rig.set_node_plug(name, "offsetParentMatrix", list((base[name] @ M).ravel()))
+
+    def _folded_children(self, name):
+        """A shot-driven node the rig export folded away (a static group like MainSystem): the compiled nodes right
+        under it, with the constant parent world they were compiled with. [(child, P_rest, OPM0)], X_rest or None."""
+        import numpy as _np
+        cache = self.__dict__.setdefault("_folded", {})
+        if name in cache:
+            return cache[name]
+        c = self.rig.prog.compiler
+        data = self.rig.prog.data
+        kids = {}
+        for row in data.get("outliner") or ():
+            kids.setdefault(row[1], []).append(row[0])
+        out, rest = [], None
+        stack = [(k, True) for k in kids.get(name, ())]
+        while stack:
+            k, direct = stack.pop()
+            nd = c.nodes.get(k)
+            if nd is not None and not nd.get("parent"):
+                pw = nd.get("values", {}).get("parentWorld")
+                P = _np.asarray(pw, float).reshape(4, 4) if pw is not None and _np.size(pw) == 16 else _np.identity(4)
+                o = nd.get("values", {}).get("offsetParentMatrix")
+                O = _np.asarray(o, float).reshape(4, 4) if o is not None and _np.size(o) == 16 else _np.identity(4)
+                out.append((k, P, O))
+                if direct and rest is None:
+                    rest = P                       # the folded node's own rest world
+            elif nd is None:
+                stack.extend((g, False) for g in kids.get(k, ()))
+        cache[name] = (out, rest)
+        return cache[name]
+
     def _apply_driven(self, frame):
         import math
+        import numpy as _np
         for name, d in self.driven.items():
             n = len(d["t"])
             if not n:
                 continue
             x = min(max(float(frame) - d["start"], 0.0), n - 1.0)
             i = int(math.floor(x)); j = min(i + 1, n - 1); a = x - i
+            if d.get("w") and (name, "translate") not in self.rig.prog.compiler.vslots:
+                kids, rest = self._folded_children(name)
+                if kids and rest is not None:
+                    W = _np.asarray(d["w"][int(round(x))], float).reshape(4, 4)
+                    D = _np.linalg.inv(rest) @ W            # how far the shot moved it from the rig's rest
+                    for k, P, O in kids:
+                        self.rig.set_node_plug(k, "offsetParentMatrix", list((O @ P @ D @ _np.linalg.inv(P)).ravel()))
+                continue
             for plug, key in (("translate", "t"), ("rotate", "r"), ("scale", "s")):
                 A, B = d[key][i], d[key][j]
                 self.rig.set_node_plug(name, plug, [A[k] + (B[k] - A[k]) * a for k in range(3)])
@@ -235,6 +291,8 @@ class RigInstance:
                 rig.apply_values(pending)
             if self.driven:
                 self._apply_driven(frame)
+            if self.root_parent:
+                self._apply_root_parent(frame)
             rig.evaluate(settle)
             return
         vals = self.all_values(frame)
@@ -370,6 +428,8 @@ class Scene:
                     inst.mesh_vis = rd["meshVisibility"]
                 if rd.get("driven"):
                     inst.driven = rd["driven"]
+                if rd.get("rootParent"):
+                    inst.root_parent = rd["rootParent"]
                 for node, ro in rd.get("rotateOrders", {}).items():
                     if node in inst.rig.nodes and hasattr(inst.rig, "set_rotate_order"):
                         inst.rig.set_rotate_order(node, int(ro)); inst.rotate_orders[node] = int(ro)
@@ -402,7 +462,8 @@ class Scene:
         inst.layers_meta = self.layers
         inst.layer_curves = [{cid: c for cid, c in lc.items() if cid in rig.channels} for lc in old.layer_curves]
         inst.static.update({cid: v for cid, v in old.static.items() if cid in rig.channels})
-        for k in ("rotate_orders", "mesh_vis", "driven", "look", "sculpt_on", "sculpt_weight", "visible", "active"):
+        for k in ("rotate_orders", "mesh_vis", "driven", "look", "sculpt_on", "sculpt_weight", "visible", "active", "hidden_nodes",
+                  "root_parent"):
             setattr(inst, k, getattr(old, k))
         inst._import_state = old._import_state
         for node, ro in inst.rotate_orders.items():
@@ -1412,6 +1473,16 @@ class Scene:
                     if off:
                         for mi in meshes:
                             inst.rig.meshes[mi]["layer_hidden"] = True
+        # the outliner's eye (Maya: a node's visibility hides everything under it, keyed visibility included)
+        for ri, inst in enumerate(self.rigs):
+            hn = getattr(inst, "hidden_nodes", None)
+            if not hn:
+                continue
+            for name in hn:
+                ctrls, meshes = self._rig_subtree(inst, name)
+                hidden_ctrls.update((ri, c) for c in ctrls)
+                for mi in meshes:
+                    inst.rig.meshes[mi]["layer_hidden"] = True
         for r in self.rigs:                          # collaboration: claimed by another animator = not editable
             if getattr(r, "collab_locked", False):
                 r.layer_locked = True
@@ -1711,7 +1782,10 @@ class Scene:
                                  "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in r.layer_curves[1:]],
                                  "static": static, "rotateOrders": r.rotate_orders,
                                  "sculpt": __import__("ritmo.core.sculpt", fromlist=["x"]).serialize(r.sculpt),
-                                 "meshVisibility": r.mesh_vis, "driven": r.driven, "look": r.look})
+                                 "meshVisibility": r.mesh_vis, "driven": r.driven, "look": r.look,
+                                 "rootParent": getattr(r, "root_parent", None),
+                                 "visible": bool(getattr(r, "_visible", True)),
+                                 "hiddenNodes": sorted(getattr(r, "hidden_nodes", ()) or ())})
         data["layers"] = self.layers
         data["sets"] = self.sets
         data["selectionSets"] = self.selection_sets
@@ -1791,6 +1865,10 @@ class Scene:
         return inst
 
     def _load_rig_extras(self, inst, rd):
+        inst.root_parent = rd.get("rootParent")
+        inst.hidden_nodes = set(rd.get("hiddenNodes") or ())
+        if rd.get("visible") is False:
+            inst.visible = False
         if rd.get("sculpt"):
             from .sculpt import deserialize
             inst.sculpt = deserialize(rd["sculpt"], lambda mi, _i=inst: _i.rig.meshes[mi]["n"])
@@ -1893,8 +1971,12 @@ class Scene:
             if rd.get("sculpt"):
                 from .sculpt import deserialize
                 inst.sculpt = deserialize(rd["sculpt"], lambda mi, _i=inst: _i.rig.meshes[mi]["n"])
+            inst.hidden_nodes = set(rd.get("hiddenNodes") or ())
+            if rd.get("visible") is False:
+                inst.visible = False
             if rd.get("meshVisibility"):
                 inst.mesh_vis = rd["meshVisibility"]
+            inst.root_parent = rd.get("rootParent")
             if rd.get("driven"):
                 inst.driven = rd["driven"]
             if rd.get("look"):

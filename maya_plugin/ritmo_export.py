@@ -586,6 +586,7 @@ def export_rig(roots, path, log=print):
             attrs[an] = meta
         d["attrs"] = attrs
         d["isControl"] = True
+        d["channelBox"] = _channel_box_rows(c)
         shapes = []
         for s in cmds.listRelatives(c, shapes=True, fullPath=True, type="nurbsCurve") or []:
             if cmds.getAttr(s + ".intermediateObject"):
@@ -622,8 +623,9 @@ def export_rig(roots, path, log=print):
                 col = None
                 if cmds.getAttr(full + ".useOutlinerColor"):
                     col = [round(float(x), 4) for x in cmds.getAttr(full + ".outlinerColor")[0]]
+                shp = [[_short(x), cmds.nodeType(x)] for x in shapes]          # Maya: Display > Shapes
                 outl.append([nm, _short(par[0]) if par and full != r else None, kind, col,
-                             0 if cmds.getAttr(full + ".visibility") else 1])
+                             0 if cmds.getAttr(full + ".visibility") else 1, shp])
             except Exception:
                 pass
     base = path[:-10] if path.endswith(".rrig.json") else os.path.splitext(path)[0]
@@ -980,6 +982,54 @@ def _sample_bs_target(n, gi, ti, nv):
             except Exception:
                 pass
 
+
+
+CB_COLOR_STATES = ("free", "locked", "blend", "constraint", "expression", "driven", "connected", "nonkeyable")
+
+
+def _channel_box_rows(node):
+    """Every attribute Maya's Channel Box shows for a node, in its order: keyable ones (locked included) and the
+    non-keyable ones shown in the channel box. [attr, nice, state, locked, value (UI units), type, source node,
+    plug key, component, enum]. state: free (or keyed) / blend (pairBlend: blendParent) / constraint / expression /
+    driven (set driven key) / connected / nonkeyable."""
+    rows = []
+    names = list(cmds.listAttr(node, keyable=True, scalar=True) or [])
+    names += [a for a in (cmds.listAttr(node, channelBox=True, scalar=True) or []) if a not in names]
+    fn = om.MFnDependencyNode(_mobj(node))
+    keyable = set(cmds.listAttr(node, keyable=True, scalar=True) or [])
+    for a in names:
+        try:
+            p = fn.findPlug(a, False)
+            key, comp = plug_key(p)
+            at = cmds.getAttr(node + "." + a, type=True)
+            typ = {"doubleAngle": "angle", "doubleLinear": "distance", "bool": "bool", "enum": "enum"}.get(at, "double")
+            val = cmds.getAttr(node + "." + a)
+            if isinstance(val, (list, tuple)):
+                val = val[0] if not isinstance(val[0], (list, tuple)) else val[0][0]
+            locked = bool(cmds.getAttr(node + "." + a, lock=True))
+            src = p.sourceWithConversion() if p.isDestination else om.MPlug()
+            sn = node_name(src) if not src.isNull else ""
+            st = ntype(sn) if sn else ""
+            if not sn or st.startswith("animCurveT"):
+                state = "free" if a in keyable else "nonkeyable"
+            elif st == "pairBlend":
+                state = "blend"
+            elif st.endswith("Constraint"):
+                state = "constraint"
+            elif st == "expression":
+                state = "expression"
+            elif st.startswith("animCurveU") or st == "blendWeighted":
+                state = "driven"
+            else:
+                state = "connected"
+            enum = None
+            if typ == "enum":
+                enum = (cmds.attributeQuery(a, node=node, listEnum=True) or [""])[0].split(":")
+            rows.append([a, cmds.attributeQuery(a, node=node, niceName=True), state, locked,
+                         float(val) if not isinstance(val, str) else 0.0, typ, sn, key, comp, enum])
+        except Exception:
+            continue
+    return rows
 
 
 def _sample_live_table(live, blob, warnings, label, nsamp=73, max_drivers=4):

@@ -182,7 +182,7 @@ class Scene:
             md = {"name": xf.name, "path": xf.path, "points": pts.astype(np.float32), "tris": tri,
                   "normals": None if N is None else N.astype(np.float32),
                   "uv": None if uv is None else np.asarray(uv, np.float32).reshape(-1, 2),
-                  "tri_mat": face_mat[poly_rep], "materials": mats}
+                  "tri_mat": face_mat[poly_rep], "tri_face": poly_rep, "materials": mats}
             vis = self._visibility(o)
             if vis is not None:
                 md["vis"] = vis

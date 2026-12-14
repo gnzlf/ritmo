@@ -37,33 +37,116 @@ class ChannelBox(QtWidgets.QTableWidget):
         self.drag = None
         self.viewport().installEventFilter(self)
 
+    # Maya's channel box colours: (background, text)
+    STATE_COLORS = {"locked": ((92, 104, 116), (200, 200, 200)), "blend": ((140, 190, 130), (20, 20, 20)),
+                    "constraint": ((110, 160, 220), (20, 20, 20)), "connected": ((241, 241, 165), (20, 20, 20)),
+                    "expression": ((204, 153, 255), (20, 20, 20)), "driven": ((90, 140, 200), (20, 20, 20)),
+                    "nonkeyable": ((60, 60, 60), (170, 170, 170))}
+    STATE_TIPS = {"locked": "locked", "blend": "blended (pairBlend: keys + constraint, blendParent)",
+                  "constraint": "driven by a constraint", "connected": "connected to another node",
+                  "expression": "driven by an expression", "driven": "set driven key", "nonkeyable": "non-keyable"}
+
+    @staticmethod
+    def _node_rows(inst, name):
+        """Maya channel box rows of a node from the rig export (every keyable attribute, locked and driven ones
+        included, plus the non-keyable ones shown in the channel box). None: older export."""
+        data = getattr(getattr(inst.rig, "prog", None), "data", None)
+        if not data:
+            return None
+        idx = inst.rig.__dict__.get("_cb_rows")
+        if idx is None:
+            idx = {d["name"]: d["channelBox"] for d in data.get("nodes", ()) if d.get("channelBox")}
+            inst.rig._cb_rows = idx
+        return idx.get(name)
+
+    def _live(self, ri, info):
+        """Current value of an attribute that is not a channel (driven / locked): from the evaluated rig when the
+        engine holds the plug, else the value it had in Maya. Display units."""
+        attr, nice, state, locked, val, typ, src, plug, comp = info[:9]
+        inst = self.app.scene.rigs[ri]
+        prog = getattr(inst.rig, "prog", None)
+        if prog is not None and plug:
+            vs = prog.compiler.vslots.get((self._row_node, plug))
+            if vs is not None:
+                k = vs[0] + (comp if comp is not None and comp >= 0 else 0)
+                if k < len(prog.V):
+                    v = float(prog.V[k])
+                    return math.degrees(v) if typ == "angle" else v
+        return float(val)
+
     def refresh(self):
         self._updating = True
         sel = self.app.selection
         cids = []
+        self._row_node = None
         if sel:
             ri, name = sel[-1]
             inst = self.app.scene.rigs[ri]
             node = inst.rig.nodes[name]
-            for an in node.attrs:
-                cid = "%s.%s" % (name, an)
-                if cid in inst.rig.channels:
-                    cids.append((ri, cid, an))
-        if [r[:2] for r in self.rows] != [c[:2] for c in cids]:
+            self._row_node = name
+            rows = self._node_rows(inst, name)
+            shot_cb = ((getattr(inst, "driven", None) or {}).get(name) or {}).get("cb") or {}
+            if rows:
+                for info in rows:
+                    if info[0] in shot_cb:            # driven by a constraint / blendParent made in the Maya shot
+                        info = list(info); info[2], info[6] = shot_cb[info[0]]
+                    cid = "%s.%s" % (name, info[0])
+                    if cid in inst.rig.channels and info[2] == "free" and not info[3]:
+                        cids.append((ri, cid, info[0]))
+                    else:
+                        cids.append((ri, None, tuple(x if not isinstance(x, list) else tuple(x) for x in info)))
+            else:
+                for an in node.attrs:
+                    cid = "%s.%s" % (name, an)
+                    if cid in inst.rig.channels:
+                        cids.append((ri, cid, an))
+        from .theme import KEYED_ON, KEYED, CHANGED
+        if [r[:3] for r in self.rows] != [c[:3] for c in cids]:
             self.setRowCount(len(cids))
             self.setHorizontalHeaderLabels([sel[-1][1] if sel else "", ""])
             for i, (ri, cid, an) in enumerate(cids):
-                it = QtWidgets.QTableWidgetItem(self.app.scene.rigs[ri].rig.channels[cid].nice)
+                if cid is None:
+                    label = an[1]
+                else:
+                    label = self.app.scene.rigs[ri].rig.channels[cid].nice
+                it = QtWidgets.QTableWidgetItem(label)
                 it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)       # Maya: names right-aligned
                 it.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                v = QtWidgets.QTableWidgetItem("")
+                if cid is None:
+                    st = "locked" if an[3] else an[2]
+                    tip = self.STATE_TIPS.get(st, st)
+                    if an[3] and an[2] not in ("free", "nonkeyable"):
+                        tip += ", " + self.STATE_TIPS.get(an[2], an[2])
+                    if an[6]:
+                        tip += "  (%s)" % an[6]
+                    it.setToolTip("%s: %s" % (an[0], tip)); v.setToolTip(it.toolTip())
+                    v.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)     # not editable
+                    if st == "nonkeyable":
+                        it.setForeground(QtGui.QColor(160, 160, 160))
                 self.setItem(i, 0, it)
-                self.setItem(i, 1, QtWidgets.QTableWidgetItem(""))
+                self.setItem(i, 1, v)
             self.rows = cids
         s = self.app.scene
         for i, (ri, cid, an) in enumerate(self.rows):
+            item = self.item(i, 1)
+            if cid is None:                      # locked / driven / non-keyable: Maya's colours, not editable
+                typ, enum = an[5], an[9] if len(an) > 9 else None
+                v = self._live(ri, an)
+                if typ == "enum" and enum:
+                    k = int(round(v)); txt = enum[k] if 0 <= k < len(enum) else str(k)
+                elif typ == "bool":
+                    txt = "on" if v > 0.5 else "off"
+                else:
+                    txt = "%.3f" % v
+                if item.text() != txt:
+                    item.setText(txt)
+                st = "locked" if an[3] else an[2]
+                bg, fg = self.STATE_COLORS.get(st, ((43, 43, 43), (220, 220, 220)))
+                item.setBackground(QtGui.QColor(*bg)); item.setForeground(QtGui.QColor(*fg))
+                continue
             ch = s.rigs[ri].rig.channels[cid]
             v = display_value(ch, s.current_value(ri, cid))
-            item = self.item(i, 1)
             if ch.kind == "enum" and ch.enum:
                 txt = ch.enum[int(round(v))] if 0 <= int(round(v)) < len(ch.enum) else str(v)
             elif ch.kind == "bool":
@@ -73,7 +156,6 @@ class ChannelBox(QtWidgets.QTableWidget):
             if item.text() != txt:
                 item.setText(txt)
             c = s.rigs[ri].curves.get(cid)
-            from .theme import KEYED_ON, KEYED, CHANGED
             fg = QtGui.QColor(220, 220, 220)
             if (ri, cid) in s.pending:
                 bg = QtGui.QColor(*CHANGED); fg = QtGui.QColor(20, 20, 20)
@@ -89,12 +171,15 @@ class ChannelBox(QtWidgets.QTableWidget):
 
     def selected_cids(self):
         rows = sorted({i.row() for i in self.selectedIndexes()})
-        return [(self.rows[r][0], self.rows[r][1]) for r in rows if r < len(self.rows)]
+        return [(self.rows[r][0], self.rows[r][1]) for r in rows if r < len(self.rows) and self.rows[r][1] is not None]
 
     def _edited(self, item):
         if self._updating or item.column() != 1:
             return
         ri, cid, an = self.rows[item.row()]
+        if cid is None:                          # locked / driven attributes are not edited (Maya)
+            self.refresh()
+            return
         ch = self.app.scene.rigs[ri].rig.channels[cid]
         txt = item.text().strip()
         try:
@@ -161,8 +246,10 @@ class _OutlinerDelegate(QtWidgets.QStyledItemDelegate):
             ns = ""
         name = idx.data(QtCore.Qt.DisplayRole) or ""
         col = idx.data(QtCore.Qt.ForegroundRole)
-        hidden = idx.data(HIDDEN_ROLE)
+        hidden = idx.data(HIDDEN_ROLE) or idx.data(DIM_ROLE)
         fm = opt.fontMetrics
+        if idx.data(SHAPE_ROLE):
+            f_ = QtGui.QFont(opt.font); f_.setItalic(True); p.setFont(f_)
         y = r.y() + (r.height() + fm.ascent() - fm.descent()) // 2
         if ns:
             p.setPen(QtGui.QColor(125, 125, 125) if not sel else QtGui.QColor(220, 230, 240))
@@ -265,11 +352,33 @@ NS_ROLE = QtCore.Qt.UserRole + 2
 HIDDEN_ROLE = QtCore.Qt.UserRole + 3
 REF_ROLE = QtCore.Qt.UserRole + 4      # "ref" / "unloaded" for referenced rigs and sets
 VIS_ROLE = QtCore.Qt.UserRole + 5      # True / False: the eye; None: no eye
-OBJ_ROLE = QtCore.Qt.UserRole + 6      # ("rig", ri) ("mesh", ri, mi) ("set", si) ("ctrl", ri, name) ("group", ri, name)
+OBJ_ROLE = QtCore.Qt.UserRole + 6      # ("rig", ri) ("node", ri, name) ("set", si) ("setnode", si, path)
+SHAPE_ROLE = QtCore.Qt.UserRole + 8    # a shape node (Display > Shapes)
+DIM_ROLE = QtCore.Qt.UserRole + 9      # hidden by the eye of the node itself or of a parent
 KIND_NAMES = {"rig": "Referenced rig", "control": "Control (transform + NURBS curve)", "joint": "Joint", "mesh": "Mesh",
               "curve": "NURBS curve", "surface": "NURBS surface", "ik": "IK handle", "locator": "Locator",
               "constraint": "Constraint", "group": "Group (transform)", "set": "Referenced set / props", "camera": "Camera"}
 OUTLINER_ICONS = {}
+
+
+class _OutlinerTree(QtWidgets.QTreeWidget):
+    """Maya's outliner arrows: a small triangle (right = collapsed, down = expanded) on nodes with children."""
+    def drawBranches(self, p, rect, idx):
+        p.fillRect(rect, QtGui.QColor(43, 43, 43))
+        if not self.model().hasChildren(idx):
+            return
+        p.save()
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        cx = rect.right() - self.indentation() / 2.0
+        cy = rect.center().y() + 0.5
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(190, 190, 190))
+        if self.isExpanded(idx):
+            pts = [QtCore.QPointF(cx - 4, cy - 2), QtCore.QPointF(cx + 4, cy - 2), QtCore.QPointF(cx, cy + 3)]
+        else:
+            pts = [QtCore.QPointF(cx - 2, cy - 4), QtCore.QPointF(cx + 3, cy), QtCore.QPointF(cx - 2, cy + 4)]
+        p.drawPolygon(QtGui.QPolygonF(pts))
+        p.restore()
 
 
 class Outliner(QtWidgets.QWidget):
@@ -296,13 +405,17 @@ class Outliner(QtWidgets.QWidget):
         self.show_ns.setToolTip("Show namespaces on every node (Maya: Display > Namespaces)")
         self.show_ns.toggled.connect(lambda _: self.tree.viewport().update())
         top.addWidget(self.show_ns)
+        self.show_shapes = QtWidgets.QToolButton(); self.show_shapes.setText("Shapes"); self.show_shapes.setCheckable(True)
+        self.show_shapes.setToolTip("Show the shape nodes under their transforms (Maya: Display > Shapes)")
+        self.show_shapes.toggled.connect(lambda _: self.rebuild())
+        top.addWidget(self.show_shapes)
         lay.addLayout(top)
-        self.tree = QtWidgets.QTreeWidget()
+        self.tree = _OutlinerTree()
         self.tree.setHeaderHidden(True)
         self.tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.tree.setItemDelegate(_OutlinerDelegate(self.tree))
         self.tree.setMouseTracking(True)
-        self.tree.setIndentation(14)
+        self.tree.setIndentation(16)
         self.tree.setUniformRowHeights(True)
         self.tree.setStyleSheet("QTreeWidget { background: #2b2b2b; border: none; } QTreeView::branch { background: #2b2b2b; }")
         self.tree.itemSelectionChanged.connect(self._sel)
@@ -340,17 +453,18 @@ class Outliner(QtWidgets.QWidget):
         self.items = {}
         only = self.only_ctrls.isChecked()
         import re as _re
-        hidden_ctrls = getattr(self.app.viewport, "hidden_ctrls", set())
+        shapes_on = self.show_shapes.isChecked()
         for ri, inst in enumerate(self.app.scene.rigs):
             ns = inst.namespace
             top = self._item(ns, "rig", "", None, False, None)
             top.setData(0, REF_ROLE, ("ref" if inst.loaded else "unloaded") if getattr(inst, "source", None) else None)
-            top.setData(0, VIS_ROLE, bool(inst.visible))
+            top.setData(0, VIS_ROLE, bool(getattr(inst, "_visible", inst.visible)))
             top.setData(0, OBJ_ROLE, ("rig", ri))
             if getattr(inst, "source", None):
                 top.setToolTip(0, "%s  —  reference to %s%s" % (ns, inst.source, "" if inst.loaded else " (unloaded)"))
             self.tree.addTopLevelItem(top)
             rig = inst.rig
+            hidden = getattr(inst, "hidden_nodes", set())
             ctrl_names = {n.name for n in rig.controls}
             mesh_of = {}
             for mi, m in enumerate(rig.meshes):
@@ -359,25 +473,45 @@ class Outliner(QtWidgets.QWidget):
             outl = data.get("outliner")
             if outl and not only:
                 made = {}
-                for name, par, kind, col, hidden in outl:
+                for row in outl:
+                    name, par, kind, col, mhidden = row[:5]
                     key = (ri, name) if name in ctrl_names else None
                     if kind == "mesh" and name in mesh_of:
                         key = ("mesh", ri, mesh_of[name])
-                    it = self._item(name, "control" if key and key[0] != "mesh" else kind, ns, col, hidden, key)
-                    if key and key[0] == "mesh":
-                        m = rig.meshes[mesh_of[name]]
-                        it.setData(0, VIS_ROLE, m.get("visible", True) is not False)
-                        it.setData(0, OBJ_ROLE, key)
-                    elif key:
-                        it.setData(0, VIS_ROLE, key not in hidden_ctrls)
-                        it.setData(0, OBJ_ROLE, ("ctrl", ri, name))
+                    it = self._item(name, "control" if key and key[0] != "mesh" else kind, ns, col, mhidden, key)
+                    it.setData(0, VIS_ROLE, name not in hidden)          # every node has its eye, like Maya
+                    it.setData(0, OBJ_ROLE, ("node", ri, name))
                     made[name] = it
                     if key:
                         self.items[key] = it
                     else:
                         it.setData(0, QtCore.Qt.UserRole + 7, (ri, name))     # any node: Attribute Editor
-                for name, par, kind, col, hidden in outl:
-                    (made.get(par) or top).addChild(made[name])
+                    if shapes_on:
+                        shp = row[5] if len(row) > 5 else None
+                        if shp is None:
+                            if key and key[0] == "mesh":
+                                shp = [[rig.meshes[key[2]].get("name", name + "Shape"), "mesh"]]
+                            elif name in ctrl_names:
+                                shp = [[name + "Shape", "nurbsCurve"]]
+                            else:
+                                shp = []
+                        for sn, st_ in shp:
+                            sk = {"mesh": "mesh", "nurbsCurve": "curve", "nurbsSurface": "surface",
+                                  "locator": "locator", "camera": "camera"}.get(st_, "group")
+                            sit = self._item(sn, sk, ns, None, mhidden, None)
+                            sit.setData(0, SHAPE_ROLE, True)
+                            sit.setToolTip(0, "%s  —  %s shape of %s" % (sn, st_, name))
+                            if name in ctrl_names:                    # a control's curve shape: the control
+                                sit.setData(0, VIS_ROLE, name not in hidden)
+                                sit.setData(0, OBJ_ROLE, ("node", ri, name))
+                            else:
+                                sit.setData(0, VIS_ROLE, sn not in hidden)
+                                sit.setData(0, OBJ_ROLE, ("node", ri, sn))
+                            sit.setData(0, QtCore.Qt.UserRole + 10, key)        # selecting a shape picks its transform
+                            sit.setData(0, QtCore.Qt.UserRole + 7, (ri, name))
+                            it.addChild(sit)
+                for row in outl:
+                    (made.get(row[1]) or top).addChild(made[row[0]])
             else:
                 def ctl_parent(n):
                     p = n.parent
@@ -389,19 +523,29 @@ class Outliner(QtWidgets.QWidget):
                     if row[3]:
                         cols[row[0]] = row[3]
                 for n in rig.controls:
-                    self.items[(ri, n.name)] = self._item(n.name, "control", ns, cols.get(n.name), False, (ri, n.name))
+                    it = self._item(n.name, "control", ns, cols.get(n.name), False, (ri, n.name))
+                    it.setData(0, VIS_ROLE, n.name not in hidden)
+                    it.setData(0, OBJ_ROLE, ("node", ri, n.name))
+                    self.items[(ri, n.name)] = it
                 for n in rig.controls:
                     p = ctl_parent(n)
                     (self.items[(ri, p.name)] if p is not None and (ri, p.name) in self.items else top).addChild(self.items[(ri, n.name)])
             top.setExpanded(True)
             for i in range(top.childCount()):
                 top.child(i).setExpanded(True)
+            self._dim(top, False)
+        set_paths = {}
+        for g in getattr(self.app.viewport, "mesh_gpu", []) or []:
+            if g.get("static") and g.get("set", -1) >= 0:
+                set_paths.setdefault(g["set"], []).append(g["path"])
         for si, st in enumerate(self.app.scene.sets):
-            it = self._item(st.get("name", "set"), "set", "", None, not st.get("visible", True), None)
+            it = self._item(st.get("name", "set"), "set", "", None, False, None)
             it.setData(0, VIS_ROLE, bool(st.get("visible", True)))
             it.setData(0, OBJ_ROLE, ("set", si))
             it.setData(0, REF_ROLE, "ref" if (st.get("source") or st.get("path")) else None)
             self.tree.addTopLevelItem(it)
+            self._set_children(it, si, st, sorted(set(set_paths.get(si, ()))), shapes_on)
+            self._dim(it, False)
         for ci, cam in enumerate(self.app.scene.cameras):
             it = self._item(cam["name"], "camera", "", None, False, None)
             self.tree.addTopLevelItem(it)
@@ -409,6 +553,44 @@ class Outliner(QtWidgets.QWidget):
         if self.search.text():
             self._filter(self.search.text())
         self.sync()
+
+    def _set_children(self, top, si, st, paths, shapes_on):
+        """The objects of a referenced set as Maya shows them: its groups and meshes, each with its eye."""
+        hidden = set(st.get("hidden") or ())
+        made = {}
+        for path in paths:
+            parts = [x for x in path.split("/") if x]
+            if not parts:
+                continue
+            cur = ""
+            parent = top
+            for k, part in enumerate(parts):
+                cur = cur + "/" + part
+                it = made.get(cur)
+                if it is None:
+                    leaf = k == len(parts) - 1
+                    ns, _, short = part.rpartition(":")
+                    it = self._item(short, "mesh" if leaf else "group", ns, None, False, None)
+                    it.setData(0, VIS_ROLE, cur not in hidden)
+                    it.setData(0, OBJ_ROLE, ("setnode", si, cur))
+                    it.setToolTip(0, cur)
+                    parent.addChild(it)
+                    made[cur] = it
+                    if leaf and shapes_on:
+                        sit = self._item(short + "Shape", "mesh", ns, None, False, None)
+                        sit.setData(0, SHAPE_ROLE, True)
+                        sit.setData(0, VIS_ROLE, cur not in hidden)
+                        sit.setData(0, OBJ_ROLE, ("setnode", si, cur))
+                        it.addChild(sit)
+                parent = it
+
+    def _dim(self, it, parent_off):
+        """Grey out a node hidden by its own eye or by a parent's (Maya outliner)."""
+        own = it.data(0, VIS_ROLE)
+        off = parent_off or own is False
+        it.setData(0, DIM_ROLE, bool(off))
+        for i in range(it.childCount()):
+            self._dim(it.child(i), off)
 
     def _filter(self, text):
         import fnmatch
@@ -451,7 +633,7 @@ class Outliner(QtWidgets.QWidget):
         ctrls, geo = [], []
         node = None
         for it in self.tree.selectedItems():
-            key = it.data(0, QtCore.Qt.UserRole)
+            key = it.data(0, QtCore.Qt.UserRole) or it.data(0, QtCore.Qt.UserRole + 10)
             if not key:
                 node = it.data(0, QtCore.Qt.UserRole + 7) or node
                 continue
@@ -475,27 +657,73 @@ class Outliner(QtWidgets.QWidget):
                 return True
         return super().eventFilter(obj, e)
 
-    def _toggle_visibility(self, it):
-        obj = it.data(0, OBJ_ROLE)
-        on = not bool(it.data(0, VIS_ROLE))
+    def _toggle_visibility(self, it, on=None):
+        """The eye (Maya: H / Shift+H): the clicked node, or every selected node when it is selected."""
+        if on is None:
+            on = not bool(it.data(0, VIS_ROLE))
+        items = self.tree.selectedItems() if it.isSelected() else [it]
+        for x in items:
+            self._set_visible(x.data(0, OBJ_ROLE), on)
+        self.after_visibility()
+
+    def _set_visible(self, obj, on):
         s = self.app.scene
-        vp = self.app.viewport
         if not obj:
             return
         if obj[0] == "rig":
             s.rigs[obj[1]].visible = on
         elif obj[0] == "set":
             s.sets[obj[1]]["visible"] = on
-        elif obj[0] == "mesh":
-            s.rigs[obj[1]].rig.meshes[obj[2]]["visible"] = on
+        elif obj[0] == "setnode":
+            st = s.sets[obj[1]]
+            h = set(st.get("hidden") or ())
+            (h.discard if on else h.add)(obj[2])
+            st["hidden"] = sorted(h)
+        elif obj[0] == "node":
+            inst = s.rigs[obj[1]]
+            h = inst.__dict__.setdefault("hidden_nodes", set())
+            (h.discard if on else h.add)(obj[2])
+        elif obj[0] == "mesh":                          # older callers
+            name = s.rigs[obj[1]].rig.meshes[obj[2]].get("name", "")
+            self._set_visible(("node", obj[1], name), on)
         elif obj[0] == "ctrl":
-            hc = vp.__dict__.setdefault("hidden_ctrls", set())
-            (hc.discard if on else hc.add)((obj[1], obj[2]))
-            vp._cb_data_key = None
-        it.setData(0, VIS_ROLE, on)
-        vp._vis_key = None; vp._vis_base_key = None
-        vp.update()
+            self._set_visible(("node", obj[1], obj[2]), on)
+
+    def after_visibility(self):
+        """Apply the eyes to the viewports and repaint the outliner's eyes and grey names."""
+        app = self.app
+        app.scene.apply_display_layers(getattr(app, "playing", False))
+        for v in getattr(app, "all_viewports", None) or [app.viewport]:
+            v._vis_key = None; v._vis_base_key = None; v._cb_data_key = None
+            v.update()
+        s = app.scene
+
+        def walk(it):
+            obj = it.data(0, OBJ_ROLE)
+            if obj:
+                if obj[0] == "rig":
+                    it.setData(0, VIS_ROLE, bool(getattr(s.rigs[obj[1]], "_visible", True)))
+                elif obj[0] == "set":
+                    it.setData(0, VIS_ROLE, bool(s.sets[obj[1]].get("visible", True)))
+                elif obj[0] == "setnode":
+                    it.setData(0, VIS_ROLE, obj[2] not in set(s.sets[obj[1]].get("hidden") or ()))
+                elif obj[0] == "node":
+                    it.setData(0, VIS_ROLE, obj[2] not in getattr(s.rigs[obj[1]], "hidden_nodes", set()))
+            for i in range(it.childCount()):
+                walk(it.child(i))
+        for i in range(self.tree.topLevelItemCount()):
+            t = self.tree.topLevelItem(i)
+            walk(t)
+            self._dim(t, False)
         self.tree.viewport().update()
+        if hasattr(app, "mark_modified"):
+            app.mark_modified()
+
+    def hide_selected(self, on=False):
+        """Maya: Ctrl+H hides the selection, Shift+H shows it."""
+        for it in self.tree.selectedItems():
+            self._set_visible(it.data(0, OBJ_ROLE), on)
+        self.after_visibility()
 
     def _context_menu(self, pos):
         it = self.tree.itemAt(pos)
@@ -535,10 +763,7 @@ class Outliner(QtWidgets.QWidget):
     def _reload(self, ri):
         ed = self.app.ref_editor
         ed.rebuild()
-        root = ed.tree.topLevelItem(1)
-        ed.tree.clearSelection()
-        if root is not None and ri < root.childCount():
-            root.child(ri).setSelected(True)
+        ed.select(("rig", ri))
         ed.reload()
         self.rebuild()
 

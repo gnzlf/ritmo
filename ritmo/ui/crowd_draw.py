@@ -183,7 +183,7 @@ class CrowdRenderer:
                 gl.glBindVertexArray(m["vao"])
                 if m["groups"]:
                     for first, count, mat, tile in m["groups"]:
-                        md = m["materials"][mat] if mat < len(m["materials"]) else {}
+                        md = m["materials"][mat] if 0 <= mat < len(m["materials"]) else {}
                         col = md.get("color") or m["color"]
                         tid = self.vp.textures.for_material(md, tile, m["base_dirs"]) if self.vp.show_textures else 0
                         gl.glUniform1i(u("useTex"), 1 if tid else 0)

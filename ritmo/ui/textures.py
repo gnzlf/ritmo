@@ -20,11 +20,32 @@ def resolve_path(path, base_dirs=()):
     if os.path.exists(path.replace("<UDIM>", "1001")) or "<UDIM>" not in path and os.path.exists(path):
         return path
     name = os.path.basename(path.replace("\\", "/"))
+    ok = lambda c: os.path.exists(c.replace("<UDIM>", "1001")) or os.path.exists(c) or (
+        "<UDIM>" in c and os.path.isdir(os.path.dirname(c)) and any(
+            f.startswith(os.path.basename(c).split("<UDIM>")[0]) for f in os.listdir(os.path.dirname(c))))
     for b in base_dirs:
+        if not b:
+            continue
         for sub in ("", "textures", "sourceimages", "Textures"):
             cand = os.path.join(b, sub, name)
-            if os.path.exists(cand.replace("<UDIM>", "1001")) or os.path.exists(cand):
+            if ok(cand):
                 return cand
+    # Maya resolves a path from another drive / project root inside the current project: the same relative
+    # path (03_Production/Assets/.../tex.png) under a folder above the Maya file
+    parts = [x for x in path.replace("\\", "/").split("/") if x and not x.endswith(":")]
+    for b in base_dirs:
+        if not b:
+            continue
+        a = os.path.abspath(b)
+        for _ in range(12):
+            for k in range(1, len(parts) - 1):
+                cand = os.path.join(a, *parts[k:])
+                if ok(cand):
+                    return cand.replace("\\", "/")
+            up = os.path.dirname(a)
+            if up == a:
+                break
+            a = up
     return path
 
 

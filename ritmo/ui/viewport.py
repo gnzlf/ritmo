@@ -539,7 +539,10 @@ class Viewport(QOpenGLWidget):
                     self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "dvbo": dvbo, "count": tris.size, "ri": ri, "mi": mi,
                                           "color": m.get("color", [0.62, 0.64, 0.68]), "dynamic": True, "tris": tris, "nv": nv, "last": None,
                                           "remap": remap, "groups": groups, "materials": mats,
-                                          "base_dirs": [m.get("base_dir", "")]})
+                                          "base_dirs": [m.get("base_dir", "")] + [
+                                              os.path.dirname(x) for x in (getattr(inst, "source", None),
+                                                                           (getattr(getattr(rig, "prog", None), "data", None) or {}).get("source"))
+                                              if x]})
                 for n in rig.nodes.values():
                     for shp in n.shapes:
                         pts = shp.get("points") or []
@@ -608,7 +611,7 @@ class Viewport(QOpenGLWidget):
         """Which GPU meshes are drawn on this frame (rig / set visibility, display layers, keyed visibility)."""
         scene = self.app.scene
         base_key = (id(self.mesh_gpu), len(self.mesh_gpu), self.show_sets, tuple(r.visible for r in scene.rigs),
-                    tuple((st.get("visible", True), repr(st.get("layers"))) for st in scene.sets),
+                    tuple((st.get("visible", True), repr(st.get("layers")), tuple(st.get("hidden") or ())) for st in scene.sets),
                     tuple(id(r.mesh_vis) for r in scene.rigs))
         key = (scene.frame, base_key)
         if key == self._vis_key:
@@ -661,6 +664,12 @@ class Viewport(QOpenGLWidget):
     def _static_visible(self, g, st):
         """Maya display layers (hidden layer hides its members and their children) and keyed visibility."""
         playing = getattr(self.app, "playing", False)
+        hid = st.get("hidden")
+        if hid:                                       # outliner eye on a set object or group (its children too)
+            p = g["path"]
+            for h in hid:
+                if p == h or p.startswith(h.rstrip("/") + "/"):
+                    return False
         for name, lay in (st.get("layers") or {}).items():
             off = not lay.get("visible", True) or (playing and not lay.get("playback", True))
             if off and g["parts"] & set(lay.get("members", ())):
@@ -750,7 +759,9 @@ class Viewport(QOpenGLWidget):
         gl.glBindVertexArray(0)
         self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "dvbo": dvbo, "count": idx.size, "ri": -1, "mi": mi,
                               "set": si, "static": True, "bbox": _box_corners(P.min(0), P.max(0)), "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
-                              "base_dirs": [base_dir], "path": m.get("path", m["name"]), "pid": spid,
+                              "base_dirs": [base_dir] + ([os.path.dirname(self.app.scene.sets[si]["source"])]
+                                                         if si < len(self.app.scene.sets) and self.app.scene.sets[si].get("source") else []),
+                              "path": m.get("path", m["name"]), "pid": spid,
                               "pivot": __import__("ritmo.io.sets", fromlist=["x"]).mesh_pivot(P), "anim": m.get("anim"),
                               "vis": m.get("vis"),
                               "parts": {x.split(":")[-1] for x in m.get("path", m["name"]).split("/") if x}})
@@ -1120,7 +1131,7 @@ class Viewport(QOpenGLWidget):
             items = []
             for grp in g["groups"]:
                 first, count, mat, tile = grp[:4]
-                md, dirs = (g["materials"][mat] if mat < len(g["materials"]) else {}), g["base_dirs"]
+                md, dirs = (g["materials"][mat] if 0 <= mat < len(g["materials"]) else {}), g["base_dirs"]
                 c = md.get("color") or g["color"]
                 tid = self.textures.for_material(md, tile, dirs) if self.show_textures else 0
                 # Maya VP2 shades physically based materials (standardSurface) much darker than lambert/blinn
@@ -2304,7 +2315,10 @@ void main() {
         gl.glUniform1f(u("nearP"), near); gl.glUniform1f(u("farP"), far)
         gl.glUniform1f(u("focalCm"), cp["focalLength"] / 10.0)
         gl.glUniform1f(u("fstop"), max(cp["fStop"], 0.1))
-        gl.glUniform1f(u("focus"), cp["focusDistance"] * cp["focusRegionScale"])
+        focus = cp["focusDistance"] * cp["focusRegionScale"]
+        if self.scene_cam is None and not self.cam.overrides().get("focusDistance"):
+            focus = float(self.cam.dist)       # free perspective: what you orbit / dolly to stays sharp
+        gl.glUniform1f(u("focus"), focus)
         gl.glUniform1f(u("sensorCm"), reg[2] / 10.0)
         gl.glUniform1f(u("widthPx"), float(w))
         gl.glUniform1f(u("maxR"), 40.0)
@@ -2938,7 +2952,13 @@ void main() {
             return
         if self.scene_cam is not None:
             self._persp_from_scene_cam()
-        self.cam.dist = max(0.5, self.cam.dist * (0.9 if e.angleDelta().y() > 0 else 1.1))
+        new = self.cam.dist * (0.9 if e.angleDelta().y() > 0 else 1.1)
+        if new < 0.5:                        # at the centre of interest: keep going forward (no wall)
+            fwd = self.cam.target - self.cam.eye()
+            n = float(np.linalg.norm(fwd)) or 1.0
+            self.cam.target = self.cam.target + fwd / n * (0.5 - new + 0.05)
+            new = 0.5
+        self.cam.dist = new
         self.update()
 
     def frame_selection(self):
