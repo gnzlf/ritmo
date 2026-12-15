@@ -123,17 +123,28 @@ class TextureCache:
 def build_render_mesh(tris, tri_uv, tri_mat, uvs, n_materials, udim=True):
     """Split vertices only where UVs differ. Returns (remap, render uvs, index array, groups) where
     groups = [(first index, count, material, udim tile)] sorted so each group is one draw call."""
+    same = tri_uv is tris
     tris = np.asarray(tris, np.int64).reshape(-1, 3)
-    tri_uv = np.asarray(tri_uv, np.int64).reshape(-1, 3)
+    tri_uv = tris if same else np.asarray(tri_uv, np.int64).reshape(-1, 3)
     nt = len(tris)
     if len(tri_mat) != nt:
         tri_mat = np.zeros(nt, np.int64)
     tri_mat = np.clip(np.asarray(tri_mat, np.int64), 0, max(n_materials - 1, 0))
-    pairs = np.stack([tris.ravel(), tri_uv.ravel()], 1)
-    uniq, inv = np.unique(pairs, axis=0, return_inverse=True)
-    remap = uniq[:, 0].astype(np.int64)
-    ruv = uvs[np.clip(uniq[:, 1], 0, len(uvs) - 1)].astype(np.float32)
-    idx = inv.reshape(-1, 3).astype(np.uint32)
+    if same or np.array_equal(tri_uv, tris):
+        # UVs per vertex (sets, props): the used vertices in order, no sort (same result as np.unique)
+        flat = tris.ravel()
+        used = np.zeros(int(flat.max()) + 1 if len(flat) else 0, bool)
+        used[flat] = True
+        remap = np.nonzero(used)[0].astype(np.int64)
+        lut = np.cumsum(used) - 1
+        idx = lut[flat].reshape(-1, 3).astype(np.uint32)
+        ruv = uvs[np.clip(remap, 0, len(uvs) - 1)].astype(np.float32)
+    else:
+        pairs = np.stack([tris.ravel(), tri_uv.ravel()], 1)
+        uniq, inv = np.unique(pairs, axis=0, return_inverse=True)
+        remap = uniq[:, 0].astype(np.int64)
+        ruv = uvs[np.clip(uniq[:, 1], 0, len(uvs) - 1)].astype(np.float32)
+        idx = inv.reshape(-1, 3).astype(np.uint32)
     # UDIM tile per triangle from its UV centroid
     c = ruv[idx].mean(1)
     tiles = (1001 + np.floor(c[:, 0]).astype(np.int64) + 10 * np.floor(c[:, 1]).astype(np.int64)) if udim \

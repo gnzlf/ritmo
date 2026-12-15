@@ -89,10 +89,21 @@ def export_shot(scene, out_dir=None, mayapy=None, timeout=1800):
     return res
 
 
+def _rig_cache_path(rig_file):
+    return os.path.join(cache_dir("rigs"), _key(rig_file, "v%d" % RIG_EXPORT_VERSION) + ".rrig.json")
+
+
+def _rig_cached(rig_file):
+    try:
+        return os.path.exists(_rig_cache_path(rig_file))
+    except OSError:
+        return False
+
+
 def export_rig_cached(rig_file, mayapy=None, timeout=3600, force=False):
     """rig_file (.ma/.mb) -> cached .rrig.json; exported with mayapy only when the file changed."""
     mayapy = mayapy or find_mayapy()
-    out = os.path.join(cache_dir("rigs"), _key(rig_file, "v%d" % RIG_EXPORT_VERSION) + ".rrig.json")
+    out = _rig_cache_path(rig_file)
     if os.path.exists(out) and not force:
         return out, True
     if not mayapy:
@@ -153,20 +164,37 @@ def open_maya_scene(scene, progress=print, mayapy=None):
         raise RuntimeError("Maya (mayapy.exe) was not found on this computer.")
     progress("Reading the shot in Maya…")
     res = export_shot(scene, mayapy=mayapy)
-    rigs = []
+    refs = []
     for ref in res.get("references", []):
         if not ref.get("isRig"):
             continue
         if not os.path.exists(ref["path"]):
             progress("Rig file not found: %s" % ref["path"]); continue
-        progress("Exporting rig %s (only the first time)…" % os.path.basename(ref["path"]))
-        try:
-            path, cached = export_rig_cached(ref["path"], mayapy=mayapy)
-        except Exception as e:          # one bad reference must not stop the shot from opening
+        refs.append(ref)
+    # rigs not exported yet are exported at the same time, one mayapy each (the first time only)
+    todo = sorted({r["path"] for r in refs if not _rig_cached(r["path"])})
+    if todo:
+        progress("Exporting %d rig(s) in Maya (only the first time): %s" % (
+            len(todo), ", ".join(os.path.basename(p) for p in todo)))
+    done = {}
+    from concurrent.futures import ThreadPoolExecutor
+    jobs = int(os.environ.get("TOOLANIM_RIG_EXPORT_JOBS", "3") or 3)   # each mayapy needs a few GB of RAM
+    with ThreadPoolExecutor(max_workers=max(1, min(len(todo), jobs))) as ex:
+        futs = {p: ex.submit(export_rig_cached, p, mayapy) for p in {r["path"] for r in refs}}
+        for p, f in futs.items():
+            try:
+                done[p] = f.result()[0]
+            except Exception as e:      # one bad reference must not stop the shot from opening
+                done[p] = e
+    rigs = []
+    for ref in refs:
+        r = done.get(ref["path"])
+        if isinstance(r, Exception) or r is None:
+            e = r
             progress("Skipped %s: %s" % (ref["namespace"], str(e).splitlines()[-1][:200] if str(e) else e))
             res.setdefault("skipped", []).append(ref["namespace"])
             continue
-        rigs.append((ref["namespace"], path))
+        rigs.append((ref["namespace"], r))
         res.setdefault("rig_sources", {})[ref["namespace"]] = ref["path"]     # the Maya file it references
     res["rig_files"] = rigs
     return res

@@ -35,6 +35,48 @@ def _apply_materials(meshes, side):
         m["materials"] = mats
 
 
+SET_CACHE_VERSION = 1      # bump when the meshes read from an Alembic change shape
+
+
+def _cache_file(path):
+    import hashlib
+    from ..app_paths import data_dir
+    parts = []
+    for f in (path, path + ".materials.json"):
+        try:
+            st = os.stat(f)
+            parts.append("%d|%d" % (st.st_size, st.st_mtime_ns))
+        except OSError:
+            parts.append("-")
+    h = hashlib.sha1(("%s|%s|v%d" % (os.path.normcase(os.path.abspath(path)), "|".join(parts),
+                                     SET_CACHE_VERSION)).encode()).hexdigest()[:16]
+    d = os.path.join(data_dir(), "maya_cache", "sets")
+    return os.path.join(d, "%s_%s.pkl" % (os.path.splitext(os.path.basename(path))[0][:40], h))
+
+
+def _disk_cache(path, value=None):
+    """The meshes of an Alembic already read, kept next to the Maya cache: a set opens at once the next time.
+    Keyed by the file's size and date, so a new export is read again."""
+    import pickle
+    if os.environ.get("TOOLANIM_NO_SET_CACHE"):
+        return None
+    try:
+        f = _cache_file(path)
+        if value is None:
+            if not os.path.exists(f):
+                return None
+            with open(f, "rb") as fh:
+                return pickle.load(fh)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        tmp = f + ".tmp"
+        with open(tmp, "wb") as fh:
+            pickle.dump(value, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, f)
+    except Exception:          # a cache never stops a set from loading
+        return None
+    return None
+
+
 def load(path):
     """(meshes, cameras) in Maya units. Meshes carry a stable 'path' used to key overrides."""
     ext = os.path.splitext(path)[1].lower()
@@ -42,11 +84,16 @@ def load(path):
         from . import fbx
         return fbx.load(path)[0], []
     if ext == ".abc":
+        cached = _disk_cache(path)
+        if cached is not None:
+            return cached
         from .abc_scene import Scene
         sc = Scene(path)
         meshes = sc.meshes(None)
         _apply_materials(meshes, path + ".materials.json")
-        return meshes, sc.cameras()
+        res = (meshes, sc.cameras())
+        _disk_cache(path, res)
+        return res
     if ext in (".usd", ".usda", ".usdc", ".usdz"):
         from . import usd
         return usd.load(path)

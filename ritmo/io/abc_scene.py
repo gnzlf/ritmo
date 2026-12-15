@@ -79,15 +79,20 @@ class Scene:
         return m, inh
 
     def world(self, obj, t):
-        chain = []
-        o = obj
-        while o is not None and o.name:
-            chain.append(o); o = o.parent
-        m = np.identity(4)
-        for o in reversed(chain):
-            if o.schema.startswith("AbcGeom_Xform"):
-                local, inh = self._xform(o, t)
+        """World matrix of obj at time t. Parents are shared by many meshes: each (node, time) is computed once."""
+        cache = self.__dict__.setdefault("_world_cache", {})
+        key = (id(obj), t)
+        m = cache.get(key)
+        if m is not None:
+            return m
+        if obj is None or not obj.name:
+            m = np.identity(4)
+        else:
+            m = self.world(obj.parent, t)
+            if obj.schema.startswith("AbcGeom_Xform"):
+                local, inh = self._xform(obj, t)
                 m = local @ m if inh else local
+        cache[key] = m
         return m
 
     def times(self):

@@ -7,6 +7,7 @@ Curves keep Maya's exact tangent slopes; un-keyed control channels are written a
 import json
 import os
 import sys
+import time
 
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
@@ -277,29 +278,78 @@ def export_props(path, start, end):
     return len(roots)
 
 
-def _mesh_vis_tracks(start, end):
+_VIS_ATTRS = ("visibility", "lodVisibility", "overrideEnabled", "overrideVisibility")
+
+
+def _mesh_vis_tracks(start, end, namespaces=None):
     """Per referenced rig: visibility of each display mesh on every frame of the shot (keyed visibility,
-    parents, display layers), so the engine shows exactly the meshes Maya shows."""
-    try:
-        from ritmo_export import _mesh_visible
-    except ImportError:
-        return {}
-    out = {}
+    parents, display layers), so the engine shows exactly the meshes Maya shows.
+    Only the meshes of the rigs (`namespaces`), and only the nodes whose visibility is connected (keys,
+    drivers, display layers with driven visibility) are evaluated per frame (getAttr -time, no scene
+    evaluation); the rest are read once. Same answer as asking ritmo_export._mesh_visible every frame."""
     shapes = []
     for m in cmds.ls(type="mesh", long=True, noIntermediate=True) or []:
+        ns, name = _split(m)
+        if namespaces is not None and ns not in namespaces:
+            continue
         if cmds.referenceQuery(m, isNodeReferenced=True):
-            ns, name = _split(m)
             shapes.append((ns, name, m))
     if not shapes:
-        return out
-    keep = cmds.currentTime(q=True)
-    tracks = {(ns, name): [] for ns, name, m in shapes}
-    for f in range(start, end + 1):
-        cmds.currentTime(f, edit=True, update=True)
-        for ns, name, m in shapes:
-            tracks[(ns, name)].append(1 if _mesh_visible(m) else 0)
-    cmds.currentTime(keep, edit=True)
-    for (ns, name), tr in tracks.items():
+        return {}
+    frames = list(range(start, end + 1))
+    n = len(frames)
+    node_state = {}            # dag node -> list of 0 / 1 per frame (None = always visible)
+
+    def connected(plug):
+        try:
+            return bool(cmds.listConnections(plug, s=True, d=False))
+        except Exception:
+            return False
+
+    def value(plug, dyn, i):
+        return cmds.getAttr(plug, time=frames[i]) if dyn else cmds.getAttr(plug)
+
+    def state(q):
+        st = node_state.get(q)
+        if st is not None or q in node_state:
+            return st
+        try:
+            dyn = {a: connected(q + "." + a) for a in _VIS_ATTRS}
+            layers = []
+            for lay in cmds.listConnections(q + ".drawOverride", type="displayLayer") or []:
+                layers.append((lay, connected(lay + ".visibility")))
+            moving = any(dyn.values()) or any(d for _, d in layers)
+            out = []
+            first = None
+            for i in range(n):
+                if not moving and first is not None:
+                    out.append(first); continue
+                vis = 1
+                if not value(q + ".visibility", dyn["visibility"], i) or not value(q + ".lodVisibility", dyn["lodVisibility"], i):
+                    vis = 0
+                elif value(q + ".overrideEnabled", dyn["overrideEnabled"], i) and not value(q + ".overrideVisibility", dyn["overrideVisibility"], i):
+                    vis = 0
+                else:
+                    for lay, ld in layers:
+                        if not (cmds.getAttr(lay + ".visibility", time=frames[i]) if ld else cmds.getAttr(lay + ".visibility")):
+                            vis = 0
+                            break
+                out.append(vis)
+                first = vis
+            st = None if all(out) else out
+        except Exception:
+            st = None              # as _mesh_visible: an attribute that cannot be read does not hide
+        node_state[q] = st
+        return st
+
+    out = {}
+    for ns, name, m in shapes:
+        parts = m.split("|")
+        tr = [1] * n
+        for i in range(2, len(parts) + 1):
+            st = state("|".join(parts[:i]))
+            if st is not None:
+                tr = [a & b for a, b in zip(tr, st)]
         out.setdefault(ns, {})[name] = tr
     return out
 
@@ -479,20 +529,23 @@ def export_animation(path):
             ro = cmds.getAttr(node + ".rotateOrder")
             if ro:
                 r["rotateOrders"][name] = ro
+    tick("  control curves")
     start = int(cmds.playbackOptions(q=True, minTime=True)); end = int(cmds.playbackOptions(q=True, maxTime=True))
     try:
-        vis = _mesh_vis_tracks(start, end)
+        vis = _mesh_vis_tracks(start, end, set(rigs))
     except Exception as e:
         print("mesh visibility export failed:", e)
         vis = {}
     for ns, r in rigs.items():
         if ns in vis:
             r["meshVisibility"] = {"start": start, "tracks": vis[ns]}
+    tick("  mesh visibility")
     try:
         for ns, rp in _root_parents(set(rigs), start, end).items():
             rigs[ns]["rootParent"] = rp
     except Exception as e:
         print("rig placement export failed:", e)
+    tick("  rig placement")
     try:
         driven = _shot_driven(set(rigs))
         if driven:
@@ -501,6 +554,7 @@ def export_animation(path):
                 rigs[ns]["driven"] = d
     except Exception as e:
         print("shot-driven export failed:", e)
+    tick("  shot-driven bake")
     data = {"format": "ritmo-anim", "version": 1, "fps": _fps(),
             "start": int(cmds.playbackOptions(q=True, minTime=True)), "end": int(cmds.playbackOptions(q=True, maxTime=True)),
             "source": os.path.basename(cmds.file(q=True, sceneName=True) or ""), "rigs": list(rigs.values())}
@@ -552,23 +606,38 @@ def export_cameras(path, start=None, end=None):
     return data
 
 
+_T0 = [time.time()]
+
+
+def tick(what):
+    """Time of each step (in the mayapy log): where opening a shot spends its time."""
+    t = time.time()
+    print("RITMO_TIME %-22s %7.1fs" % (what, t - _T0[0]))
+    sys.stdout.flush()
+    _T0[0] = t
+
+
 def export_shot(out_dir):
     os.makedirs(out_dir, exist_ok=True)
     anim = os.path.join(out_dir, "shot.ranim.json")
     cams = os.path.join(out_dir, "shot.rcam.json")
     a = export_animation(anim)
+    tick("animation")
     c = export_cameras(cams)
+    tick("cameras")
     props = os.path.join(out_dir, "props.abc")
     try:
         nprops = export_props(props, a["start"], a["end"])
     except Exception as e:            # props are a bonus: never lose the animation because of them
         print("props export failed:", e)
         nprops = 0
+    tick("props")
     try:
         sets = export_sets(out_dir, a["start"], a["end"])
     except Exception as e:
         print("sets export failed:", e)
         sets = []
+    tick("sets")
     layers = os.path.join(out_dir, "layers.json")
     try:
         display_layers(layers)
@@ -836,5 +905,7 @@ if __name__ == "__main__":
             print("RITMO_SHOT", json.dumps(build_scene(json.load(fh))))
         sys.exit(0)
     scene, out = sys.argv[1], sys.argv[2]
+    tick("maya start")
     cmds.file(scene, open=True, force=True, prompt=False, ignoreVersion=True)
+    tick("open scene")
     print("RITMO_SHOT", json.dumps(export_shot(out)))

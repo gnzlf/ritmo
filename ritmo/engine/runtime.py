@@ -1,5 +1,6 @@
 """High level wrapper around a compiled rig program."""
 import math
+import os
 
 import numpy as np
 from numba import njit
@@ -31,11 +32,58 @@ def _propagate(uptr, uidx, seeds, n):
     return dirty
 
 
+def _compile_key(path):
+    """The rig file, its geometry sidecar and the engine's own code: any change compiles the rig again."""
+    import hashlib
+    h = hashlib.sha1(os.path.normcase(os.path.abspath(path)).encode())
+    for f in (path, os.path.splitext(os.path.splitext(path)[0])[0] + ".rgeo"):
+        try:
+            st = os.stat(f)
+            h.update(("%d|%d" % (st.st_size, st.st_mtime_ns)).encode())
+        except OSError:
+            h.update(b"-")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in sorted(os.listdir(here)):
+        if name.endswith(".py"):
+            with open(os.path.join(here, name), "rb") as fh:
+                h.update(fh.read())
+    return h.hexdigest()[:16]
+
+
+def _compiled(path):
+    """(Compiler, program) of a rig. Compiling a production rig takes seconds: the result is kept on disk
+    and read back the next time the same rig is opened."""
+    import pickle
+    f = None
+    if not os.environ.get("TOOLANIM_NO_RIG_CACHE"):
+        try:
+            from ..app_paths import data_dir
+            d = os.path.join(data_dir(), "maya_cache", "compiled")
+            base = os.path.splitext(os.path.basename(path))[0][:40]
+            f = os.path.join(d, "%s_%s.pkl" % (base, _compile_key(path)))
+            if os.path.exists(f):
+                with open(f, "rb") as fh:
+                    return pickle.load(fh)
+        except Exception:
+            f = None if f is None else f
+    c = Compiler(path)
+    prog = c.compile()
+    if f:
+        try:
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            tmp = f + ".tmp"
+            with open(tmp, "wb") as fh:
+                pickle.dump((c, prog), fh, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, f)
+        except Exception:          # a cache never stops a rig from opening
+            pass
+    return c, prog
+
+
 class RigProgram:
     def __init__(self, path):
         self.path = path
-        c = Compiler(path)
-        prog = c.compile()
+        c, prog = _compiled(path)
         self.compiler = c
         self.warnings = c.warnings
         self.P = prog["P"]; self.V0 = prog["V"]; self.G0 = prog["G"]; self.D = prog["D"]; self.I = prog["I"]

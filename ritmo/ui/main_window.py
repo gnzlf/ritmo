@@ -1891,7 +1891,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_panels()
         self._on_invalidate()
 
-    def reference_set(self, path=None):
+    def reference_set(self, path=None, rebuild=True):
         if not path:
             from ..io.sets import SET_FILTER
             path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Reference set or prop", "", SET_FILTER)
@@ -1899,6 +1899,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         t0 = time.time()
         st = self.scene.add_set(path)
+        if not rebuild:          # the caller rebuilds the viewport once for several sets
+            return st
         self.viewport.rebuild()
         n = sum(1 for g in self.viewport.mesh_gpu if g.get("set") == len(self.scene.sets) - 1)
         self.status.showMessage("Referenced %s: %d meshes in %.1fs" % (st["name"], n, time.time() - t0), 5000)
@@ -2046,19 +2048,21 @@ class MainWindow(QtWidgets.QMainWindow):
         nsets0 = len(self.scene.sets)
         for st in res.get("sets", []):           # referenced sets of the shot, one entry each
             if os.path.normcase(st["abc"]) not in have:
-                self.reference_set(st["abc"])
+                self.reference_set(st["abc"], rebuild=False)
                 if self.scene.sets:
                     self.scene.sets[-1]["name"] = st["namespace"] or os.path.basename(st["path"])
                     self.scene.sets[-1]["source"] = st["path"]
         if res.get("props"):
             if os.path.normcase(res["props"]) not in have:
-                self.reference_set(res["props"])
+                self.reference_set(res["props"], rebuild=False)
                 if self.scene.sets:
                     self.scene.sets[-1]["name"] = "scene props"
         for k, v in layers.items():                # Maya display layers drive what is shown, like in Maya
             self.scene.shot_layers.setdefault(k, dict(v))
         for st in self.scene.sets[nsets0:]:
             st["layers"] = self.scene.shot_layers
+        if len(self.scene.sets) > nsets0:
+            self.viewport.rebuild()          # once for every set of the shot
         self.scene.apply_display_layers(False)
         if layers:
             self.viewport.update()
