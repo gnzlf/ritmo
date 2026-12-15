@@ -1,6 +1,7 @@
 """Maya-like main window layout.
 
-Top: menu bar, Status Line (menu set, file, undo, tween) and the Shelf (tabs of buttons).
+Top: menu bar, Status Line (as Maya's: menu set, file, undo, selection mode and mask, input line, panel
+toggles) and the Shelf (tabs of buttons, the Tween slider).
 Left: Outliner / pose library / picker... (tabbed docks).  Right: Channel Box over the Layer Editor.
 Bottom, full width like Maya: Time Slider (+ current frame + playback controls), Range Slider (animation /
 playback ranges, fps, auto key) and the Command Line; the Help Line is the status bar.
@@ -122,59 +123,153 @@ def _btn(text, tip, fn, w=None, checkable=False):
 
 
 # ----------------------------------------------------------------------------- top: status line + shelf
+STATUS_QSS = """
+QToolButton#statusIcon { border: 1px solid transparent; border-radius: 2px; padding: 1px; background: transparent; }
+QToolButton#statusIcon:hover { background: rgba(128, 128, 128, 70); }
+QToolButton#statusIcon:checked { background: rgba(90, 90, 90, 150); border: 1px solid rgba(60, 60, 60, 160); }
+QToolButton#statusIcon:disabled { background: transparent; }
+QToolButton#statusMenu { border: none; padding: 0px; background: transparent; }
+QToolButton#statusMenu::menu-indicator { image: none; }
+QFrame#statusSep { color: #3a3a3a; }
+"""
+
+
+def _sicon(kind, tip, fn=None, checkable=False):
+    from . import statusicons
+    b = QtWidgets.QToolButton()
+    b.setObjectName("statusIcon")
+    b.setIcon(statusicons.icon(kind))
+    b.setIconSize(QtCore.QSize(20, 20))
+    b.setFixedSize(26, 26)
+    b.setToolTip(tip)
+    b.setCheckable(checkable)
+    b.setFocusPolicy(QtCore.Qt.NoFocus)
+    if fn is not None:
+        (b.toggled if checkable else b.clicked).connect(fn)
+    return b
+
+
+def _sep(st):
+    """Maya's status line separator: a thin groove you can click to collapse the group (here just the groove)."""
+    f = QtWidgets.QFrame(); f.setObjectName("statusSep")
+    f.setFrameShape(QtWidgets.QFrame.VLine); f.setFrameShadow(QtWidgets.QFrame.Sunken)
+    f.setFixedWidth(8)
+    st.addWidget(f)
+
+
+def select_by_name(app, text):
+    """Maya input line "Select by name": wildcards (* ?) on control names, with or without the rig namespace."""
+    import fnmatch
+    pats = [t for t in text.replace(",", " ").split() if t]
+    if not pats:
+        return []
+    hits = []
+    for ri, n in getattr(app.viewport, "pick_targets", []):      # every selectable control of the scene
+        name = getattr(n, "name", n)
+        short = name.split("|")[-1]
+        full = "%s:%s" % (app.scene.rigs[ri].namespace, short)
+        if any(fnmatch.fnmatchcase(short, pt) or fnmatch.fnmatchcase(full, pt) for pt in pats):
+            hits.append((ri, name))
+    app.set_selection(hits)
+    app.status.showMessage("Select by name: %d selected" % len(hits), 3000)
+    return hits
+
+
 def build_top(app):
+    """Maya's Status Line, in Maya's order: menu set | new open save | undo redo | selection mode (hierarchy,
+    object, component) | selection mask (menu + object types) | ... | input line (select by name) | Attribute
+    Editor, Tool Settings, Channel Box toggles."""
     st = _tb(app, "Status Line")
+    st.setStyleSheet(STATUS_QSS)
+    st.setIconSize(QtCore.QSize(20, 20))
     menuset = QtWidgets.QComboBox()
     menuset.addItems(["Animation", "Rigging", "Modeling"])
     menuset.setToolTip("Menu set (toolanim is an animation tool: menus stay the animation ones)")
     menuset.setFixedWidth(110)
     st.addWidget(menuset)
-    st.addSeparator()
-    for sp, tip, fn in ((QtWidgets.QStyle.SP_FileIcon, "New scene", getattr(app, "new_scene", None)),
-                        (QtWidgets.QStyle.SP_DialogOpenButton, "Open scene (Ctrl+O)", app.open_scene),
-                        (QtWidgets.QStyle.SP_DialogSaveButton, "Save scene (Ctrl+S)", app.save_scene)):
-        if fn is None:
-            continue
-        a = st.addAction(_icon(app, sp), "")
-        a.setToolTip(tip)
-        a.triggered.connect(lambda _=False, f=fn: f())
-    st.addSeparator()
-    a = st.addAction(_icon(app, QtWidgets.QStyle.SP_ArrowBack), ""); a.setToolTip("Undo (Z / Ctrl+Z)"); a.triggered.connect(app.undo)
-    a = st.addAction(_icon(app, QtWidgets.QStyle.SP_ArrowForward), ""); a.setToolTip("Redo (Shift+Z / Ctrl+Y)"); a.triggered.connect(app.redo)
-    st.addSeparator()
-    st.addWidget(QtWidgets.QLabel(" Tween "))
-    app.tween = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-    app.tween.setRange(-25, 125); app.tween.setValue(50); app.tween.setFixedWidth(160)
-    app.tween.setToolTip("Breakdown between previous and next key for selected controls")
-    app.tween.sliderPressed.connect(app.scene.checkpoint)
-    app.tween.sliderMoved.connect(app._tween)
-    st.addWidget(app.tween)
-    for v in (0, 25, 50, 75, 100):
-        st.addWidget(_btn("%d" % v, "Tween %d%%" % v, lambda _=None, x=v: (app.scene.checkpoint(), app._tween(x)), 40))
-    app.ghost_act = app.vpanel.acts["ghosts"]
-    st.addSeparator()
-    app.eval_combo = QtWidgets.QComboBox(); app.eval_combo.addItems(["Parallel", "DG"])
-    app.eval_combo.setToolTip("Evaluation mode (Maya): Parallel = characters in parallel threads + incremental "
-                              "evaluation; DG = one after the other, every node every time")
-    app.eval_combo.currentIndexChanged.connect(lambda i: app.set_evaluation(mode="parallel" if i == 0 else "dg"))
-    st.addWidget(app.eval_combo)
-    app.cache_btn = QtWidgets.QToolButton(); app.cache_btn.setText("Cache"); app.cache_btn.setCheckable(True)
-    app.cache_btn.setToolTip("Cached Playback (Maya): frames are evaluated in the background and played from memory")
-    app.cache_btn.toggled.connect(lambda on: app.set_evaluation(cached=on))
-    st.addWidget(app.cache_btn)
-    # Maya status line: selection mask by object type
-    st.addSeparator()
-    st.addWidget(QtWidgets.QLabel(" Select "))
-    app.mask_buttons = {}
-    for key, text, tip in (("curves", "Ctrl", "Select controls (NURBS curves); clicking a body picks its control"),
-                           ("joints", "Jnt", "Select joints (joint controls, when joints are shown)"),
-                           ("geometry", "Geo", "Select geometry: clicking a mesh selects the mesh"),
-                           ("sets", "Set", "Select set objects and props (set dressing)")):
-        b = _btn(text, tip, None, 34, checkable=True)
-        b.setChecked(bool(app.viewport.sel_mask[key]))
-        b.toggled.connect(lambda on, k=key: app.viewport.set_select_mask(k, on))
-        app.mask_buttons[key] = b
+    _sep(st)
+    for kind, tip, fn in (("new", "Create a new scene", getattr(app, "new_scene", None)),
+                          ("open", "Open a scene (Ctrl+O)", app.open_scene),
+                          ("save", "Save the current scene (Ctrl+S)", app.save_scene)):
+        if fn is not None:
+            st.addWidget(_sicon(kind, tip, lambda _=False, f=fn: f()))
+    _sep(st)
+    st.addWidget(_sicon("undo", "Undo (Z / Ctrl+Z)", lambda _=False: app.undo()))
+    st.addWidget(_sicon("redo", "Redo (Shift+Z / Ctrl+Y)", lambda _=False: app.redo()))
+    _sep(st)
+    # selection mode: hierarchy / object / component (Maya F8 toggles object / component)
+    app.selmode_buttons = {}
+    grp = QtWidgets.QButtonGroup(st); grp.setExclusive(True)
+    for key, tip in (("hierarchy", "Select by hierarchy and combinations (not used in toolanim: controls are picked)"),
+                     ("object", "Select by object type (F8)"),
+                     ("component", "Select by component type: vertices of the selected polygon model (F9)")):
+        b = _sicon(key, tip, checkable=True)
+        grp.addButton(b)
+        b.setChecked(key == "object")
+        b.setEnabled(key != "hierarchy")
+        app.selmode_buttons[key] = b
         st.addWidget(b)
+    app.selmode_buttons["object"].toggled.connect(lambda on: on and app.model_mode != "object" and app.set_model_mode("object"))
+    app.selmode_buttons["component"].toggled.connect(lambda on: on and app.model_mode == "object" and app.set_model_mode("vertex"))
+    _sep(st)
+    # selection mask: the menu (all on / off, set dressing) and one button per object type, as in Maya
+    app.mask_buttons = {}
+    mb = QtWidgets.QToolButton(); mb.setObjectName("statusMenu")
+    from . import statusicons
+    mb.setIcon(statusicons.icon("mask_menu")); mb.setIconSize(QtCore.QSize(14, 20)); mb.setFixedSize(16, 26)
+    mb.setToolTip("Set the object selection mask")
+    mb.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+    mmenu = QtWidgets.QMenu(mb)
+    mmenu.addAction("All objects on", lambda: app.set_select_mask(True, True, True, True))
+    mmenu.addAction("All objects off", lambda: app.set_select_mask(False, False, False, False))
+    mmenu.addSeparator()
+    sets_act = mmenu.addAction("Set dressing (sets and props)")
+    sets_act.setCheckable(True)
+    sets_act.setChecked(bool(app.viewport.sel_mask["sets"]))
+    sets_act.toggled.connect(lambda on: app.viewport.set_select_mask("sets", on))
+    app.mask_buttons["sets"] = sets_act
+    mb.setMenu(mmenu)
+    st.addWidget(mb)
+    for kind, key, tip in (("handles", None, "Select handle objects (none in toolanim scenes)"),
+                           ("joints", "joints", "Select joint objects (joint controls, when joints are shown)"),
+                           ("curves", "curves", "Select curve objects: the rig controls"),
+                           ("surfaces", "geometry", "Select surface objects: clicking a mesh selects the mesh"),
+                           ("deformations", None, "Select deformation objects (none in toolanim scenes)"),
+                           ("dynamics", None, "Select dynamic objects (none in toolanim scenes)"),
+                           ("rendering", None, "Select rendering objects (none in toolanim scenes)"),
+                           ("misc", None, "Select miscellaneous objects (none in toolanim scenes)")):
+        b = _sicon(kind, tip, checkable=True)
+        if key is None:
+            b.setEnabled(False)
+        else:
+            b.setChecked(bool(app.viewport.sel_mask[key]))
+            b.toggled.connect(lambda on, k=key: app.viewport.set_select_mask(k, on))
+            app.mask_buttons[key] = b
+        st.addWidget(b)
+    _sep(st)
+    spacer = QtWidgets.QWidget(); spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+    st.addWidget(spacer)
+    # input line: select by name
+    mode = QtWidgets.QComboBox(); mode.addItems(["Select by name"]); mode.setMinimumWidth(132)
+    mode.setToolTip("Input line mode")
+    st.addWidget(mode)
+    app.input_line = QtWidgets.QLineEdit(); app.input_line.setFixedWidth(170)
+    app.input_line.setPlaceholderText("*_ctrl  rig:Head*")
+    app.input_line.setToolTip("Select by name: controls matching the name (wildcards * ?), with or without the rig namespace")
+    app.input_line.returnPressed.connect(lambda: select_by_name(app, app.input_line.text()))
+    st.addWidget(app.input_line)
+    _sep(st)
+
+    def tool_settings():
+        dock = {"skinpaint": "Paint Skin Weights", "sculpt": "Sculpt", "pencil": "Grease Pencil"}.get(app.viewport.tool)
+        if dock:
+            app.toggle_dock(dock)
+        else:
+            app.status.showMessage("The current tool has no settings", 3000)
+    st.addWidget(_sicon("outliner", "Show / hide the Outliner", lambda _=False: app.toggle_dock("Outliner")))
+    st.addWidget(_sicon("attr_editor", "Show / hide the Attribute Editor", lambda _=False: app.toggle_dock("Attribute Editor")))
+    st.addWidget(_sicon("tool_settings", "Show / hide the Tool Settings", lambda _=False: tool_settings()))
+    st.addWidget(_sicon("channel_box", "Show / hide the Channel Box / Layer Editor", lambda _=False: app.toggle_dock("Channel Box")))
 
     app.addToolBarBreak(QtCore.Qt.TopToolBarArea)
     sh = _tb(app, "Shelf")
@@ -190,6 +285,9 @@ def build_top(app):
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setSpacing(2)
         for text, tip, fn in items:
+            if isinstance(text, QtWidgets.QWidget):
+                lay.addWidget(text)
+                continue
             if text == "|":
                 f = QtWidgets.QFrame(); f.setFrameShape(QtWidgets.QFrame.VLine); lay.addWidget(f)
                 continue
@@ -203,7 +301,20 @@ def build_top(app):
     def dock_toggle(title):
         return lambda: app.toggle_dock(title)
 
+    # Tween slider (was on the status line; Maya keeps the status line for scene / selection tools)
+    tw = QtWidgets.QWidget(); twl = QtWidgets.QHBoxLayout(tw); twl.setContentsMargins(0, 0, 0, 0); twl.setSpacing(2)
+    twl.addWidget(QtWidgets.QLabel("Tween"))
+    app.tween = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+    app.tween.setRange(-25, 125); app.tween.setValue(50); app.tween.setFixedWidth(140)
+    app.tween.setToolTip("Breakdown between previous and next key for selected controls")
+    app.tween.sliderPressed.connect(app.scene.checkpoint)
+    app.tween.sliderMoved.connect(app._tween)
+    twl.addWidget(app.tween)
+    for v in (0, 25, 50, 75, 100):
+        twl.addWidget(_btn("%d" % v, "Tween %d%%" % v, lambda _=None, x=v: (app.scene.checkpoint(), app._tween(x)), 30))
+    app.ghost_act = app.vpanel.acts["ghosts"]
     shelf("Animation", [
+        (tw, "", None),
         ("Key", "Set key on the selected controls (S)", lambda: app.key_selected()),
         ("Key T", "Key translate (Shift+W)", lambda: app.key_selected("t")),
         ("Key R", "Key rotate (Shift+E)", lambda: app.key_selected("r")),
@@ -319,6 +430,15 @@ def _range_slider(app):
     app.fps_spin.setSuffix(" fps"); app.fps_spin.setFixedWidth(84)
     app.fps_spin.valueChanged.connect(lambda v: setattr(app.scene, "fps", v))
     lay.addWidget(app.fps_spin)
+    app.eval_combo = QtWidgets.QComboBox(); app.eval_combo.addItems(["Parallel", "DG"])
+    app.eval_combo.setToolTip("Evaluation mode (Maya): Parallel = characters in parallel threads + incremental "
+                              "evaluation; DG = one after the other, every node every time")
+    app.eval_combo.currentIndexChanged.connect(lambda i: app.set_evaluation(mode="parallel" if i == 0 else "dg"))
+    lay.addWidget(app.eval_combo)
+    app.cache_btn = QtWidgets.QToolButton(); app.cache_btn.setText("Cache"); app.cache_btn.setCheckable(True)
+    app.cache_btn.setToolTip("Cached Playback (Maya): frames are evaluated in the background and played from memory")
+    app.cache_btn.toggled.connect(lambda on: app.set_evaluation(cached=on))
+    lay.addWidget(app.cache_btn)
     app.autokey_act = QtGui.QAction("Auto key", app, checkable=True, checked=True)
     app.autokey_act.setToolTip("Auto key (Maya: the key button at the right of the range slider)")
     app.autokey_act.toggled.connect(lambda v: setattr(app, "autokey", v))

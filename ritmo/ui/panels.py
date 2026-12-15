@@ -874,6 +874,18 @@ class GraphCanvas(QtWidgets.QWidget):
             cache = self._pcache = {}           # a curve is sampled again only when it or the view changes
             self._pcache_view = view
         used = set()
+        from ..core import buffercurves
+        for ri, cid, c, ch, col in self.curves():
+            b = buffercurves.get(self.app.scene, ri, cid) if getattr(self.ed, "show_buffers", True) else None
+            if b is not None and b.keys:
+                bp = QtGui.QPainterPath()
+                n = max(2, self.width() // 4)
+                for i in range(n + 1):
+                    t = self.x0 + (self.x1 - self.x0) * i / n
+                    y = self.ty(self.disp(ch, b.evaluate(t)))
+                    (bp.moveTo if i == 0 else bp.lineTo)(self.tx(t), y)
+                p.setPen(QtGui.QPen(QtGui.QColor(140, 140, 140, 170), 1.0))
+                p.drawPath(bp)
         for ri, cid, c, ch, col in self.curves():
             ck = (ri, cid)
             used.add(ck)
@@ -1294,6 +1306,9 @@ class GraphEditor(QtWidgets.QWidget):
         bl.addSpacing(10)
         tb("Break", "Break tangents (B)", lambda: self.canvas.set_broken(True))
         tb("Unify", "Unify tangents (U)", lambda: self.canvas.set_broken(False))
+        bl.addSpacing(10)
+        tb("Buffer", "Buffer Curve Snapshot: keep a copy of the shown curves (drawn grey behind them)", self.buffer_snapshot)
+        tb("Swap", "Swap Buffer Curve: exchange the shown curves with their buffer copy", self.buffer_swap)
         bl.addStretch(1)
         outer.addWidget(bar)
         split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
@@ -1310,6 +1325,7 @@ class GraphEditor(QtWidgets.QWidget):
         outer.addWidget(split, 1)
         self.cids = []
         self._shown = None
+        self.show_buffers = True
 
     # compatibility: old code / tests used .list
     @property
@@ -1361,6 +1377,24 @@ class GraphEditor(QtWidgets.QWidget):
                 picked.append(tuple(d))
         self._shown = list(dict.fromkeys(picked)) or None
         self.canvas.update()
+
+    def _buffer_targets(self):
+        sel = {(ri, cid) for ri, cid, _ in self.canvas.sel_keys}
+        return [(ri, cid) for ri, cid, *_ in self.canvas.curves() if not sel or (ri, cid) in sel]
+
+    def buffer_snapshot(self):
+        from ..core import buffercurves
+        n = buffercurves.snapshot(self.app.scene, self._buffer_targets())
+        self.app.status.showMessage("Buffer curve snapshot: %d curves" % n, 3000)
+        self.canvas.update()
+
+    def buffer_swap(self):
+        from ..core import buffercurves
+        self.app.scene.checkpoint()
+        n = buffercurves.swap(self.app.scene, self._buffer_targets())
+        self.app.status.showMessage("Swapped %d buffer curves" % n, 3000)
+        self.app.pose_changed(True)
+        self.app.refresh_panels()
 
     def visible_cids(self):
         if self._shown:

@@ -225,6 +225,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return a
         # ---------------------------------------------------------------- Maya's menu layout (Animation menu set)
         f = mb.addMenu("&File")
+        act(f, "New Scene", self.new_scene, "Ctrl+N")
         act(f, "Open Scene…", self.open_scene, "Ctrl+O")
         act(f, "Open Maya Scene (.ma / .mb)…", self.import_maya_shot)
         act(f, "Save Scene", self.save_scene, "Ctrl+S")
@@ -344,6 +345,9 @@ class MainWindow(QtWidgets.QMainWindow):
         act(wn, "Crowd", lambda: self.toggle_dock("Crowd", True))
         act(wn, "Reference Editor", lambda: (self.toggle_dock("Reference Editor", True), self.ref_editor.rebuild()))
         act(wn, "Camera Attributes", self.camera_attributes)
+        wn.addSeparator()
+        act(wn, "AnimKey (Maya toolbar)", self.show_animkey)
+        act(wn, "Maya Script Compatibility Report", self.maya_compat_report)
         wn.addSeparator()
         for title in ("Pose Library", "Picker", "Selection Sets", "Grease Pencil", "Sculpt", "Dynamics",
                       "Anim Layers", "Display Layers"):
@@ -526,6 +530,39 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "picker"):
             self.picker.sync()
         self.refresh_panels()
+        self.maya_event("SelectionChanged")
+
+    def maya_event(self, name, *args):
+        """Maya scripts running here (maya.cmds compat) listen to these: scriptJob / MMessage events."""
+        m = sys.modules.get("ritmo.mayacompat.ui")
+        if m is not None:
+            m.fire(name, *args)
+
+    def show_animkey(self):
+        """AnimKey (the Maya animation toolbar) running inside toolanim on the maya.cmds compatibility layer.
+        It is loaded from where it is installed for Maya (Documents/maya/AnimKey) and shares its settings."""
+        from .. import mayacompat
+        mayacompat.install(self)
+        try:
+            import AnimKey
+        except ImportError:
+            QtWidgets.QMessageBox.information(
+                self, "AnimKey", "AnimKey is not installed for Maya.\n\nInstall it in Maya "
+                "(github.com/gnzlf/animkey): toolanim loads it from %s." % mayacompat.maya_app_dir())
+            return
+        try:
+            AnimKey.show()
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.status.showMessage("AnimKey: %s" % e, 8000)
+
+    def maya_compat_report(self):
+        from .. import mayacompat
+        rows = mayacompat.unsupported()
+        txt = "\n".join("%5d  %s" % (n, k) for k, n in rows.items()) or "Every Maya command scripts used is available."
+        QtWidgets.QMessageBox.information(self, "Maya Script Compatibility",
+                                          "Maya commands asked for by scripts that toolanim does not have yet:\n\n" + txt)
 
     def select_all(self):
         self.set_selection([(ri, n.name) for ri, inst in enumerate(self.scene.rigs) for n in inst.rig.controls])
@@ -863,6 +900,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.viewport.set_select_mask(k, v)
         return dict(self.viewport.sel_mask)
 
+    def _sync_selmode(self):
+        bs = getattr(self, "selmode_buttons", None)
+        if bs:
+            b = bs["object" if self.model_mode == "object" else "component"]
+            if not b.isChecked():
+                b.blockSignals(True); b.setChecked(True); b.blockSignals(False)
+
     def _sync_select_mask(self):
         m = self.viewport.sel_mask
         for k, b in getattr(self, "mask_buttons", {}).items():
@@ -1104,6 +1148,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def goto(self, f):
         self.scene.set_frame(int(f))
+        self.maya_event("timeChanged")
         if hasattr(self, "cur_spin"):
             self.cur_spin.blockSignals(True); self.cur_spin.setValue(int(f)); self.cur_spin.blockSignals(False)
         self.channelbox.refresh()
@@ -1451,6 +1496,7 @@ class MainWindow(QtWidgets.QMainWindow):
             target = (self.model_comp or {}).get("name")
             self.model_mode = "object"
             self.model_comp = None
+            self._sync_selmode()
             if target and self.scene.model(target) is not None:
                 mr = self.scene.model_rig()
                 self.set_selection([(self.scene.rigs.index(mr), target)])
@@ -1463,6 +1509,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.model_comp is None or self.model_comp.get("name") != name or self.model_mode != mode:
             self.model_comp = {"name": name, "items": set()}
         self.model_mode = mode
+        self._sync_selmode()
         self.selection = []
         self.refresh_panels()
         self.status.showMessage("%s mode on %s: click / box select (Shift toggles), W / E / R move them" % (mode.capitalize(), name), 4000)
@@ -1650,11 +1697,13 @@ class MainWindow(QtWidgets.QMainWindow):
         n = len(self.scene.rigs)
         if self.scene.undo():
             self._after_history(n)
+            self.maya_event("Undo")
 
     def redo(self):
         n = len(self.scene.rigs)
         if self.scene.redo():
             self._after_history(n)
+            self.maya_event("Redo")
 
     def _after_history(self, nrigs_before):
         s = self.scene
@@ -1807,6 +1856,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_panels()
 
     def _after_load(self):
+        self.maya_event("SceneOpened")
         self._chan_cache = {}
         self.selection = []
         if hasattr(self, "collab_panel"):            # another scene: join again to collaborate on it
@@ -2087,6 +2137,25 @@ class MainWindow(QtWidgets.QMainWindow):
         p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load rig", "", "Rig (*.rrig.json)")
         if p:
             self.load_rig(p)
+
+    def new_scene(self):
+        """Maya File > New Scene (Ctrl+N): an empty scene (asks first when the scene has rigs)."""
+        import tempfile
+        if self.scene.rigs and not os.environ.get("RITMO_NO_DIALOGS"):
+            r = QtWidgets.QMessageBox.question(self, "New Scene", "Save changes to the current scene first?",
+                                               QtWidgets.QMessageBox.Save | QtWidgets.QMessageBox.Discard | QtWidgets.QMessageBox.Cancel)
+            if r == QtWidgets.QMessageBox.Cancel:
+                return
+            if r == QtWidgets.QMessageBox.Save:
+                self.save_scene()
+        tmp = os.path.join(tempfile.mkdtemp(prefix="toolanim_new_"), "new" + SCENE_EXT)
+        Scene().save(tmp)
+        self.selection = []
+        self.scene.load(tmp)
+        self.scene.path = None
+        self.scene.undo_stack.clear(); self.scene.redo_stack.clear()
+        self._after_load()
+        self.setWindowTitle(APP_NAME)
 
     def open_scene(self, path=None):
         if not path:

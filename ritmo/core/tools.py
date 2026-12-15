@@ -279,6 +279,37 @@ def _local_matrix(node, vals, ctrl):
     return m, ro, ra, jo
 
 
+def local_from_world(scene, ri, ctrl, W_target, frame=None):
+    """Channel values {cid: value} (internal units) that put a control at world matrix W_target (4x4 rows,
+    Maya convention) at a frame; only the free translate / rotate / scale channels are returned."""
+    from . import mathutil as mu
+    inst = scene.rigs[ri]
+    rig = inst.rig
+    node = rig.nodes[ctrl]
+    f = scene.frame if frame is None else frame
+    trs = [c for c in ("%s.%s%s" % (ctrl, k, a) for k in ("translate", "rotate", "scale") for a in "XYZ")
+           if c in rig.channels]
+    cur = {c: (scene.current_value(ri, c) if f == scene.frame else inst.channel_value(c, f)) for c in trs}
+    W_cur = _ctrl_world(scene, ri, ctrl, f, {})
+    L_cur, ro, ra, jo = _local_matrix(node, cur, ctrl)
+    P = np.linalg.inv(L_cur) @ W_cur                  # parent space (with offsets) of the control
+    L = np.asarray(W_target, float) @ np.linalg.inv(P)
+    t = L[3, :3].copy()
+    m3 = L[:3, :3]
+    sc = np.linalg.norm(m3, axis=1)
+    R = m3 / np.where(sc == 0, 1.0, sc)[:, None]
+    R = mu.euler_to_mat(ra, 0)[:3, :3].T @ R @ mu.euler_to_mat(jo, 0)[:3, :3].T
+    r = _closest_euler(mu.rot3_to_euler(R, ro), [cur.get("%s.rotate%s" % (ctrl, a), 0.0) for a in "XYZ"], ro)
+    out = {}
+    for i, a in enumerate("XYZ"):
+        for kind, v in (("translate", t[i]), ("rotate", r[i]), ("scale", sc[i])):
+            c = "%s.%s%s" % (ctrl, kind, a)
+            chn = rig.channels.get(c)
+            if chn is not None and not (chn.minv is not None and chn.minv == chn.maxv):
+                out[c] = float(v)
+    return out
+
+
 def space_switch(scene, ri, ctrl, switch_cid, new_value, frames=None, key=True):
     """Change a space / follow attribute while keeping the control's world transform.
     frames=None: current frame only; otherwise every listed frame (e.g. all keys in range)."""

@@ -1137,6 +1137,10 @@ def world_matrix(control, frame=None):
     snaps = s.snapshot(_frame(frame))
     m = snaps[ri]["ctrl"].get(c)
     if m is None:
+        m = (snaps[ri].get("joints") or {}).get(c)
+    if m is None:
+        m = s.rigs[ri].node_world(c) if hasattr(s.rigs[ri], "node_world") else None
+    if m is None:
         raise ToolanimError("%s has no world matrix" % control)
     return [[float(x) for x in row] for row in m]
 
