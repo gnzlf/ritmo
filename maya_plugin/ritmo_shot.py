@@ -647,6 +647,10 @@ def build_scene(spec):
             warnings.append("rig %s: Maya file not found (%s)" % (ns, src or "none")); continue
         cmds.file(src, reference=True, namespace=ns, prompt=False, ignoreVersion=True)
         rigs_done.append(ns)
+    skin_vtx = 0
+    for r in spec["rigs"]:
+        if r.get("skinWeights") and r["namespace"] in rigs_done:
+            skin_vtx += apply_skin_weights(r["namespace"], r["skinWeights"], warnings)
     sets_done = []
     edits = 0
     for st in spec["sets"]:
@@ -685,7 +689,72 @@ def build_scene(spec):
         warnings.append("%d channels were not found in Maya: %s" % (len(last["missing"]), ", ".join(last["missing"][:6])))
     cmds.file(rename=out)
     cmds.file(save=True, force=True, type="mayaBinary" if out.lower().endswith(".mb") else "mayaAscii")
-    return {"out": out, "rigs": rigs_done, "sets": sets_done, "curves": curves, "setEdits": edits, "warnings": warnings}
+    return {"out": out, "rigs": rigs_done, "sets": sets_done, "curves": curves, "setEdits": edits,
+            "skinVertices": skin_vtx, "warnings": warnings}
+
+
+def _ns_node(ns, name):
+    """Node `name` (exported without namespaces, maybe a partial DAG path) inside namespace ns."""
+    parts = [p for p in name.split("|") if p]
+    cand = "|".join("%s:%s" % (ns, p) for p in parts) if ns else "|".join(parts)
+    found = cmds.ls(cand, long=True) or cmds.ls("*" + cand, long=True) or []
+    if not found and parts:
+        found = cmds.ls(("%s:%s" % (ns, parts[-1])) if ns else parts[-1], long=True) or []
+    return found[0] if len(found) == 1 else (found[0] if found else None)
+
+
+SKIN_SCRIPT = r'''
+import json
+import maya.cmds as cmds
+import maya.api.OpenMaya as om
+import maya.api.OpenMayaAnim as oma
+def _toolanim_skin(data):
+    for node, (infl_names, rows) in data.items():
+        if not cmds.objExists(node):
+            continue
+        sel = om.MSelectionList(); sel.add(node)
+        fn = oma.MFnSkinCluster(sel.getDependNode(0))
+        paths = fn.influenceObjects()
+        idx = dict((p.partialPathName().split("|")[-1].split(":")[-1], k) for k, p in enumerate(paths))
+        cols = [idx.get(n) for n in infl_names]
+        verts = sorted(int(v) for v in rows)
+        comp = om.MFnSingleIndexedComponent(); cobj = comp.create(om.MFn.kMeshVertComponent); comp.addElements(verts)
+        flat = om.MDoubleArray(len(verts) * len(paths), 0.0)
+        for i, v in enumerate(verts):
+            for j, w in rows[str(v)]:
+                if cols[j] is not None:
+                    flat[i * len(paths) + cols[j]] = w
+        fn.setWeights(fn.getPathAtIndex(0), cobj, om.MIntArray(list(range(len(paths)))), flat, False)
+_toolanim_skin(json.loads(%r))
+'''
+
+
+def apply_skin_weights(ns, skins, warnings):
+    """Weights painted in toolanim on the rig's skinClusters. Maya cannot re-apply weightList edits of a referenced
+    skinCluster when the scene opens (the reference edit fails), so a script node of the saved scene sets them
+    (through the API: no reference edits) every time it is opened. skins: {skinCluster: {geometry index:
+    {vertex: [[influence, weight], ...]}}}. Returns the vertices set."""
+    data = {}
+    done = 0
+    for name, per_gi in skins.items():
+        node = _ns_node(ns, name)
+        if not node or cmds.nodeType(node) != "skinCluster":
+            warnings.append("skin weights: %s:%s not found" % (ns, name)); continue
+        for gi, rows in per_gi.items():
+            if int(gi) != 0:
+                warnings.append("skin weights: %s geometry %s skipped (only the first geometry of a skinCluster)" % (node, gi))
+                continue
+            names = sorted({n.split("|")[-1].split(":")[-1] for pairs in rows.values() for n, _w in pairs})
+            col = {n: k for k, n in enumerate(names)}
+            data[node] = [names, {v: [[col[n.split("|")[-1].split(":")[-1]], round(float(w), 7)] for n, w in pairs]
+                                  for v, pairs in rows.items()}]
+            done += len(rows)
+    if data:
+        code = SKIN_SCRIPT % json.dumps(data)
+        sn = cmds.scriptNode(name="toolanim_skinWeights_%s" % ns.replace(":", "_"), scriptType=1, sourceType="python",
+                             beforeScript=code)
+        exec(compile(code, sn, "exec"), {})          # this session too (the scene is saved right after)
+    return done
 
 
 def _strip_ns(path):

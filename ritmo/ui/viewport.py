@@ -1268,6 +1268,11 @@ class Viewport(QOpenGLWidget):
                 self._draw_ghosts(vp)
             if self.show_mesh:
                 self._draw_selected_geometry(vp)
+            if self.tool == "skinpaint" and self.show_mesh:
+                from . import skinpaint
+                gl.glUseProgram(self.line_prog)
+                self._set_mat(self.line_prog, "viewProj", vp)
+                skinpaint.state(self.app).draw(self)
         if dof:
             self._dof_composite()
         if not self.silhouette:
@@ -2494,6 +2499,9 @@ void main() {
         painter.drawText(80, self.height() - 30, "%s (%s)   Alt+LMB orbit · Alt+MMB pan · Alt+RMB zoom · F frame · Ctrl+Shift+click: space" % (
             {"translate": "move", "scale": "scale", "rotate": "rotate", "select": "select"}.get(self.tool, self.tool),
             {"local": "object"}.get(self.space, self.space)))
+        if self.tool == "skinpaint" and self.brush_pos is not None:
+            from . import skinpaint
+            skinpaint.state(self.app).draw_brush(self, painter, self.brush_pos)
         if self.tool == "sculpt" and self.brush_pos is not None:
             r = self.brush["radius"]
             col = {"push": QtGui.QColor(255, 170, 60), "inflate": QtGui.QColor(255, 120, 200), "smooth": QtGui.QColor(120, 220, 255),
@@ -2567,6 +2575,10 @@ void main() {
         if self.tool == "crowd" and e.button() == QtCore.Qt.LeftButton and not (mods & QtCore.Qt.AltModifier):
             self._crowd_press(e)
             return
+        if self.tool == "skinpaint":
+            from . import skinpaint
+            if skinpaint.press(self, e):
+                return
         if e.button() == QtCore.Qt.LeftButton and not (mods & QtCore.Qt.AltModifier) and self.tool != "sculpt" \
                 and self._trail_press(e):          # drag a key of the motion trail (Rumba)
             return
@@ -2634,6 +2646,10 @@ void main() {
             from . import grease
             grease.move(self, e)
             return
+        if self.tool == "skinpaint" and not (e.modifiers() & QtCore.Qt.AltModifier):
+            from . import skinpaint
+            if skinpaint.move(self, e):
+                return
         if self.tool == "sculpt":
             self.brush_pos = pos
             if self.stroke is not None and (btn & QtCore.Qt.LeftButton):
@@ -2668,6 +2684,11 @@ void main() {
             from . import grease
             grease.release(self, e)
             return
+        if self.tool == "skinpaint":
+            from . import skinpaint
+            if skinpaint.state(self.app).stroke is not None:
+                skinpaint.release(self, e)
+                return
         if self.stroke is not None:
             self._sculpt_end()
             self.poseEdited.emit(True)

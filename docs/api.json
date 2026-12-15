@@ -480,6 +480,30 @@
   "doc": "Remove a constraint (the control goes back to its own animation)."
  },
  {
+  "name": "get_skin_weights",
+  "category": "Deform",
+  "signature": "ta.get_skin_weights(rig, mesh, vertices)",
+  "doc": "Weights of some vertices of a rig mesh: {vertex: {influence: weight}}."
+ },
+ {
+  "name": "paint_skin_weights",
+  "category": "Deform",
+  "signature": "ta.paint_skin_weights(rig, mesh, influence, vertices, value=1.0, mode='replace', strength=1.0, locked=())",
+  "doc": "Maya Paint Skin Weights on some vertices of a rig mesh. mode: replace / add / scale / smooth; strength 0..1\n(opacity); locked: influences whose weights stay. The other influences are normalized like Maya's interactive\nnormalization. One undo step; saved with the scene and exported to Maya."
+ },
+ {
+  "name": "reset_skin_weights",
+  "category": "Deform",
+  "signature": "ta.reset_skin_weights(rig, mesh=None)",
+  "doc": "Back to the rig's own skin weights (one mesh, or every painted mesh of the rig)."
+ },
+ {
+  "name": "skin_info",
+  "category": "Deform",
+  "signature": "ta.skin_info(rig, mesh)",
+  "doc": "The skinCluster of a rig mesh: {\"skinCluster\", \"influences\": [...], \"vertices\": n, \"painted\": vertices edited}."
+ },
+ {
   "name": "create_deformer",
   "category": "Tools",
   "signature": "ta.create_deformer(type, targets=None, name=None)",

@@ -17,7 +17,8 @@ PARAMS = {
     "sine": {"amplitude": 0.0, "wavelength": 2.0, "offset": 0.0, "dropoff": 0.0, "lowBound": -1.0, "highBound": 1.0},
     "squash": {"factor": 0.0, "expand": 1.0, "maxExpandPos": 0.5, "startSmoothness": 0.0, "endSmoothness": 0.0,
                "lowBound": -1.0, "highBound": 1.0},
-    "wave": {"amplitude": 0.0, "wavelength": 1.0, "offset": 0.0, "dropoff": 0.0, "minRadius": 0.0, "maxRadius": 1.0},
+    "wave": {"amplitude": 0.0, "wavelength": 1.0, "offset": 0.0, "dropoff": 0.0, "dropoffPosition": 0.0, "minRadius": 0.0,
+             "maxRadius": 1.0},
     "cluster": {},
     "deltaMush": {"smoothingIterations": 10.0, "smoothingStep": 0.5, "displacement": 1.0},
 }
@@ -88,37 +89,21 @@ def sine(P, p):
     return out
 
 
+def _exact(kind, P, p, name):
+    """Same evaluation as the engine's Maya nonLinear op (ritmo.engine.vm.nl_point), fitted against Maya."""
+    from ..engine.vm import nl_points, NL_PARAMS, squash_table
+    pv = np.zeros(8)
+    for k, n in enumerate(NL_PARAMS[kind]):
+        pv[k] = _get(p, n, name)
+    return nl_points(kind, np.ascontiguousarray(P, dtype=np.float64), pv, squash_table())
+
+
 def squash(P, p):
-    g = lambda k: _get(p, k, "squash")
-    lo, hi = g("lowBound"), g("highBound")
-    f = g("factor")
-    y = P[:, 1]
-    yc = np.clip(y, lo, hi)
-    sy = 1.0 + f if f >= 0 else 1.0 / (1.0 - f)          # Maya: stretch by 1 + f, squash by 1 / (1 - f)
-    t = (yc - lo) / max(hi - lo, 1e-9)
-    m = g("maxExpandPos")
-    prof = np.where(t <= m, t / max(m, 1e-9), (1.0 - t) / max(1.0 - m, 1e-9))
-    prof = np.clip(prof, 0.0, 1.0)
-    e = 1.0 + (g("expand") * (1.0 / max(sy, 1e-6) ** 0.5 - 1.0)) * prof if f != 0 else np.ones_like(y)
-    out = P.copy()
-    out[:, 1] = yc * sy + (y - yc)
-    out[:, 0] *= e
-    out[:, 2] *= e
-    return out
+    return _exact(2, P, p, "squash")
 
 
 def wave(P, p):
-    g = lambda k: _get(p, k, "wave")
-    x, z = P[:, 0], P[:, 2]
-    r = np.sqrt(x * x + z * z)
-    r0, r1 = g("minRadius"), g("maxRadius")
-    rc = np.clip(r, r0, r1)
-    lam = max(g("wavelength"), 1e-9)
-    d = g("dropoff")
-    drop = 1.0 - d * (rc - r0) / max(r1 - r0, 1e-9)
-    out = P.copy()
-    out[:, 1] = P[:, 1] + g("amplitude") * np.cos(2 * math.pi * (rc - r0 + g("offset")) / lam) * drop
-    return out
+    return _exact(5, P, p, "wave")
 
 
 FUNCS = {"bend": bend, "twist": twist, "flare": flare, "sine": sine, "squash": squash, "wave": wave}

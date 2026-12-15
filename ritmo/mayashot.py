@@ -28,7 +28,7 @@ def find_mayapy():
 
 
 SHOT_EXPORT_VERSION = 11     # bump when the shot exporter changes
-RIG_EXPORT_VERSION = 22      # bump when the rig exporter changes, so cached rigs are exported again
+RIG_EXPORT_VERSION = 24      # bump when the rig exporter changes, so cached rigs are exported again
 
 
 def cache_dir(*parts):
@@ -123,7 +123,10 @@ def build_maya_scene(scene, out, mayapy=None, timeout=3600):
         if not src:
             data_src = (getattr(getattr(r.rig, "prog", None), "data", None) or {}).get("source")
             src = data_src if data_src and str(data_src).lower().endswith((".ma", ".mb")) else None
-        rigs.append({"namespace": r.namespace, "source": src})
+        e = {"namespace": r.namespace, "source": src}
+        if getattr(r, "skin_edits", None):
+            e["skinWeights"] = r.serialize_skin()        # painted in toolanim: set on the referenced skinClusters
+        rigs.append(e)
     sets = []
     for st in scene.sets:
         e = {"name": st.get("name"), "path": st.get("source") or st.get("path"), "visible": st.get("visible", True),

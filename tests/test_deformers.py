@@ -17,9 +17,8 @@ for c in data:
     worst[key] = max(worst.get(key, 0.0), e)
     if "-v" in sys.argv:
         print("%-7s err %.5f (moves %.3f) %s" % (c["type"], e, mv, c["params"]))
-# squash: the squash/stretch along Y is exact; Maya's side expansion profile (expand / maxExpandPos / smoothness) is
-# approximated, so it is held to the shape (< 0.5 on a 2.4-unit cube) and not to the vertex.
-TOL = {"squash": 0.5}
+# squash: Maya's side profile is a table measured in Maya (smoothness 0 circle .. 1 cosine), within 1e-4
+TOL = {}
 bad = []
 for k, v in worst.items():
     tol = TOL.get(k, 1e-4)

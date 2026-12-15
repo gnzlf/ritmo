@@ -28,6 +28,9 @@ class RigInstance:
         self.sculpt = {}                       # sculpt layer: {mesh index: {frame: (nv, 3) local deltas}}
         self.sculpt_on = True
         self.sculpt_weight = 1.0
+        self.skin_edits = {}                   # painted skin weights: {(skinCluster, geometry index): {vertex: {influence: w}}}
+        self._skin_orig = {}                   # the rig's own rows of the painted vertices
+        self._skins = None
         self._topo = {}
         self._visible = True
         self.hidden_nodes = set()             # outliner eye: rig nodes hidden with everything under them
@@ -48,6 +51,91 @@ class RigInstance:
     @visible.setter
     def visible(self, v):
         self._visible = bool(v)
+
+    # ------------------------------------------------------------------ skin weights (Paint Skin Weights)
+    def skins(self):
+        """Skin clusters of the rig that end in a shown mesh: [{name, gi, start, influences, nv, mesh}]."""
+        if self._skins is None:
+            prog = getattr(self.rig, "prog", None)
+            if prog is None:
+                self._skins = []
+            else:
+                from ..engine import skinweights as sw
+                self._skins = [s for s in sw.skins(prog) if s["mesh"] is not None]
+        return self._skins
+
+    def skin_for_mesh(self, mi):
+        return next((s for s in self.skins() if s["mesh"] == mi), None)
+
+    def skin_rows(self, sk, verts):
+        from ..engine import skinweights as sw
+        return sw.rows(self.rig.prog, sk["start"], verts)
+
+    def set_skin_rows(self, sk, new_rows):
+        """Write painted rows into the rig (remembering the rig's own rows for undo / reset)."""
+        if not new_rows:
+            return
+        from ..engine import skinweights as sw
+        key = (sk["name"], sk["gi"])
+        orig = self._skin_orig.setdefault(key, {})
+        missing = [v for v in new_rows if v not in orig]
+        if missing:
+            orig.update(sw.rows(self.rig.prog, sk["start"], missing))
+        sw.set_rows(self.rig.prog, sk["start"], new_rows)
+        ed = self.skin_edits.setdefault(key, {})
+        for v, r in new_rows.items():
+            ed[int(v)] = dict(r)
+
+    def apply_skin_edits(self, edits):
+        """Make the painted weights exactly `edits` (vertices painted now but not in it go back to the rig's)."""
+        from ..engine import skinweights as sw
+        by_key = {(s["name"], s["gi"]): s for s in self.skins()}
+        for key in set(self.skin_edits) | set(edits):
+            sk = by_key.get(key)
+            if sk is None:
+                continue
+            want = edits.get(key, {})
+            cur = self.skin_edits.get(key, {})
+            orig = self._skin_orig.setdefault(key, {})
+            missing = [v for v in want if v not in orig]
+            if missing:
+                orig.update(sw.rows(self.rig.prog, sk["start"], missing))
+            rows = {v: orig[v] for v in cur if v not in want and v in orig}
+            rows.update({v: r for v, r in want.items() if cur.get(v) != r})
+            if rows:
+                sw.set_rows(self.rig.prog, sk["start"], rows)
+        self.skin_edits = {k: {v: dict(r) for v, r in d.items()} for k, d in edits.items() if d}
+
+    def serialize_skin(self):
+        out = {}
+        by_key = {(s["name"], s["gi"]): s for s in self.skins()}
+        for (name, gi), rows in self.skin_edits.items():
+            sk = by_key.get((name, gi))
+            if sk is None or not rows:
+                continue
+            infl = sk["influences"]
+            out.setdefault(name, {})[str(gi)] = {str(v): [[infl[j], round(float(w), 7)] for j, w in sorted(r.items())]
+                                                 for v, r in sorted(rows.items())}
+        return out
+
+    def load_skin(self, data):
+        """Painted weights from a saved scene (influences by name: a rig re-exported in another order still works)."""
+        edits = {}
+        by_key = {(s["name"], s["gi"]): s for s in self.skins()}
+        for name, per_gi in (data or {}).items():
+            for gi, rows in per_gi.items():
+                sk = by_key.get((name, int(gi)))
+                if sk is None:
+                    continue
+                idx = {n: j for j, n in enumerate(sk["influences"])}
+                ed = {}
+                for v, pairs in rows.items():
+                    v = int(v)
+                    if v >= sk["nv"]:
+                        continue
+                    ed[v] = {idx[n]: float(w) for n, w in pairs if n in idx}
+                edits[(name, int(gi))] = ed
+        self.apply_skin_edits(edits)
 
     def topo(self, mi):
         if mi not in self._topo:
@@ -478,6 +566,8 @@ class Scene:
                   "root_parent"):
             setattr(inst, k, getattr(old, k))
         inst._import_state = old._import_state
+        if old.skin_edits:
+            inst.load_skin(old.serialize_skin())
         for node, ro in inst.rotate_orders.items():
             if node in rig.nodes and hasattr(rig, "set_rotate_order"):
                 rig.set_rotate_order(node, int(ro))
@@ -1169,6 +1259,7 @@ class Scene:
     def _state(self):
         return {"rigs": [self._rig_state(r) for r in self.rigs],
                 "sculpt": [{mi: {f: d.copy() for f, d in keys.items()} for mi, keys in r.sculpt.items()} for r in self.rigs],
+                "skin": [{k: {v: dict(row) for v, row in d.items()} for k, d in r.skin_edits.items()} for r in self.rigs],
                 "layers": copy.deepcopy(self.layers), "active": self.active_layer,
                 "grease": copy.deepcopy(self.grease), "displayLayers": copy.deepcopy(self.display_layers),
                 "shotLayers": copy.deepcopy(self.shot_layers),
@@ -1242,6 +1333,9 @@ class Scene:
             r._undo_copy = None
         for r, sc in zip(self.rigs, state.get("sculpt", [])):
             r.sculpt = sc
+        for r, sk in zip(self.rigs, state.get("skin", [])):
+            if sk != r.skin_edits:
+                r.apply_skin_edits({k: {v: dict(row) for v, row in d.items()} for k, d in sk.items()})
         self.set_active_layer(min(state["active"], len(self.layers)))
         self.pending.clear()
         self.invalidate()
@@ -1794,6 +1888,7 @@ class Scene:
                                  "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in r.layer_curves[1:]],
                                  "static": static, "rotateOrders": r.rotate_orders,
                                  "sculpt": __import__("ritmo.core.sculpt", fromlist=["x"]).serialize(r.sculpt),
+                                 "skinWeights": r.serialize_skin() if r.skin_edits else {},
                                  "meshVisibility": r.mesh_vis, "driven": r.driven, "look": r.look,
                                  "rootParent": getattr(r, "root_parent", None),
                                  "visible": bool(getattr(r, "_visible", True)),
@@ -1877,6 +1972,8 @@ class Scene:
         return inst
 
     def _load_rig_extras(self, inst, rd):
+        if rd.get("skinWeights"):
+            inst.load_skin(rd["skinWeights"])
         inst.root_parent = rd.get("rootParent")
         inst.hidden_nodes = set(rd.get("hiddenNodes") or ())
         if rd.get("visible") is False:
@@ -1983,6 +2080,8 @@ class Scene:
             if rd.get("sculpt"):
                 from .sculpt import deserialize
                 inst.sculpt = deserialize(rd["sculpt"], lambda mi, _i=inst: _i.rig.meshes[mi]["n"])
+            if rd.get("skinWeights"):
+                inst.load_skin(rd["skinWeights"])
             inst.hidden_nodes = set(rd.get("hiddenNodes") or ())
             if rd.get("visible") is False:
                 inst.visible = False

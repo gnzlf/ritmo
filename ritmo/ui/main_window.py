@@ -88,6 +88,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sculpt_panel = extras.SculptPanel(self)
         sc_dock = self._dock("Sculpt", self.sculpt_panel, QtCore.Qt.LeftDockWidgetArea)
         self.tabifyDockWidget(ctrl_dock, sc_dock)
+        from .skinpaint import SkinPaintPanel
+        self.skin_panel = SkinPaintPanel(self)
+        sk_dock = self._dock("Paint Skin Weights", self.skin_panel, QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(ctrl_dock, sk_dock)
         self.dyn_panel = extras.DynamicsPanel(self)
         dyn_dock = self._dock("Dynamics", self.dyn_panel, QtCore.Qt.LeftDockWidgetArea)
         self.tabifyDockWidget(ctrl_dock, dyn_dock)
@@ -425,6 +429,8 @@ class MainWindow(QtWidgets.QMainWindow):
             act(nl, label, lambda _=False, t=typ: self.create_deformer(t))
         act(self.deform_menu, "Cluster", lambda: self.create_deformer("cluster"))
         act(self.deform_menu, "Delta Mush", lambda: self.create_deformer("deltaMush"))
+        self.deform_menu.addSeparator()
+        act(self.deform_menu, "Paint Skin Weights Tool", lambda: self.set_tool("skinpaint"))
         self.deform_menu.addSeparator()
         act(self.deform_menu, "Select Deformer Handles", self.select_deformer_handles)
         act(self.deform_menu, "Delete Selected Deformers", self.delete_selected_deformers)
@@ -1231,11 +1237,25 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.toggle_dock("Grease Pencil", True)
         if name == "sculpt":
             self.toggle_dock("Sculpt", True)
+        if name == "skinpaint":
+            self.toggle_dock("Paint Skin Weights", True)
+            from . import skinpaint
+            skinpaint.state(self).target_from_selection()
+        if hasattr(self, "skin_panel"):
+            self.skin_panel.refresh()
         if hasattr(self, "sculpt_panel"):
             self.sculpt_panel.refresh()
         self.viewport.update()
 
     def _brush_size(self, k):
+        if self.viewport.tool == "skinpaint":
+            from . import skinpaint
+            st = skinpaint.state(self)
+            st.radius = max(3.0, min(400.0, st.radius * k))
+            self.skin_panel.radius.blockSignals(True); self.skin_panel.radius.setValue(int(st.radius))
+            self.skin_panel.radius.blockSignals(False)
+            self.viewport.update()
+            return
         b = self.viewport.brush
         b["radius"] = max(5.0, min(400.0, b["radius"] * k))
         self.sculpt_panel.radius.blockSignals(True); self.sculpt_panel.radius.setValue(int(b["radius"]))

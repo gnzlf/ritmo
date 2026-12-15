@@ -35,10 +35,10 @@ OUTPUTS = {
     "ikSolver": {"outRotate0", "outRotate1", "outRotate2"}, "ikSpline": {"outRotate%d" % i for i in range(64)},
     "skinCluster": {"outputGeometry"}, "blendShape": {"outputGeometry"}, "cluster": {"outputGeometry"},
     "softMod": {"outputGeometry"}, "ffd": {"outputGeometry"}, "tweak": {"outputGeometry"},
-    "wire": {"outputGeometry"}, "shrinkWrap": {"outputGeometry"}, "wrap": {"outputGeometry"},
+    "wire": {"outputGeometry"}, "shrinkWrap": {"outputGeometry"}, "wrap": {"outputGeometry"}, "nonLinear": {"outputGeometry"},
     "transformGeometry": {"outputGeometry"}, "geoPass": {"outputGeometry"}, "curveFromMeshEdge": {"outputCurve"},
     "pointOnCurveInfo": {"position", "tangent", "result"}, "motionPath": {"allCoordinates"}, "curveInfo": {"arcLength"},
-    "follicle": {"outTranslate", "outRotate"}, "locator": {"worldPosition"},
+    "follicle": {"outTranslate", "outRotate"}, "locator": {"worldPosition"}, "uvPin": {"outputMatrix", "outputTranslate"},
     "mesh": {"outMesh", "worldMesh"}, "nurbsCurve": {"local", "worldSpace"}, "nurbsSurface": {"local", "worldSpace"},
     "lattice": {"latticeOutput", "worldLattice"}, "clusterHandle": {"clusterTransforms"},
 }
@@ -493,7 +493,7 @@ class Compiler:
 
     # ------------------------------------------------------------------ ordering (by node parts)
     GEO_DEFORMERS = {"skinCluster", "blendShape", "cluster", "softMod", "ffd", "tweak", "wire", "shrinkWrap",
-                     "tension", "textureDeformer", "deltaMush", "wrap"}
+                     "tension", "textureDeformer", "deltaMush", "wrap", "nonLinear"}
     LOCAL_PLUGS = {"translate", "rotate", "scale", "rotateOrder", "rotateAxis", "shear", "rotatePivot",
                    "rotatePivotTranslate", "scalePivot", "scalePivotTranslate", "jointOrient",
                    "segmentScaleCompensate", "inverseScale"}
@@ -1389,6 +1389,41 @@ class Compiler:
             self.prog.emit("WIRE", args)
         self._deformer(n, emit)
 
+    def c_nonLinear(self, n):
+        """Maya nonLinear deformers (bend, twist, squash, flare, sine, wave) in the handle's space; every
+        parameter stays animatable (it is read from its value slot each frame)."""
+        from .vm import NL_KINDS, NL_PARAMS, NL_DEFAULTS
+        nm0 = n["name"]
+        kind = NL_KINDS.get(n["data"].get("kind"))
+        if kind is None:
+            self.warnings.append("nonLinear %s: unknown kind %r, geometry passes through" % (nm0, n["data"].get("kind")))
+        table = -1
+        if kind == 2:
+            # once per program segment (each segment has its own data array)
+            cache = self.__dict__.setdefault("_squash_tables", {})
+            if id(self.prog) not in cache:
+                from .vm import squash_table
+                cache[id(self.prog)] = (self.prog, self.prog.dput(squash_table()))
+            table = cache[id(self.prog)][1]
+
+        def emit(nm, gi, off, out, desc):
+            if kind is None:
+                self.prog.emit("GEOCOPY", [off, out, desc["n"]])
+                return
+            wo, mo, nm_ = self._w(n, gi)
+            gm = self.gmatrix_in(nm, "input[%d].inputGeometry" % gi) or self.ident
+            names = NL_PARAMS[kind]
+            args = [off, out, desc["n"], self.inp(nm, "envelope", 1, 1.0), gm, self.inp(nm, "matrix", 16), wo, mo, nm_,
+                    kind, table, len(names)]
+            args += [self.inp(nm, p, 1, NL_DEFAULTS[p]) for p in names]
+            self.prog.emit("NONLINEAR", args)
+        self._deformer(n, emit)
+
+    def c_deformBend(self, n):
+        """nonLinear handle shapes: only feed deformerData (the kind), nothing to evaluate."""
+        return
+    c_deformTwist = c_deformSquash = c_deformFlare = c_deformSine = c_deformWave = c_deformBend
+
     def c_wrap(self, n):
         """Maya wrap: each point rides on the triangle of the driver mesh it was bound to (closest triangle of
         the base mesh at bind time, see ritmo_export._wrap_bind). Maya blends several close influences; one
@@ -1649,6 +1684,83 @@ class Compiler:
         out = self.prog.galloc(len(ids))
         self.prog.emit("CFME", [g[0], out, len(ids), self.prog.iput(ids)])
         self.gout_set(nm, "outputCurve", out, n["data"]["curve"])
+
+    def c_uvPin(self, n):
+        """Maya uvPin: a matrix per coordinate pinned on a NURBS surface (deformedGeometry)."""
+        import re
+        nm = n["name"]
+        g = self.ginp(nm, "deformedGeometry", world_space=True)
+        if g is None:
+            return
+        if g[1].get("kind") == "mesh":
+            self._uvpin_mesh(nm, g)
+            return
+        if g[1].get("kind") != "surface":
+            self.warnings.append("uvPin %s: pins on a %s are not supported yet (outputs stay at rest)" % (nm, g[1].get("kind")))
+            return
+        if self.ival(nm, "relativeSpaceMode") and self.nodes[nm]["values"].get("relativeSpaceMatrix") not in (None, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]):
+            self.warnings.append("uvPin %s: relative space is ignored" % nm)
+        idx = set()
+        for k in self.nodes[nm]["values"]:
+            m = re.match(r"(?:coordinate|outputMatrix|outputTranslate)\[(\d+)\]", k)
+            if m:
+                idx.add(int(m.group(1)))
+        topo = self.geo_topo(g[1])
+        for i in sorted(idx):
+            self.prog.emit("UVPIN", [g[0], topo, self.inp(nm, "coordinate[%d]" % i, 2, [0.0, 0.0]),
+                                     int(self.ival(nm, "normalizedIsoParms", 1.0)), int(self.ival(nm, "normalAxis")),
+                                     int(self.ival(nm, "tangentAxis")), self.oslot(nm, "outputMatrix[%d]" % i, 16),
+                                     self.oslot(nm, "outputTranslate[%d]" % i, 3)])
+
+    def _uvpin_mesh(self, nm, g):
+        """uvPin on a mesh: triangle + UV barycentrics found at export (data.meshPins). The vertex normals of the three
+        corners are rebuilt at run time from their incident polygons (Maya: plain average of the face normals)."""
+        pins = self.nodes[nm].get("data", {}).get("meshPins")
+        if not pins:
+            self.warnings.append("uvPin %s: re-export the rig to pin on a mesh" % nm)
+            return
+        def arr(geo, key):
+            v = geo.get(key) if isinstance(geo, dict) else None
+            return self.blob[v].astype(np.int64).reshape(-1) if isinstance(v, str) else None
+        pc = pv = None
+        orig = self.nodes[nm]["values"].get("originalGeometry")
+        cands = [g[1], orig.get("geo") if isinstance(orig, dict) else None]
+        src, seen = self.incoming.get((nm, "deformedGeometry", -1)), 0
+        while src is not None and seen < 64:     # walk up to the mesh shape that carries the topology
+            seen += 1
+            sn = self.nodes.get(src[0], {})
+            cands.append(sn.get("data", {}).get("geo"))
+            nxt = None
+            for ip in ("inMesh", "input[0].inputGeometry", "originalGeometry[0]"):
+                nxt = self.incoming.get((src[0], ip, -1))
+                if nxt is not None:
+                    break
+            src = nxt
+        for geo in cands:
+            pc, pv = arr(geo, "polyCounts"), arr(geo, "polyVerts")
+            if pc is not None and pv is not None:
+                break
+        if pc is None or pv is None:
+            self.warnings.append("uvPin %s: mesh without polygons" % nm)
+            return
+        starts = np.concatenate([[0], np.cumsum(pc)])
+        inc = {}
+        for f in range(len(pc)):
+            for x in pv[starts[f]:starts[f + 1]]:
+                inc.setdefault(int(x), []).append(f)
+        for key, (tri, w) in sorted(pins.items(), key=lambda kv: int(kv[0])):
+            i = int(key)
+            ring = []
+            for x in tri[:3]:
+                fl = inc.get(int(x), [])
+                ring.append(len(fl))
+                for f in fl:
+                    vs = [int(y) for y in pv[starts[f]:starts[f + 1]]]
+                    ring.append(len(vs)); ring.extend(vs)
+            io = self.prog.iput([int(x) for x in tri] + ring)
+            do = self.prog.dput([float(x) for x in w])
+            self.prog.emit("UVPINMESH", [g[0], io, do, int(self.ival(nm, "normalAxis")), int(self.ival(nm, "tangentAxis")),
+                                         self.oslot(nm, "outputMatrix[%d]" % i, 16), self.oslot(nm, "outputTranslate[%d]" % i, 3)])
 
     def c_pointOnCurveInfo(self, n):
         nm = n["name"]

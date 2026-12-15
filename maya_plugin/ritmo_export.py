@@ -846,6 +846,8 @@ def _export_node(n, d, nodes, E, conns, blob, warnings):
                                       not om.MFnAttribute(a).accepts(om.MFnData.kMesh)):
             continue
         export_plug(pl, d["values"])
+    if t == "uvPin":
+        _uvpin_bind(n, d, fn, warnings)
     if t == "remapValue":
         vc = []
         p = fn.findPlug("value", False)
@@ -855,6 +857,69 @@ def _export_node(n, d, nodes, E, conns, blob, warnings):
         d["data"]["valueCurve"] = vc
     for s, p in inc:
         _connect_or_bake(n, d, s, p, E, conns, blob)
+
+
+def _uvpin_bind(n, d, fn, warnings):
+    """uvPin on a mesh: for every coordinate, the Maya triangle (mesh.getTriangles) whose UVs contain it, with its
+    UV barycentrics and corner UVs. Barycentrics in UV space do not depend on the pose, so the engine rebuilds the pin
+    on the same triangle of the deformed mesh (position, vertex normal, dP/du tangent)."""
+    p = fn.findPlug("deformedGeometry", False)
+    if not p.isDestination:
+        return
+    src = p.source()
+    if not src.node().hasFn(om.MFn.kMesh):
+        return
+    sel = om.MSelectionList(); sel.add(om.MFnDagNode(src.node()).fullPathName())
+    mesh = om.MFnMesh(sel.getDagPath(0))
+    uvset = fn.findPlug("uvSetName", False).asString() or mesh.currentUVSetName()
+    if uvset not in mesh.getUVSetNames():
+        uvset = mesh.currentUVSetName()
+    us, vs = mesh.getUVs(uvset)
+    tc, tv = mesh.getTriangles()
+    tris = []   # (v0 v1 v2, uv0 uv1 uv2)
+    it = om.MItMeshPolygon(sel.getDagPath(0))
+    k = 0
+    while not it.isDone():
+        f = it.index()
+        verts = list(it.getVertices())
+        try:
+            uvi = [it.getUVIndex(j, uvset) for j in range(len(verts))]
+        except Exception:
+            uvi = None
+        m = dict(zip(verts, uvi)) if uvi else None
+        if m:
+            fu = [us[m[x]] for x in verts]; fv = [vs[m[x]] for x in verts]
+            box = (min(fu), max(fu), min(fv), max(fv))
+        for _ in range(tc[f]):
+            tri = tv[k:k + 3]; k += 3
+            if m:
+                tris.append((tri, [m[x] for x in tri], verts[:2], box))
+        it.next()
+    cp = fn.findPlug("coordinate", False)
+    out = {}
+    for i in cp.getExistingArrayAttributeIndices():
+        e = cp.elementByLogicalIndex(i)
+        u, v = e.child(0).asDouble(), e.child(1).asDouble()
+        best = None
+        for tri, uv, edge, box in tris:
+            ax, ay = us[uv[0]], vs[uv[0]]; bx, by = us[uv[1]], vs[uv[1]]; cx, cy = us[uv[2]], vs[uv[2]]
+            det = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+            if abs(det) < 1e-14:
+                continue
+            l1 = ((u - ax) * (cy - ay) - (cx - ax) * (v - ay)) / det
+            l2 = ((bx - ax) * (v - ay) - (u - ax) * (by - ay)) / det
+            out_by = max(-min(l1, l2, 1.0 - l1 - l2), 0.0)
+            # on a shared edge / corner Maya keeps the face on the low-u / high-v side
+            side = (abs(u - box[1]) < 1e-6) + (abs(v - box[2]) < 1e-6)
+            key = (out_by > 1e-5, side, out_by)
+            if best is None or key < best[0]:
+                best = (key, tri, (1.0 - l1 - l2, l1, l2), (ax, ay, bx, by, cx, cy), edge)
+        if best is None:
+            continue
+        if best[0][1] > 1e-6:
+            warnings.append("uvPin %s: coordinate[%d] (%.3f, %.3f) is outside the UVs, using the closest triangle" % (n, i, u, v))
+        out[str(i)] = [list(best[1]) + list(best[4]), list(best[2]) + list(best[3])]
+    d["data"]["meshPins"] = out
 
 
 def _geo_input(n, d, fn, gi, E, conns, blob, inplug="input[%d].inputGeometry"):
@@ -1345,6 +1410,12 @@ def _exp_weightgeo(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
                 _connect_or_bake(n, d, s, p, E, conns, blob)
         return
     used = _deformer_common(n, d, fn, inc, E, conns, blob)
+    if t == "nonLinear":
+        # the kind (bend, twist...) is the type of the handle shape feeding deformerData
+        src = cmds.listConnections(n + ".deformerData", s=True, d=False, shapes=True) or []
+        d["data"]["kind"] = ntype(src[0]) if src else None
+        if not src:
+            warnings.append("nonLinear %s: no handle, kind unknown" % n)
     for gi, g in used:
         nv = g["n"] if g else 0
         if t == "wrap" and g:
@@ -1366,7 +1437,9 @@ def _exp_weightgeo(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
         if pl.isChild or pl.isElement:
             continue
         an = om.MFnAttribute(a).name
-        if an in skip or an in ("cachedInputs", "attributeAliasList", "vlist", "plist", "ptw", "dropoff", "smoothness", "nurbsSamples"):
+        if an in skip or an in ("cachedInputs", "attributeAliasList", "vlist", "plist", "ptw", "nurbsSamples"):
+            continue
+        if an in ("dropoff", "smoothness") and t != "nonLinear":       # sine / wave dropoff is a plain value
             continue
         if an in ("falloffCurve",):
             fc = []
@@ -1379,6 +1452,8 @@ def _exp_weightgeo(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
     for s, p in inc:
         pk = plug_key(p)[0]
         if pk.startswith("input[") or pk.startswith("geomMatrix") or pk == "envelope" or pk.startswith("originalGeometry"):
+            continue
+        if t == "nonLinear" and pk == "deformerData":
             continue
         if t == "wrap" and (pk.startswith("basePoints") or pk.startswith("driverWindow")):
             continue                     # the binding is computed above; the base mesh is not needed after it
@@ -1615,6 +1690,7 @@ SPECIAL = {
     "wire": _exp_weightgeo,
     "shrinkWrap": _exp_weightgeo,
     "wrap": _exp_weightgeo,
+    "nonLinear": _exp_weightgeo,
     "tweak": _exp_weightgeo,
     "textureDeformer": _exp_weightgeo,
     "deltaMush": _exp_weightgeo,

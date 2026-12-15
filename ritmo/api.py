@@ -30,7 +30,7 @@ _REGISTRY = {}          # name -> (category, function)
 _STATE = {"app": None, "scene": None, "chunk": 0}
 
 CATEGORIES = ["Scene", "Rigs and controls", "Selection", "Time", "Attributes", "Keys", "Animation layers",
-              "World space", "Constraints", "Tools", "Poses", "Viewport and UI", "Undo", "Help"]
+              "World space", "Constraints", "Deform", "Tools", "Poses", "Viewport and UI", "Undo", "Help"]
 
 SHORT = {"tx": "translateX", "ty": "translateY", "tz": "translateZ", "rx": "rotateX", "ry": "rotateY",
          "rz": "rotateZ", "sx": "scaleX", "sy": "scaleY", "sz": "scaleZ", "v": "visibility"}
@@ -1720,6 +1720,83 @@ def reference_json():
     import inspect
     return [{"name": n, "category": _REGISTRY[n][0], "signature": "ta.%s%s" % (n, _signature(_REGISTRY[n][1])),
              "doc": inspect.getdoc(_REGISTRY[n][1]) or ""} for n in commands()]
+
+
+# ---------------------------------------------------------------------- skin weights (Paint Skin Weights Tool)
+def _skin_target(rig, mesh):
+    ri = _rig_index(rig)
+    inst = _scene().rigs[ri]
+    names = [m["name"] for m in inst.rig.meshes]
+    disp = getattr(getattr(inst.rig, "prog", None), "data", {}).get("display", [])
+    tr = {i: (d.get("transform") or "").split("|")[-1] for i, d in enumerate(disp)}
+    short = lambda n: n.split("|")[-1].split(":")[-1]
+    hits = [i for i, n in enumerate(names) if mesh in (n, short(n), tr.get(i)) or
+            (short(n).endswith("Shape") and short(n)[:-5] == short(mesh))]
+    if not hits:
+        raise ToolanimError("%r has no mesh %r" % (rig, mesh))
+    sk = inst.skin_for_mesh(hits[0])
+    if sk is None:
+        raise ToolanimError("mesh %r of %r has no skinCluster" % (mesh, rig))
+    return ri, inst, hits[0], sk
+
+
+def _influence(sk, influence):
+    for j, n in enumerate(sk["influences"]):
+        if n == influence or n.split("|")[-1] == influence:
+            return j
+    raise ToolanimError("%s has no influence %r" % (sk["name"], influence))
+
+
+@command("Deform")
+def skin_info(rig, mesh):
+    """The skinCluster of a rig mesh: {"skinCluster", "influences": [...], "vertices": n, "painted": vertices edited}."""
+    ri, inst, mi, sk = _skin_target(rig, mesh)
+    return {"skinCluster": sk["name"], "influences": [n.split("|")[-1] for n in sk["influences"]], "vertices": sk["nv"],
+            "painted": len(inst.skin_edits.get((sk["name"], sk["gi"]), {}))}
+
+
+@command("Deform")
+def get_skin_weights(rig, mesh, vertices):
+    """Weights of some vertices of a rig mesh: {vertex: {influence: weight}}."""
+    ri, inst, mi, sk = _skin_target(rig, mesh)
+    rows = inst.skin_rows(sk, [int(v) for v in vertices])
+    return {v: {sk["influences"][j].split("|")[-1]: w for j, w in r.items()} for v, r in rows.items()}
+
+
+@command("Deform")
+def paint_skin_weights(rig, mesh, influence, vertices, value=1.0, mode="replace", strength=1.0, locked=()):
+    """Maya Paint Skin Weights on some vertices of a rig mesh. mode: replace / add / scale / smooth; strength 0..1
+    (opacity); locked: influences whose weights stay. The other influences are normalized like Maya's interactive
+    normalization. One undo step; saved with the scene and exported to Maya."""
+    from .core import skinpaint as sp
+    ri, inst, mi, sk = _skin_target(rig, mesh)
+    j = _influence(sk, influence)
+    lk = {_influence(sk, n) for n in locked}
+    verts = [int(v) for v in vertices]
+    _checkpoint()
+    topo = inst.topo(mi)
+    new = sp.paint(inst.skin_rows(sk, verts), j, mode, float(value), {v: float(strength) for v in verts}, lk,
+                   neighbors=lambda v: topo.ring_dst[topo.ring_ptr[v]:topo.ring_ptr[v + 1]],
+                   all_rows=lambda ids: inst.skin_rows(sk, ids))
+    inst.set_skin_rows(sk, new)
+    _scene().invalidate(rigs=[ri])
+    _changed()
+    return len(new)
+
+
+@command("Deform")
+def reset_skin_weights(rig, mesh=None):
+    """Back to the rig's own skin weights (one mesh, or every painted mesh of the rig)."""
+    ri = _rig_index(rig)
+    inst = _scene().rigs[ri]
+    _checkpoint()
+    if mesh is None:
+        inst.apply_skin_edits({})
+    else:
+        _ri, _inst, _mi, sk = _skin_target(rig, mesh)
+        inst.apply_skin_edits({k: v for k, v in inst.skin_edits.items() if k != (sk["name"], sk["gi"])})
+    _scene().invalidate(rigs=[ri])
+    _changed()
 
 
 if __name__ == "__main__":          # python -m ritmo.api docs/   -> writes API.md and api.json

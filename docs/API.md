@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.12.4). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.12.5). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -40,6 +40,7 @@ Outside the program (no window) the same commands work on a scene of their own:
 - [Animation layers](#animation-layers)
 - [World space](#world-space)
 - [Constraints](#constraints)
+- [Deform](#deform)
 - [Tools](#tools)
 - [Poses](#poses)
 - [Viewport and UI](#viewport-and-ui)
@@ -399,6 +400,27 @@ w0, w1... and blend.
 ### `ta.delete_constraint(name)`
 
 Remove a constraint (the control goes back to its own animation).
+
+
+## Deform
+
+### `ta.get_skin_weights(rig, mesh, vertices)`
+
+Weights of some vertices of a rig mesh: {vertex: {influence: weight}}.
+
+### `ta.paint_skin_weights(rig, mesh, influence, vertices, value=1.0, mode='replace', strength=1.0, locked=())`
+
+Maya Paint Skin Weights on some vertices of a rig mesh. mode: replace / add / scale / smooth; strength 0..1
+(opacity); locked: influences whose weights stay. The other influences are normalized like Maya's interactive
+normalization. One undo step; saved with the scene and exported to Maya.
+
+### `ta.reset_skin_weights(rig, mesh=None)`
+
+Back to the rig's own skin weights (one mesh, or every painted mesh of the rig).
+
+### `ta.skin_info(rig, mesh)`
+
+The skinCluster of a rig mesh: {"skinCluster", "influences": [...], "vertices": n, "painted": vertices edited}.
 
 
 ## Tools

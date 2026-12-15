@@ -18,7 +18,7 @@ OPS = ["COPY", "COPYN", "TRANSFORM", "MULTDIV", "PMA", "REVERSE", "CONDITION", "
        "DECOMPOSE", "COMPOSE", "PICKMATRIX", "BLENDMATRIX", "AIMMATRIX", "QUAT2EULER", "EULER2QUAT", "BLENDWEIGHTED",
        "ANIMCURVE", "PARENTCON", "POINTCON", "ORIENTCON", "SCALECON", "AIMCON", "POLECON", "IKRP", "IKSPLINE",
        "GEOCOPY", "GEOXFORM", "SKIN", "BLENDSHAPE", "CLUSTER", "SOFTMOD", "FFD", "TWEAK", "CFME", "POCI",
-       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV", "TENSION", "TEXDEFORM", "DELTAMUSH", "WRAP"]
+       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV", "TENSION", "TEXDEFORM", "DELTAMUSH", "WRAP", "NONLINEAR", "UVPIN", "UVPINMESH"]
 OP = {n: i for i, n in enumerate(OPS)}
 for _n, _i in OP.items():
     globals()["OP_" + _n] = _i
@@ -1479,6 +1479,100 @@ def op_follicle(V, G, D, a):
 
 
 @njit(cache=True, error_model='numpy')
+def op_uvpin(V, G, D, a):
+    # gsurf topo uv(2) normalized normalAxis tangentAxis outMatrix outTranslate
+    # Maya uvPin on a NURBS surface: tangent axis along dP/du, normal axis along du x dv, the third axis completes a
+    # right-handed frame. Axis enums: 0 X, 1 Y, 2 Z, 3 -X, 4 -Y, 5 -Z.
+    topo = a[1]
+    u = V[a[2]]; v = V[a[2] + 1]
+    if a[3]:
+        pu = int(D[topo]); pv = int(D[topo + 1]); nu = int(D[topo + 2]); nv = int(D[topo + 3])
+        nku = int(D[topo + 4])
+        u0 = D[topo + 6 + pu]; u1 = D[topo + 6 + nu]
+        v0 = D[topo + 6 + nku + pv]; v1 = D[topo + 6 + nku + nv]
+        u = u0 + u * (u1 - u0); v = v0 + v * (v1 - v0)
+    P, Pu, Pv = surface_eval(D, topo, G, a[0], u, v)
+    n = np.cross(Pu, Pv)
+    nn = math.sqrt(np.dot(n, n))
+    n = n / nn if nn > 1e-300 else np.array([0.0, 1.0, 0.0])
+    t = Pu - np.dot(Pu, n) * n
+    tn = math.sqrt(np.dot(t, t))
+    t = t / tn if tn > 1e-300 else np.array([1.0, 0.0, 0.0])
+    na = int(a[4]); ta = int(a[5])
+    R = np.zeros((3, 3))
+    ni = na % 3; ti = ta % 3
+    R[ni] = -n if na >= 3 else n
+    R[ti] = -t if ta >= 3 else t
+    oi = 3 - ni - ti
+    if ni != ti:
+        R[oi] = np.cross(R[(oi + 1) % 3], R[(oi + 2) % 3])
+    M = np.identity(4)
+    M[:3, :3] = R; M[3, :3] = P
+    setm(V, a[6], M)
+    if a[7] >= 0:
+        setv(V, a[7], P)
+
+
+@njit(cache=True, error_model='numpy')
+def _pin_frame(V, P, n, t, na, ta, om_, ot):
+    R = np.zeros((3, 3))
+    ni = na % 3; ti = ta % 3
+    R[ni] = -n if na >= 3 else n
+    R[ti] = -t if ta >= 3 else t
+    oi = 3 - ni - ti
+    if ni != ti:
+        R[oi] = np.cross(R[(oi + 1) % 3], R[(oi + 2) % 3])
+    M = np.identity(4)
+    M[:3, :3] = R; M[3, :3] = P
+    setm(V, om_, M)
+    if ot >= 0:
+        setv(V, ot, P)
+
+
+@njit(cache=True, error_model='numpy')
+def op_uvpinmesh(V, G, I, D, a):
+    # gmesh, I: [v0 v1 v2, per corner: nfaces, (count, verts...)*], D: [b0 b1 b2, u0 v0 u1 v1 u2 v2], nAxis, tAxis, outM, outT
+    g = a[0]; io = a[1]; do = a[2]
+    P = np.zeros(3); N = np.zeros(3)
+    C = np.zeros((3, 3))
+    k = io + 5
+    for c in range(3):
+        vi = I[io + c]
+        for j in range(3):
+            C[c, j] = G[g + 3 * vi + j]
+            P[j] += D[do + c] * C[c, j]
+        nf = I[k]; k += 1
+        vn = np.zeros(3)
+        for f in range(nf):
+            cnt = I[k]; k += 1
+            fn = np.zeros(3)
+            for q in range(cnt):
+                a0 = I[k + q]; a1 = I[k + (q + 1) % cnt]
+                x0 = G[g + 3 * a0]; y0 = G[g + 3 * a0 + 1]; z0 = G[g + 3 * a0 + 2]
+                x1 = G[g + 3 * a1]; y1 = G[g + 3 * a1 + 1]; z1 = G[g + 3 * a1 + 2]
+                fn[0] += (y0 - y1) * (z0 + z1); fn[1] += (z0 - z1) * (x0 + x1); fn[2] += (x0 - x1) * (y0 + y1)
+            k += cnt
+            l = math.sqrt(np.dot(fn, fn))
+            if l > 1e-300:
+                vn += fn / l
+        l = math.sqrt(np.dot(vn, vn))
+        if l > 1e-300:
+            vn = vn / l
+        N += D[do + c] * vn
+    l = math.sqrt(np.dot(N, N))
+    N = N / l if l > 1e-300 else np.array([0.0, 1.0, 0.0])
+    # Maya: tangent along the polygon's first edge (vertex 0 -> vertex 1), made perpendicular to the normal
+    e0 = I[io + 3]; e1 = I[io + 4]
+    T = np.zeros(3)
+    for j in range(3):
+        T[j] = G[g + 3 * e1 + j] - G[g + 3 * e0 + j]
+    T = T - np.dot(T, N) * N
+    l = math.sqrt(np.dot(T, T))
+    T = T / l if l > 1e-300 else np.array([1.0, 0.0, 0.0])
+    _pin_frame(V, P, N, T, int(a[3]), int(a[4]), a[5], a[6])
+
+
+@njit(cache=True, error_model='numpy')
 def op_locator(V, a):
     setv(V, a[2], xform_pt(getv(V, a[0]), getm(V, a[1])))
 
@@ -1656,6 +1750,151 @@ def _cp_tri(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz):
     den = 1.0 / (va + vb + vc)
     v = vb * den; w = vc * den
     return ax + abx * v + acx * w, ay + aby * v + acy * w, az + abz * v + acz * w, 1.0 - v - w, v, w
+
+
+# --------------------------------------------------------------------------- Maya nonLinear deformers
+# kinds: 0 bend, 1 twist, 2 squash, 3 flare, 4 sine, 5 wave. Everything happens in the handle's space
+# (deformer .matrix = handle worldMatrix). Fitted against Maya 2024 to 1e-6.
+NL_KINDS = {"deformBend": 0, "deformTwist": 1, "deformSquash": 2, "deformFlare": 3, "deformSine": 4, "deformWave": 5}
+NL_PARAMS = {0: ("curvature", "lowBound", "highBound"),
+             1: ("startAngle", "endAngle", "lowBound", "highBound"),
+             2: ("factor", "expand", "maxExpandPos", "startSmoothness", "endSmoothness", "lowBound", "highBound"),
+             3: ("startFlareX", "startFlareZ", "endFlareX", "endFlareZ", "curve", "lowBound", "highBound"),
+             4: ("amplitude", "wavelength", "offset", "dropoff", "lowBound", "highBound"),
+             5: ("amplitude", "wavelength", "offset", "dropoff", "dropoffPosition", "minRadius", "maxRadius")}
+NL_DEFAULTS = {"curvature": 0.0, "lowBound": -1.0, "highBound": 1.0, "startAngle": 0.0, "endAngle": 0.0, "factor": 0.0,
+               "expand": 1.0, "maxExpandPos": 0.5, "startSmoothness": 0.0, "endSmoothness": 0.0, "startFlareX": 1.0,
+               "startFlareZ": 1.0, "endFlareX": 1.0, "endFlareZ": 1.0, "curve": 0.0, "amplitude": 0.0, "wavelength": 2.0,
+               "offset": 0.0, "dropoff": 0.0, "dropoffPosition": 0.0, "minRadius": 0.0, "maxRadius": 1.0}
+
+
+@njit(cache=True, error_model='numpy')
+def _nl_table(T, s, u):
+    """Squash profile between circle (smoothness 0) and cosine (1): Maya's curve sampled 11 x 101, indexed by
+    asin(u) so the circle's steep end is sampled finely."""
+    s = min(max(s, 0.0), 1.0) * 10.0; u = math.asin(min(max(u, 0.0), 1.0)) / (0.5 * math.pi) * 100.0
+    i = min(int(s), 9); j = min(int(u), 99)
+    fs = s - i; fu = u - j
+    a = T[i * 101 + j] * (1 - fu) + T[i * 101 + j + 1] * fu
+    b = T[(i + 1) * 101 + j] * (1 - fu) + T[(i + 1) * 101 + j + 1] * fu
+    return a * (1 - fs) + b * fs
+
+
+@njit(cache=True, error_model='numpy')
+def nl_point(kind, x, y, z, p, T):
+    """One point in handle space -> deformed point. p: the kind's parameters (NL_PARAMS order, angles in radians)."""
+    if kind == 0:                                     # bend: arc in the XY plane
+        c = p[0]
+        if abs(c) < 1e-12:
+            return x, y, z
+        yc = min(max(y, p[1]), p[2])
+        th = c * yc; r = 1.0 / c; ct = math.cos(th); st = math.sin(th)
+        dy = y - yc
+        return r - (r - x) * ct + dy * st, (r - x) * st + dy * ct, z
+    if kind == 1:                                     # twist around Y, angle linear between the bounds
+        lo = p[2]; hi = p[3]
+        yc = min(max(y, lo), hi)
+        t = (yc - lo) / (hi - lo) if hi > lo else 0.0
+        a = p[0] + (p[1] - p[0]) * t
+        ca = math.cos(a); sa = math.sin(a)
+        return x * ca - z * sa, y, x * sa + z * ca
+    if kind == 2:                                     # squash / stretch along Y, bulge around it
+        f = p[0]; e = p[1]; mp = min(max(p[2], 1e-4), 1 - 1e-4); lo = p[5]; hi = p[6]
+        sy = 1.0 + f if f >= 0 else 1.0 / (1.0 - f)
+        yc = min(max(y, lo), hi)
+        ny = yc * sy + (y - yc)
+        if y < lo or y > hi or hi <= lo:
+            return x, ny, z
+        t = (yc - lo) / (hi - lo)
+        w = t ** (math.log(0.5) / math.log(mp)) if t > 0 else 0.0
+        u = abs(w - 0.5) / 0.5
+        b = _nl_table(T, p[3] if w < 0.5 else p[4], u)
+        rs = 1.0 / (1.0 + e * 2.0 * (math.sqrt(sy) - 1.0) * b)
+        return x * rs, ny, z * rs
+    if kind == 3:                                     # flare: X / Z scale from start to end, plus a bulge
+        lo = p[5]; hi = p[6]
+        yc = min(max(y, lo), hi)
+        t = (yc - lo) / (hi - lo) if hi > lo else 0.0
+        bulge = 1.0 + p[4] * math.sin(math.pi * t)
+        return x * (p[0] + (p[2] - p[0]) * t) * bulge, y, z * (p[1] + (p[3] - p[1]) * t) * bulge
+    if kind == 4:                                     # sine along Y, displacing X
+        A = p[0]; lam = p[1]; off = p[2]; d = p[3]; lo = p[4]; hi = p[5]
+        if lam == 0:
+            return x, y, z
+        yc = min(max(y, lo), hi)
+        m = max(abs(lo), abs(hi))
+        a = abs(yc) / m if m > 0 else 0.0
+        wd = 1.0 - d * a if d >= 0 else 1.0 + d * (1.0 - a)
+        return x + A * wd * math.sin(2 * math.pi * (yc + off) / lam), y, z
+    # wave: ripples in XZ moving Y
+    A = p[0]; lam = p[1]; off = p[2]; d = p[3]; dp = min(max(p[4], 0.0), 1.0); r0 = p[5]; r1 = p[6]
+    if lam == 0 or r1 <= r0:
+        return x, y, z
+    r = min(max(math.sqrt(x * x + z * z), r0), r1) - r0
+    u = r / (r1 - r0)
+    if d >= 0:
+        span = dp if u < dp else 1.0 - dp
+        wd = 1.0 - d * (abs(u - dp) / span if span > 0 else 0.0)
+    else:
+        wd = -d * u
+    return x, y + A * wd * math.cos(2 * math.pi * (r + off) / lam), z
+
+
+@njit(cache=True, error_model='numpy')
+def nl_points(kind, P, p, T):
+    """nl_point over an (n, 3) array of handle-space points."""
+    out = np.empty_like(P)
+    for i in range(P.shape[0]):
+        x, y, z = nl_point(kind, P[i, 0], P[i, 1], P[i, 2], p, T)
+        out[i, 0] = x; out[i, 1] = y; out[i, 2] = z
+    return out
+
+
+_SQUASH_T = None
+
+
+def squash_table():
+    """Maya's squash side profile (11 smoothness rows x 101 samples), flattened."""
+    global _SQUASH_T
+    if _SQUASH_T is None:
+        import os
+        _SQUASH_T = np.load(os.path.join(os.path.dirname(__file__), "data", "squash_profile.npy")).reshape(-1).astype(np.float64)
+    return _SQUASH_T
+
+
+@njit(cache=True, error_model='numpy')
+def op_nonlinear(V, G, I, D, a):
+    # gin gout nv env geomM handleM weights members nmem kind table(D) nparam [param slots]
+    gin = a[0]; gout = a[1]; nv = a[2]; env = V[a[3]]
+    Gm = getm(V, a[4]); Gi = inv4(Gm)
+    H = getm(V, a[5]); Hi = inv4(H)
+    A = mm(Gm, Hi); B = mm(H, Gi)                      # object -> handle, handle -> object
+    wo = a[6]; mo = a[7]; nm = a[8]; kind = a[9]; to = a[10]; npar = a[11]
+    p = np.zeros(8)
+    for k in range(npar):
+        p[k] = V[a[12 + k]]
+    T = D[to:to + 1111] if to >= 0 else np.zeros(1111)
+    for i in range(3 * nv):
+        G[gout + i] = G[gin + i]
+    if env == 0.0:
+        return
+    cnt = nm if mo >= 0 else nv
+    for j in range(cnt):
+        i = I[mo + j] if mo >= 0 else j
+        w = env * (D[wo + i] if wo >= 0 else 1.0)
+        if w == 0.0:
+            continue
+        x = G[gin + 3 * i]; y = G[gin + 3 * i + 1]; z = G[gin + 3 * i + 2]
+        hx = x * A[0, 0] + y * A[1, 0] + z * A[2, 0] + A[3, 0]
+        hy = x * A[0, 1] + y * A[1, 1] + z * A[2, 1] + A[3, 1]
+        hz = x * A[0, 2] + y * A[1, 2] + z * A[2, 2] + A[3, 2]
+        nx, ny, nz = nl_point(kind, hx, hy, hz, p, T)
+        ox = nx * B[0, 0] + ny * B[1, 0] + nz * B[2, 0] + B[3, 0]
+        oy = nx * B[0, 1] + ny * B[1, 1] + nz * B[2, 1] + B[3, 1]
+        oz = nx * B[0, 2] + ny * B[1, 2] + nz * B[2, 2] + B[3, 2]
+        G[gout + 3 * i] = x + (ox - x) * w
+        G[gout + 3 * i + 1] = y + (oy - y) * w
+        G[gout + 3 * i + 2] = z + (oz - z) * w
 
 
 @njit(cache=True, error_model='numpy')
@@ -2272,6 +2511,12 @@ def run(P, V, G, D, I, start, end):
             op_deltamush(V, G, I, D, a)
         elif op == 65:
             op_wrap(V, G, I, D, a)
+        elif op == 66:
+            op_nonlinear(V, G, I, D, a)
+        elif op == 67:
+            op_uvpin(V, G, D, a)
+        elif op == 68:
+            op_uvpinmesh(V, G, I, D, a)
         elif op == 56:
             # V2G vslot goff : one point written from values (add=a[2])
             if a[2] == 1:
