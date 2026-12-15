@@ -78,6 +78,7 @@ class PaneHost(QtWidgets.QWidget):
             vp.tool = self.app.viewport.tool
             vp.space = self.app.viewport.space
             p = self.panels[slot] = ViewportPanel(self.app, vp, toolbox=False)
+            p.addActions(getattr(self.app, "vp_actions", []))     # F, A, 4-7... work in every pane
             if DEFAULT_VIEWS.get(slot, "persp") != "persp":
                 vp.set_view(DEFAULT_VIEWS[slot])
             self.watch(p, slot)
@@ -94,13 +95,43 @@ class PaneHost(QtWidgets.QWidget):
 
     def watch(self, panel, slot):
         panel.slot = slot
-        panel.vp.installEventFilter(self)
+        # a click anywhere in the pane (its 3D view, its tool bar, a button) makes it the active pane, so the
+        # pane's own menus and buttons act on it
+        for w in [panel] + panel.findChildren(QtWidgets.QWidget):
+            w.installEventFilter(self)
+
+    def _slot_of(self, obj):
+        for slot, p in self.panels.items():
+            w = obj
+            while w is not None:
+                if w is p:
+                    return slot
+                w = w.parentWidget() if isinstance(w, QtWidgets.QWidget) else None
+        return None
 
     def eventFilter(self, obj, e):
-        if e.type() in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.FocusIn):
+        t = e.type()
+        if t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.FocusIn):
+            slot = self._slot_of(obj)
+            if slot is not None and slot != self.active:
+                self.set_active(slot)
+            if t == QtCore.QEvent.MouseButtonPress and slot is not None:
+                vp = self.panels[slot].vp
+                fw = QtWidgets.QApplication.focusWidget()
+                # the pane's tool bar / menus: its 3D view takes the keyboard focus, so focus does not go back
+                # to the pane used before when the menu closes
+                if obj is not vp and (fw is None or any(fw is q.vp for q in self.panels.values())):
+                    vp.setFocus(QtCore.Qt.MouseFocusReason)
+        elif t == QtCore.QEvent.Enter:
+            # Maya: hotkeys (F, A, 4, 5...) act on the panel under the mouse. Focus follows the mouse between
+            # viewport panes, never away from a text field or an editor that has it
             for slot, p in self.panels.items():
                 if p.vp is obj:
-                    self.set_active(slot)
+                    fw = QtWidgets.QApplication.focusWidget()
+                    if fw is not obj and (fw is None or any(fw is q.vp for q in self.panels.values())) \
+                            and QtWidgets.QApplication.mouseButtons() == QtCore.Qt.NoButton \
+                            and QtWidgets.QApplication.activePopupWidget() is None:
+                        obj.setFocus(QtCore.Qt.MouseFocusReason)
                     break
         return False
 

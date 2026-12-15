@@ -209,6 +209,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_menus(self):
         mb = self.menuBar()
+        self.vp_actions = []
         def act(menu, text, fn, sc=None, ctx=None):
             """ctx: a panel the shortcut belongs to (Maya: F, A, 4-7... act on the panel under the mouse /
             with focus, so the graph editor keeps its own F, A, I)."""
@@ -218,6 +219,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 if ctx is not None:
                     a.setShortcutContext(QtCore.Qt.WidgetWithChildrenShortcut)
                     ctx.addAction(a)
+                    if ctx is self.vpanel:      # every viewport pane gets it (panes.PaneHost.panel)
+                        self.vp_actions.append(a)
                 else:
                     a.setShortcutContext(QtCore.Qt.ApplicationShortcut)
             a.triggered.connect(fn)
@@ -299,7 +302,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         v = mb.addMenu("&Display")
         vp_ctx = self.vpanel
-        act(v, "Frame Selection", self.viewport.frame_selection, "F", vp_ctx)
+        act(v, "Frame Selection", lambda: self.viewport.frame_selection(), "F", vp_ctx)
         act(v, "Frame All", self.frame_all, "A", vp_ctx)
         v.addSeparator()
         act(v, "Wireframe", lambda: self.display_mode("wire"), "4", vp_ctx)
@@ -308,7 +311,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(v, "Use All Lights (scene lights, Maya 7)", lambda: self.set_use_all_lights(not self.viewport.use_all_lights), "7", vp_ctx)
         act(v, "Use Default Lighting", lambda: self.set_use_all_lights(False))
         act(v, "Lighting on / off", lambda: self.vpanel.acts["lit"].toggle())
-        act(v, "Cycle Background (Maya Alt+B)", self.viewport.cycle_background, "Alt+B", vp_ctx)
+        act(v, "Cycle Background (Maya Alt+B)", lambda: self.viewport.cycle_background(), "Alt+B", vp_ctx)
         self.cull_act = QtGui.QAction("Frustum Culling (skip what the camera does not see)", self, checkable=True)
         _cv = QtCore.QSettings("toolanim", "toolanim").value("viewport/frustumCulling", True)
         self.viewport.frustum_culling = str(_cv).lower() not in ("false", "0")

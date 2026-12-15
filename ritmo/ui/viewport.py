@@ -337,7 +337,7 @@ class Viewport(QOpenGLWidget):
     def look_through(self, cam):
         """cam: SceneCamera or None (perspective)."""
         self.scene_cam = cam
-        self.update()
+        self.redraw()
 
     def set_view(self, name):
         """Panel camera: "persp" (this pane's perspective) or an orthographic "top" / "front" / "side"."""
@@ -353,7 +353,7 @@ class Viewport(QOpenGLWidget):
             self.persp = OrthoCamera(self.app.scene, name)
             self.persp.target = np.array(prev.target, float).copy()
             self.persp.dist = prev.dist
-        self.update()
+        self.redraw()
 
     # ------------------------------------------------------------------ GL setup
     def initializeGL(self):
@@ -470,6 +470,10 @@ class Viewport(QOpenGLWidget):
                     v.rebuild(_all=False)
             if self.ready:
                 self.makeCurrent()
+
+    def redraw(self):
+        """Repaint this pane only: its camera moved, a hover highlight... the other panes show the same."""
+        QOpenGLWidget.update(self)
 
     def update(self, *a):
         """Repaint this pane and every other visible pane (they show the same scene)."""
@@ -2547,7 +2551,7 @@ void main() {
             ov["verticalPan"] = st["v"] + d.y() / H * reg[3] / 25.4
         else:
             ov["zoom"] = max(0.01, st["z"] * math.exp(-(d.x() - d.y()) * 0.004))
-        self.update()
+        self.redraw()
 
     def keyReleaseEvent(self, e):
         if e.key() == QtCore.Qt.Key_Backslash and not e.isAutoRepeat():
@@ -2623,7 +2627,7 @@ void main() {
         if e.modifiers() & QtCore.Qt.AltModifier and btn:
             if btn & QtCore.Qt.LeftButton:
                 if getattr(self.cam, "ortho", False):     # Maya: orthographic views do not tumble
-                    self.update()
+                    self.redraw()
                     return
                 self.cam.yaw -= d.x() * 0.008
                 self.cam.pitch = max(-1.55, min(1.55, self.cam.pitch - d.y() * 0.008))   # Maya: drag up tumbles the world up
@@ -2634,7 +2638,7 @@ void main() {
                 self.cam.target += (-right * d.x() + up * d.y()) * k
             elif btn & QtCore.Qt.RightButton:
                 self._dolly(1 - (d.x() - d.y()) * 0.005)
-            self.update()
+            self.redraw()
             return
         if self._kscrub is not None and self._kscrub["x"] is not None and btn:
             s = self.app.scene
@@ -2662,13 +2666,13 @@ void main() {
             return
         if self.marquee:
             self.marquee[1] = pos
-            self.update()
+            self.redraw()
             return
         if not btn:
             ax = self._pick_axis(pos)
             if ax != self.hover_axis:
                 self.hover_axis = ax
-                self.update()
+                self.redraw()
 
     def mouseReleaseEvent(self, e):
         if self._pz is not None:
@@ -3095,7 +3099,7 @@ void main() {
         if self.scene_cam is not None:
             self._persp_from_scene_cam()
         self._dolly(0.9 if e.angleDelta().y() > 0 else 1.1)
-        self.update()
+        self.redraw()
 
     # closest the orbit distance gets; past it the camera keeps moving forward with the centre of interest,
     # so there is never a wall when getting close to something (wheel or Alt+right drag)
@@ -3157,7 +3161,7 @@ void main() {
             c, r, _ = self._scene_bounds(self.snaps or [])
             self.cam.target = np.array(c, float)
             self.cam.dist = max(self.MIN_DOLLY, r * 1.15 / math.tan(math.radians(self.cam.fov / 2)))
-            self.update()
+            self.redraw()
             return
         if self.scene_cam is not None:       # the locked shot camera does not move: continue in persp
             self._persp_from_scene_cam()
@@ -3170,7 +3174,7 @@ void main() {
         half = min(fov, 2 * math.atan(math.tan(fov / 2) * aspect)) / 2 if aspect < 1 else fov / 2
         self.cam.target = c
         self.cam.dist = max(self.MIN_DOLLY, r * 1.1 / math.sin(half))
-        self.update()
+        self.redraw()
 
     # ------------------------------------------------------------------ manipulation
     def _begin_drag(self, axis, pos):
