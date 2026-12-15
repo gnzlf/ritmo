@@ -768,6 +768,21 @@ def export_selected_rig(path=None):
 LAST_IMPORT = {"missing": [], "driven": []}
 
 
+def _write_keys(fn, cd, sec_per_frame):
+    """toolanim keys [frame, value, in, out, in slope, out slope] on an MFnAnimCurve, with the exact slopes."""
+    for k in cd["keys"]:
+        fn.addKey(om.MTime(k[0], om.MTime.uiUnit()), k[1],
+                  oma.MFnAnimCurve.kTangentFixed, oma.MFnAnimCurve.kTangentFixed)
+    for i, k in enumerate(cd["keys"]):
+        t, v, it, ot, isl, osl = k[:6]
+        fn.setTangentsLocked(i, False)
+        # exact slopes (value per frame) expressed as x in seconds, y in internal units
+        fn.setTangent(i, sec_per_frame, isl, True, oma.MAnimCurveChange(), False)
+        fn.setTangent(i, sec_per_frame, osl, False, oma.MAnimCurveChange(), False)
+        if it == "step" or ot == "step":
+            fn.setOutTangentType(i, oma.MFnAnimCurve.kTangentStep)
+
+
 def import_animation(path=None, namespace=None):
     """Apply a toolanim .ranim.json to the matching rig in the open Maya scene.
 
@@ -791,6 +806,7 @@ def import_animation(path=None, namespace=None):
     count = 0
     missing = []
     driven = []
+    blended = []
     rigs = data.get("rigs", [])
     for rig in rigs:
         # each rig goes to its own namespace (the one it has in toolanim); an explicit namespace only
@@ -819,28 +835,36 @@ def import_animation(path=None, namespace=None):
                 continue
             plug = om.MFnDependencyNode(_mobj(target)).findPlug(attr, False)
             src = plug.source()
-            if not src.isNull and not src.node().hasFn(om.MFn.kAnimCurve):
-                # driven in Maya (constraint, pairBlend, animation layer, expression...): leave it alone
+            if not src.isNull and src.node().hasFn(om.MFn.kPairBlend):
+                # blendParent: the keys live on the pairBlend's first input (the second is the constraint)
+                pb = om.MFnDependencyNode(src.node())
+                leaf = src.partialName(useLongNames=True).split(".")[-1]           # outTranslateX / outRotateY
+                inp = pb.findPlug(leaf.replace("out", "in", 1) + "1", False) if leaf.startswith("out") else None
+                if inp is None or (not inp.source().isNull and not inp.source().node().hasFn(om.MFn.kAnimCurve)):
+                    driven.append(target + "." + attr)
+                    continue
+                plug = inp
+                blended.append(target + "." + attr)
+                if not inp.source().isNull:
+                    # reuse its curve: deleting it would make Maya delete the pairBlend (and the blendParent)
+                    fn = oma.MFnAnimCurve(inp.source().node())
+                    for i in range(fn.numKeys - 1, -1, -1):
+                        fn.remove(i)
+                    _write_keys(fn, cd, sec_per_frame)
+                    count += 1
+                    continue
+            elif not src.isNull and not src.node().hasFn(om.MFn.kAnimCurve):
+                # driven in Maya (constraint, animation layer, expression...): leave it alone
                 driven.append(target + "." + attr)
                 continue
-            if plug.isLocked:
+            elif plug.isLocked:
                 driven.append(target + "." + attr)
                 continue
-            cmds.cutKey(target, attribute=attr, clear=True)
+            else:
+                cmds.cutKey(target, attribute=attr, clear=True)
             fn = oma.MFnAnimCurve()
             fn.create(plug)
-            for k in cd["keys"]:
-                t, v = k[0], k[1]
-                fn.addKey(om.MTime(t, om.MTime.uiUnit()), v,
-                          oma.MFnAnimCurve.kTangentFixed, oma.MFnAnimCurve.kTangentFixed)
-            for i, k in enumerate(cd["keys"]):
-                t, v, it, ot, isl, osl = k[:6]
-                fn.setTangentsLocked(i, False)
-                # exact slopes (value per frame) expressed as x in seconds, y in internal units
-                fn.setTangent(i, sec_per_frame, isl, True, oma.MAnimCurveChange(), False)
-                fn.setTangent(i, sec_per_frame, osl, False, oma.MAnimCurveChange(), False)
-                if it == "step" or ot == "step":
-                    fn.setOutTangentType(i, oma.MFnAnimCurve.kTangentStep)
+            _write_keys(fn, cd, sec_per_frame)
             count += 1
     cmds.playbackOptions(minTime=data.get("start", 1), maxTime=data.get("end", 100))
     made = import_deformers(data.get("deformers") or [], namespace)
@@ -857,7 +881,7 @@ def import_animation(path=None, namespace=None):
     if cons:
         print("toolanim: constraints: %s" % ", ".join(cons))
     global LAST_IMPORT
-    LAST_IMPORT = {"missing": missing, "driven": driven}
+    LAST_IMPORT = {"missing": missing, "driven": driven, "blended": blended}
     if driven:
         print("toolanim: %d channels driven in Maya were left as they are: %s" % (len(driven), driven[:10]))
     print("toolanim: applied %d curves%s%s" % (count, (", missing: %s" % missing[:10]) if missing else "",

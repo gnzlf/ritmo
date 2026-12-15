@@ -387,17 +387,54 @@ def _root_parents(namespaces, start, end):
     return out
 
 
+def _pair_blends(node):
+    """{attr (translateX...): (pairBlend, axis)} for the channels a pairBlend (blendParent) drives."""
+    out = {}
+    for pb in set(cmds.listConnections(node, s=True, d=False, type="pairBlend") or []):
+        conns = cmds.listConnections(pb, s=False, d=True, plugs=True, connections=True) or []
+        for src, dst in zip(conns[::2], conns[1::2]):
+            if dst.split(".")[0] != node.split("|")[-1] and cmds.ls(dst.split(".")[0], long=True) != cmds.ls(node, long=True):
+                continue
+            o, a = src.split(".")[-1], dst.split(".")[-1]
+            for kind in ("Translate", "Rotate"):
+                if o == "out" + kind:
+                    for ax in "XYZ":
+                        out[kind.lower() + ax] = (pb, ax)
+                elif o.startswith("out" + kind) and len(o) == len("out" + kind) + 1:
+                    out[a if a[-1] in "XYZ" else kind.lower() + o[-1]] = (pb, o[-1])
+    return out
+
+
+def _pair_blend_input(node, attr):
+    """The pairBlend input that holds a blendParent channel's own keys (inTranslateX1...), or None."""
+    pbs = _pair_blends(node)
+    if attr not in pbs:
+        return None
+    pb, ax = pbs[attr]
+    return "%s.in%s%s1" % (pb, "Translate" if attr.startswith("translate") else "Rotate", ax)
+
+
 def _bake_driven(driven, start, end):
     """{namespace: {short name: {"start", "t": [[x,y,z]...], "r": radians, "s"}}} sampled on every frame."""
     import math
     res = {ns: {_split(n)[1]: {"start": start, "t": [], "r": [], "s": [], "w": [], "cb": _DRIVEN_CB.get(n, {})} for n in nodes}
            for ns, nodes in driven.items()}
+    pbs = {n: _pair_blends(n) for nodes in driven.values() for n in nodes}
+    for ns, nodes in driven.items():
+        for n in nodes:
+            if pbs[n]:      # blendParent: the constraint side and the weight per frame; the keys stay editable
+                res[ns][_split(n)[1]]["pb"] = {a: {"w": [], "v2": []} for a in pbs[n]}
     cur = cmds.currentTime(q=True)
     for f in range(start, end + 1):
         cmds.currentTime(f, update=True)
         for ns, nodes in driven.items():
             for n in nodes:
                 d = res[ns][_split(n)[1]]
+                for a, (pb, ax) in pbs[n].items():
+                    rot = a.startswith("rotate")
+                    v2 = cmds.getAttr("%s.in%s%s2" % (pb, "Rotate" if rot else "Translate", ax))
+                    d["pb"][a]["w"].append(cmds.getAttr(pb + ".weight"))
+                    d["pb"][a]["v2"].append(math.radians(v2) if rot else v2)
                 d["t"].append(list(cmds.getAttr(n + ".translate")[0]))
                 d["r"].append([math.radians(x) for x in cmds.getAttr(n + ".rotate")[0]])
                 d["s"].append(list(cmds.getAttr(n + ".scale")[0]))
@@ -420,6 +457,16 @@ def export_animation(path):
             cid = "%s.%s" % (name, attr)
             try:
                 crvs = cmds.listConnections(plug, s=True, d=False, type="animCurve", skipConversionNodes=True) or []
+                pin = _pair_blend_input(node, attr)
+                if pin is not None:                 # blendParent: its keys are on the pairBlend's first input
+                    crvs = cmds.listConnections(pin, s=True, d=False, type="animCurve", skipConversionNodes=True) or []
+                    if crvs and cmds.objectType(crvs[0]).startswith("animCurveT"):
+                        r["curves"][cid] = anim_curve_dict(crvs[0], True)
+                    elif not cmds.listConnections(pin, s=True, d=False):
+                        v = _plug_value(pin.split(".")[0], pin.split(".", 1)[1])
+                        if v is not None:
+                            r["static"][cid] = v
+                    continue
                 if crvs and cmds.objectType(crvs[0]).startswith("animCurveT"):
                     r["curves"][cid] = anim_curve_dict(crvs[0], True)
                 elif not cmds.listConnections(plug, s=True, d=False):
@@ -601,12 +648,18 @@ def build_scene(spec):
         cmds.file(src, reference=True, namespace=ns, prompt=False, ignoreVersion=True)
         rigs_done.append(ns)
     sets_done = []
+    edits = 0
     for st in spec["sets"]:
+        if st.get("local"):                       # the shot's own props: already in the shot, only its edits
+            edits += apply_set_edits(st, None, warnings); continue
         src = st.get("path")
         if not src or not os.path.exists(src):
             warnings.append("set %s: file not found (%s)" % (st.get("name"), src)); continue
-        if _norm(src) in have:
-            sets_done.append(st.get("name")); continue      # the shot already references it
+        if _norm(src) in have:                          # the shot already references it
+            ns0 = next((cmds.referenceQuery(r, namespace=True).lstrip(":") for r in cmds.ls(type="reference") or []
+                        if _safe_ref(r) and _norm(cmds.referenceQuery(r, filename=True, withoutCopyNumber=True)) == _norm(src)), None)
+            edits += apply_set_edits(st, ns0, warnings)
+            sets_done.append(st.get("name")); continue
         ext = os.path.splitext(src)[1].lower()
         rtype, plugin = REF_TYPES.get(ext, (None, None))
         if rtype is None:
@@ -621,6 +674,7 @@ def build_scene(spec):
         if st.get("visible") is False:
             for t in cmds.ls(nodes, assemblies=True) or []:
                 cmds.setAttr(t + ".visibility", 0)
+        edits += apply_set_edits(st, ns, warnings)
         sets_done.append(st.get("name"))
     curves = ritmo_maya.import_animation(spec["anim"]) if spec.get("anim") else 0
     last = getattr(ritmo_maya, "LAST_IMPORT", {})
@@ -631,7 +685,68 @@ def build_scene(spec):
         warnings.append("%d channels were not found in Maya: %s" % (len(last["missing"]), ", ".join(last["missing"][:6])))
     cmds.file(rename=out)
     cmds.file(save=True, force=True, type="mayaBinary" if out.lower().endswith(".mb") else "mayaAscii")
-    return {"out": out, "rigs": rigs_done, "sets": sets_done, "curves": curves, "warnings": warnings}
+    return {"out": out, "rigs": rigs_done, "sets": sets_done, "curves": curves, "setEdits": edits, "warnings": warnings}
+
+
+def _strip_ns(path):
+    return "|".join(p.split(":")[-1] for p in path.replace("/", "|").split("|") if p)
+
+
+def _set_nodes(ns):
+    """{path without namespaces: [long names]} of the transforms in the scene, those in namespace ns first."""
+    idx = {}
+    for t in cmds.ls(type="transform", long=True) or []:
+        idx.setdefault(_strip_ns(t), []).append(t)
+    if ns:
+        for k, v in idx.items():
+            v.sort(key=lambda n: 0 if ("|" + ns + ":") in n else 1)
+    return idx
+
+
+def _euler_xyz(r):
+    import math
+    e = om.MEulerRotation(*[math.radians(a) for a in r])
+    return e.asMatrix()
+
+
+def apply_set_edits(st, ns, warnings):
+    """Objects of a set hidden or moved in toolanim (outliner eye, move/rotate/scale of a set object)."""
+    hidden, ovs = st.get("hidden") or [], st.get("overrides") or {}
+    if not hidden and not ovs:
+        return 0
+    idx, n = _set_nodes(ns), 0
+
+    def find(path):
+        c = idx.get(_strip_ns(path))
+        return c[0] if c else None
+    for h in hidden:
+        node = find(h)
+        if node is None:
+            warnings.append("set %s: %s not found" % (st.get("name"), h.split("/")[-1])); continue
+        try:
+            cmds.setAttr(node + ".visibility", 0); n += 1
+        except Exception:
+            warnings.append("set %s: visibility of %s is locked or driven" % (st.get("name"), node.split("|")[-1]))
+    for path, ov in ovs.items():
+        node = find(path)
+        if node is None:
+            warnings.append("set %s: %s not found" % (st.get("name"), path.split("/")[-1])); continue
+        if cmds.keyframe(node, q=True, keyframeCount=True):
+            warnings.append("set %s: %s is animated, its move was not applied" % (st.get("name"), node.split("|")[-1]))
+            continue
+        bb = cmds.exactWorldBoundingBox(node)
+        piv = om.MVector((bb[0] + bb[3]) * 0.5, bb[1], (bb[2] + bb[5]) * 0.5)
+        t = ov.get("t", [0, 0, 0]); s = ov.get("s", [1, 1, 1])
+        S = om.MMatrix([s[0], 0, 0, 0, 0, s[1], 0, 0, 0, 0, s[2], 0, 0, 0, 0, 1])
+        A = om.MMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -piv.x, -piv.y, -piv.z, 1])
+        B = om.MMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, piv.x + t[0], piv.y + t[1], piv.z + t[2], 1])
+        D = A * (S * _euler_xyz(ov.get("r", [0, 0, 0]))) * B          # same as toolanim's override_matrix
+        W = om.MMatrix(cmds.xform(node, q=True, ws=True, matrix=True))
+        try:
+            cmds.xform(node, ws=True, matrix=list(W * D)); n += 1
+        except Exception:
+            warnings.append("set %s: %s has locked or driven transforms" % (st.get("name"), node.split("|")[-1]))
+    return n
 
 
 def _safe_ref(r):

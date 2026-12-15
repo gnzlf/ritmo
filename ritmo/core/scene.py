@@ -147,9 +147,21 @@ class RigInstance:
                     for k, P, O in kids:
                         self.rig.set_node_plug(k, "offsetParentMatrix", list((O @ P @ D @ _np.linalg.inv(P)).ravel()))
                 continue
+            pb = d.get("pb") or {}
             for plug, key in (("translate", "t"), ("rotate", "r"), ("scale", "s")):
                 A, B = d[key][i], d[key][j]
-                self.rig.set_node_plug(name, plug, [A[k] + (B[k] - A[k]) * a for k in range(3)])
+                vec = [A[k] + (B[k] - A[k]) * a for k in range(3)]
+                for k, ax in enumerate("XYZ"):
+                    e = pb.get(plug + ax)
+                    ch = self.rig.channels.get("%s.%s%s" % (name, plug, ax)) if e else None
+                    if ch is None:
+                        continue
+                    # blendParent (Maya pairBlend): the control's own animation, editable here, blended with the
+                    # constraint side baked from the shot
+                    w = e["w"][i] + (e["w"][j] - e["w"][i]) * a
+                    v2 = e["v2"][i] + (e["v2"][j] - e["v2"][i]) * a
+                    vec[k] = float(self.rig.prog.V[ch.slot]) * (1.0 - w) + v2 * w
+                self.rig.set_node_plug(name, plug, vec)
 
     def _build_pick_map(self):
         """joint name -> control node that (closest) drives it. Used for picking on geometry."""

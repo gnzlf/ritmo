@@ -78,6 +78,7 @@ class ChannelBox(QtWidgets.QTableWidget):
         self._updating = True
         sel = self.app.selection
         cids = []
+        blend = self._blend = set()
         self._row_node = None
         if sel:
             ri, name = sel[-1]
@@ -91,8 +92,10 @@ class ChannelBox(QtWidgets.QTableWidget):
                     if info[0] in shot_cb:            # driven by a constraint / blendParent made in the Maya shot
                         info = list(info); info[2], info[6] = shot_cb[info[0]]
                     cid = "%s.%s" % (name, info[0])
-                    if cid in inst.rig.channels and info[2] == "free" and not info[3]:
-                        cids.append((ri, cid, info[0]))
+                    if cid in inst.rig.channels and info[2] in ("free", "blend") and not info[3]:
+                        cids.append((ri, cid, info[0]))           # blendParent channels are keyable, like Maya
+                        if info[2] == "blend":
+                            blend.add(cid)
                     else:
                         cids.append((ri, None, tuple(x if not isinstance(x, list) else tuple(x) for x in info)))
             else:
@@ -163,6 +166,8 @@ class ChannelBox(QtWidgets.QTableWidget):
                 bg = QtGui.QColor(*KEYED_ON); fg = QtGui.QColor(20, 20, 20)
             elif c and c.keys:
                 bg = QtGui.QColor(*KEYED); fg = QtGui.QColor(20, 20, 20)
+            elif cid in getattr(self, "_blend", ()):
+                bg = QtGui.QColor(*self.STATE_COLORS["blend"][0]); fg = QtGui.QColor(20, 20, 20)
             else:
                 bg = QtGui.QColor(43, 43, 43)
             item.setBackground(bg)

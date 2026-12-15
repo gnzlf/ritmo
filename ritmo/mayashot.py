@@ -27,7 +27,7 @@ def find_mayapy():
     return find_maya("mayapy.exe")
 
 
-SHOT_EXPORT_VERSION = 10     # bump when the shot exporter changes
+SHOT_EXPORT_VERSION = 11     # bump when the shot exporter changes
 RIG_EXPORT_VERSION = 18      # bump when the rig exporter changes, so cached rigs are exported again
 
 
@@ -126,10 +126,11 @@ def build_maya_scene(scene, out, mayapy=None, timeout=3600):
         rigs.append({"namespace": r.namespace, "source": src})
     sets = []
     for st in scene.sets:
+        e = {"name": st.get("name"), "path": st.get("source") or st.get("path"), "visible": st.get("visible", True),
+             "hidden": list(st.get("hidden") or ()), "overrides": dict(st.get("overrides") or {})}
         if st.get("name") == "scene props" and scene.maya_reference:
-            continue                                   # the shot's own props are already in the shot
-        sets.append({"name": st.get("name"), "path": st.get("source") or st.get("path"),
-                     "visible": st.get("visible", True)})
+            e["local"] = True                          # the shot's own props: already there, only their edits
+        sets.append(e)
     spec = {"out": out, "anim": anim, "fps": scene.fps, "rigs": rigs, "sets": sets,
             "shot": (scene.maya_reference or {}).get("scene")}
     norm = lambda p: os.path.normcase(os.path.abspath(p))
