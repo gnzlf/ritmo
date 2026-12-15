@@ -18,7 +18,7 @@ OPS = ["COPY", "COPYN", "TRANSFORM", "MULTDIV", "PMA", "REVERSE", "CONDITION", "
        "DECOMPOSE", "COMPOSE", "PICKMATRIX", "BLENDMATRIX", "AIMMATRIX", "QUAT2EULER", "EULER2QUAT", "BLENDWEIGHTED",
        "ANIMCURVE", "PARENTCON", "POINTCON", "ORIENTCON", "SCALECON", "AIMCON", "POLECON", "IKRP", "IKSPLINE",
        "GEOCOPY", "GEOXFORM", "SKIN", "BLENDSHAPE", "CLUSTER", "SOFTMOD", "FFD", "TWEAK", "CFME", "POCI",
-       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV", "TENSION", "TEXDEFORM", "DELTAMUSH"]
+       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV", "TENSION", "TEXDEFORM", "DELTAMUSH", "WRAP"]
 OP = {n: i for i, n in enumerate(OPS)}
 for _n, _i in OP.items():
     globals()["OP_" + _n] = _i
@@ -1659,6 +1659,46 @@ def _cp_tri(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz):
 
 
 @njit(cache=True, error_model='numpy')
+def op_wrap(V, G, I, D, a):
+    # gin gout nv env geomM weights members nmem gdriver ids(I: 3 per point) coef(D: u v a b c per point)
+    gin = a[0]; gout = a[1]; nv = a[2]; env = V[a[3]]
+    Gm = getm(V, a[4]); Gi = inv4(Gm)
+    wo = a[5]; mo = a[6]; nm = a[7]; gd = a[8]; io = a[9]; co = a[10]
+    for i in range(3 * nv):
+        G[gout + i] = G[gin + i]
+    if env == 0.0:
+        return
+    cnt = nm if mo >= 0 else nv
+    for j in range(cnt):
+        i = I[mo + j] if mo >= 0 else j
+        w = env * (D[wo + i] if wo >= 0 else 1.0)
+        if w == 0.0:
+            continue
+        i0 = I[io + 3 * i]; i1 = I[io + 3 * i + 1]; i2 = I[io + 3 * i + 2]
+        p0x = G[gd + 3 * i0]; p0y = G[gd + 3 * i0 + 1]; p0z = G[gd + 3 * i0 + 2]
+        e1x = G[gd + 3 * i1] - p0x; e1y = G[gd + 3 * i1 + 1] - p0y; e1z = G[gd + 3 * i1 + 2] - p0z
+        e2x = G[gd + 3 * i2] - p0x; e2y = G[gd + 3 * i2 + 1] - p0y; e2z = G[gd + 3 * i2 + 2] - p0z
+        nx = e1y * e2z - e1z * e2y; ny = e1z * e2x - e1x * e2z; nz = e1x * e2y - e1y * e2x
+        ln = math.sqrt(nx * nx + ny * ny + nz * nz); l1 = math.sqrt(e1x * e1x + e1y * e1y + e1z * e1z)
+        if ln < 1e-20 or l1 < 1e-20:
+            continue
+        nx /= ln; ny /= ln; nz /= ln
+        xx = e1x / l1; xy = e1y / l1; xz = e1z / l1
+        yx = ny * xz - nz * xy; yy = nz * xx - nx * xz; yz = nx * xy - ny * xx
+        u = D[co + 5 * i]; v = D[co + 5 * i + 1]; oa = D[co + 5 * i + 2]; ob = D[co + 5 * i + 3]; oc = D[co + 5 * i + 4]
+        wx = p0x + u * e1x + v * e2x + oa * xx + ob * yx + oc * nx
+        wy = p0y + u * e1y + v * e2y + oa * xy + ob * yy + oc * ny
+        wz = p0z + u * e1z + v * e2z + oa * xz + ob * yz + oc * nz
+        # back to the wrapped geometry's own space
+        lx = wx * Gi[0, 0] + wy * Gi[1, 0] + wz * Gi[2, 0] + Gi[3, 0]
+        ly = wx * Gi[0, 1] + wy * Gi[1, 1] + wz * Gi[2, 1] + Gi[3, 1]
+        lz = wx * Gi[0, 2] + wy * Gi[1, 2] + wz * Gi[2, 2] + Gi[3, 2]
+        G[gout + 3 * i] += w * (lx - G[gin + 3 * i])
+        G[gout + 3 * i + 1] += w * (ly - G[gin + 3 * i + 1])
+        G[gout + 3 * i + 2] += w * (lz - G[gin + 3 * i + 2])
+
+
+@njit(cache=True, error_model='numpy')
 def op_shrinkwrap(V, G, I, D, a):
     # gin gout nv env geomM weights members nmem gtarget ntv tris(I) ntris offset inflation
     # mode(0 inner,1 center,2 axes,3 vertex normals,4 closest) reverse bidirectional closestIfNoHit
@@ -2230,6 +2270,8 @@ def run(P, V, G, D, I, start, end):
             op_texdeform(V, G, I, D, a)
         elif op == 64:
             op_deltamush(V, G, I, D, a)
+        elif op == 65:
+            op_wrap(V, G, I, D, a)
         elif op == 56:
             # V2G vslot goff : one point written from values (add=a[2])
             if a[2] == 1:

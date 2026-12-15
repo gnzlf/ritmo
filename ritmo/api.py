@@ -667,6 +667,17 @@ def selected():
 
 
 @command("Selection")
+def select_mask(curves=None, joints=None, geometry=None, sets=None):
+    """Maya selection mask (status line): which object types a click or box selects. Each argument True / False
+    turns that type on or off (None leaves it). curves = controls, joints = joint controls, geometry = meshes,
+    sets = set objects and props (set dressing). Returns the mask, e.g. {"curves": True, "joints": True, ...}."""
+    a = _app()
+    if a is None:
+        raise RuntimeError("select_mask needs the toolanim window")
+    return a.set_select_mask(curves, joints, geometry, sets)
+
+
+@command("Selection")
 def select(names, add=False):
     """Select controls (a name or a list). add=True keeps the current selection."""
     if isinstance(names, str):

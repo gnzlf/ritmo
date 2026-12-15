@@ -270,6 +270,8 @@ class Viewport(QOpenGLWidget):
         self.brush = {"type": "push", "radius": 60.0, "strength": 0.35}   # sculpt tool
         self.stroke = None
         self.brush_pos = None
+        # Maya: controls are hidden by the geometry in front of them; X-Ray controls draws them through it
+        self.xray_controls = False
         self.select_visible = False    # Rumba: box selection only picks controls that are not hidden by meshes
         self.maya_lighting = True      # Shading > Maya default lighting (light from the camera, like Maya / a playblast)
         self.maya_gain = 1.0
@@ -1433,7 +1435,12 @@ class Viewport(QOpenGLWidget):
             return
         gl.glUseProgram(self.line_prog)
         gl.glLineWidth(2.0)
-        gl.glDisable(gl.GL_DEPTH_TEST)
+        if self.xray_controls:
+            gl.glDisable(gl.GL_DEPTH_TEST)
+        else:
+            # depth tested against the meshes; a slightly compressed depth range keeps curves lying on the
+            # skin from flickering through it
+            gl.glEnable(gl.GL_DEPTH_TEST); gl.glDepthFunc(gl.GL_LEQUAL); gl.glDepthRange(0.0, 0.99995)
         p = self.line_prog
         self._set_mat(p, "model", _IDENT)
         gl.glUniform1i(self._uloc(p, "useVertexColor"), 1)
@@ -1442,6 +1449,7 @@ class Viewport(QOpenGLWidget):
         gl.glDrawArrays(gl.GL_LINES, 0, len(self._cb_data))
         gl.glBindVertexArray(0)
         gl.glLineWidth(1.0)
+        gl.glDepthRange(0.0, 1.0); gl.glDepthFunc(gl.GL_LESS)
         gl.glEnable(gl.GL_DEPTH_TEST)
 
     def _draw_joints(self, snaps):
@@ -1976,11 +1984,19 @@ class Viewport(QOpenGLWidget):
             rigs = self.app.scene.rigs
             locked = getattr(self.app.scene, "layer_locked_ctrls", set())
             ctrl_ok = np.asarray([d[1].is_control and not rigs[d[0]].layer_locked and (d[0], d[1].name) not in locked
-                                  for d in self.curve_draws], bool)      # template / reference layers: not selectable
+                                  and self.mask_allows(d[1]) for d in self.curve_draws], bool)      # template / reference layers: not selectable
             d[~ctrl_ok[owner]] = np.inf
             j = int(np.argmin(d)) if len(d) else -1
             if j < 0 or d[j] >= radius:
                 return None
+            if not self.xray_controls and self.show_mesh and self.sel_mask["geometry"]:
+                # geometry selectable: the mesh in front wins over a control hidden behind it. With the geometry
+                # mask off (default) a click goes through the body to the curve, like Maya
+                near = np.nonzero(d < radius)[0]
+                near = near[np.argsort(d[near])]
+                j = self._first_unoccluded(data, near, t)
+                if j is None:
+                    return None
             ri, n = self.curve_draws[owner[j]][0], self.curve_draws[owner[j]][1]
             return (ri, n.name)
         best, bd = None, radius
@@ -1988,7 +2004,7 @@ class Viewport(QOpenGLWidget):
         snaps = self.snaps
         p = np.array([pos.x(), pos.y()])
         for ri, n, first, count, col in self.curve_draws:
-            if not n.is_control:
+            if not n.is_control or not self.mask_allows(n):
                 continue
             m = snaps[ri]["ctrl"].get(n.name)
             if m is None:
@@ -2004,6 +2020,96 @@ class Viewport(QOpenGLWidget):
                     if d < bd:
                         best, bd = (ri, n.name), d
         return best
+
+    @property
+    def sel_mask(self):
+        """Maya selection mask (status line "select by object type"), shared by every panel of the window."""
+        m = getattr(self.app, "sel_mask", None)
+        if m is None:
+            m = self.app.sel_mask = {"curves": True, "joints": True, "geometry": False, "sets": False}
+        m["sets"] = bool(self.set_dressing)
+        return m
+
+    def mask_allows(self, n):
+        """Selection mask (Maya): controls that are joints follow the joint mask (shape-less ones also need the
+        joints shown), the others the curve mask."""
+        if getattr(n, "type", "") == "joint":
+            return self.sel_mask["joints"] and (bool(n.shapes) or self.show_joints)
+        return self.sel_mask["curves"]
+
+    def set_select_mask(self, kind, on):
+        if kind == "sets":                  # set objects are selectable while set dressing is on
+            if hasattr(self.app, "toggle_set_dressing"):
+                self.app.toggle_set_dressing(bool(on))
+            else:
+                self.set_dressing = bool(on)
+        else:
+            self.sel_mask[kind] = bool(on)
+        if hasattr(self.app, "_sync_select_mask"):
+            self.app._sync_select_mask()
+        self.update()
+
+    def pick_joint(self, pos, radius=8.0):
+        """Joint control under the cursor (Maya joint mask): the closest joint point within `radius` pixels."""
+        if not self.show_joints or not self.snaps:
+            return None
+        best, bd = None, radius
+        p = np.array([pos.x(), pos.y()])
+        for ri, n in self.pick_targets:
+            if getattr(n, "type", "") != "joint" or n.shapes or ri >= len(self.snaps):
+                continue
+            if not self.app.scene.rigs[ri].visible:
+                continue
+            m = self.snaps[ri]["ctrl"].get(n.name)
+            if m is None:
+                continue
+            sp, ok = self.project(m[3:4, :3])
+            if not ok[0]:
+                continue
+            d = float(np.linalg.norm(sp[0] - p))
+            if d < bd:
+                best, bd = (ri, n.name), d
+        return best
+
+    def _first_unoccluded(self, data, segs, t):
+        """First of `segs` (control buffer segments, closest first) whose picked point is in front of the meshes."""
+        depth = self.mesh_depth()
+        if depth is None:
+            return int(segs[0]) if len(segs) else None
+        for j in segs:
+            P = data[2 * j, :3] * (1 - t[j]) + data[2 * j + 1, :3] * t[j]
+            if not self.behind_mesh(P, depth):
+                return int(j)
+        return None
+
+    def behind_mesh(self, P, depth, VP=None):
+        """True if world point P is hidden by the meshes in `depth` (from mesh_depth). Compared as distances
+        from the camera (the depth buffer is far from linear), with a small margin so curves on the skin show."""
+        VP = self.view_proj() if VP is None else VP
+        H, W = depth.shape
+        dpr = self.devicePixelRatioF()
+        clip = np.r_[np.asarray(P, float)[:3], 1.0] @ VP
+        if clip[3] <= 1e-6:
+            return False
+        ndc = clip[:3] / clip[3]
+        px = int((ndc[0] * 0.5 + 0.5) * self.width() * dpr)
+        py = int((1 - (ndc[1] * 0.5 + 0.5)) * self.height() * dpr)
+        if not (0 <= px < W and 0 <= py < H):
+            return False
+        d = float(depth[max(0, py - 1):py + 2, max(0, px - 1):px + 2].max())     # farthest of the 3x3: lenient
+        if d >= 1.0:
+            return False
+        Q = np.array([ndc[0], ndc[1], d * 2.0 - 1.0, 1.0]) @ np.linalg.inv(VP)
+        Q = Q[:3] / Q[3]
+        eye = self._eye_pos()
+        dp = float(np.linalg.norm(np.asarray(P, float)[:3] - eye)); dq = float(np.linalg.norm(Q - eye))
+        return dp > dq + max(0.01 * dq, 0.05)
+
+    def _eye_pos(self):
+        try:
+            return np.linalg.inv(self.cam.view())[3, :3]
+        except Exception:
+            return self.cam.eye()
 
     def pick_mesh(self, pos):
         if not self.mesh_gpu or not self.snaps:
@@ -2515,7 +2621,7 @@ void main() {
                 k = self.cam.dist * 0.0018
                 self.cam.target += (-right * d.x() + up * d.y()) * k
             elif btn & QtCore.Qt.RightButton:
-                self.cam.dist = max(0.5, self.cam.dist * (1 - (d.x() - d.y()) * 0.005))
+                self._dolly(1 - (d.x() - d.y()) * 0.005)
             self.update()
             return
         if self._kscrub is not None and self._kscrub["x"] is not None and btn:
@@ -2580,13 +2686,24 @@ void main() {
             a, b = self.marquee
             self.marquee = None
             mods = e.modifiers()
-            if (b - a).manhattanLength() < 4 and getattr(self, "select_geometry", False) and not self.set_dressing:
+            mask = self.sel_mask
+            if (b - a).manhattanLength() < 4 and mask["geometry"] and not self.set_dressing:
+                hit = self.pick_curve(a) if (mask["curves"] or mask["joints"]) else None
+                if hit is None and mask["joints"]:
+                    hit = self.pick_joint(a)
+                if hit is not None:
+                    self.set_sel = None
+                    self.app.select([hit], mods)
+                    self.update()
+                    return
                 geo = self.pick_geometry(a)
                 self.app.select_geometry([geo] if geo else [], mods)
                 self.update()
                 return
             if (b - a).manhattanLength() < 4:
-                hit = None if self.set_dressing else self.pick_curve(a)
+                hit = None if self.set_dressing else (self.pick_curve(a) if (mask["curves"] or mask["joints"]) else None)
+                if hit is None and not self.set_dressing and mask["joints"]:
+                    hit = self.pick_joint(a)
                 if hit is None and getattr(self.app.scene, "models", None):
                     mh = self.model_tools.ray_hit(a.x(), a.y())
                     if mh is not None:                    # a polygon model: select its transform
@@ -2594,6 +2711,8 @@ void main() {
                         hit = (self.app.scene.rigs.index(mr), mh[0])
                 if hit is None:
                     hit, pid = self.pick_mesh(a)
+                    if hit and hit[0] != "set" and not mask["curves"]:
+                        hit = None                        # clicking a body picks its control: a curve pick
                 if hit and hit[0] == "set":
                     self.set_sel = (hit[1], hit[2])
                     self.app.select([], QtCore.Qt.NoModifier)
@@ -2605,6 +2724,8 @@ void main() {
                 rect = QtCore.QRectF(a, b).normalized()
                 hits = []
                 for ri, n in self.pick_targets:
+                    if not self.mask_allows(n):
+                        continue
                     m = self.snaps[ri]["ctrl"].get(n.name)
                     if m is None or not self.app.scene.rigs[ri].visible or not self.control_visible(ri, n.name):
                         continue
@@ -2622,7 +2743,7 @@ void main() {
                             hits.append((mri, m["name"]))
                 if self.select_visible:
                     # Rumba "select visible": also catch controls whose curve (not pivot) is in the box
-                    allc = [(ri, n.name) for ri, n in self.pick_targets]
+                    allc = [(ri, n.name) for ri, n in self.pick_targets if self.mask_allows(n)]
                     hits = self._visible_controls(allc, rect)
                 self.app.select(hits, mods)
             self.update()
@@ -2952,41 +3073,82 @@ void main() {
             return
         if self.scene_cam is not None:
             self._persp_from_scene_cam()
-        new = self.cam.dist * (0.9 if e.angleDelta().y() > 0 else 1.1)
-        if new < 0.5:                        # at the centre of interest: keep going forward (no wall)
-            fwd = self.cam.target - self.cam.eye()
-            n = float(np.linalg.norm(fwd)) or 1.0
-            self.cam.target = self.cam.target + fwd / n * (0.5 - new + 0.05)
-            new = 0.5
-        self.cam.dist = new
+        self._dolly(0.9 if e.angleDelta().y() > 0 else 1.1)
         self.update()
 
-    def frame_selection(self):
+    # closest the orbit distance gets; past it the camera keeps moving forward with the centre of interest,
+    # so there is never a wall when getting close to something (wheel or Alt+right drag)
+    MIN_DOLLY = 0.02
+
+    def _dolly(self, factor):
+        new = self.cam.dist * factor
+        if factor < 1.0 and new < self.MIN_DOLLY * 10:
+            # near the centre of interest: step forward by what the dolly would have moved
+            step = max(self.cam.dist - new, self.MIN_DOLLY)
+            fwd = self.cam.target - self.cam.eye()
+            n = float(np.linalg.norm(fwd)) or 1.0
+            self.cam.target = self.cam.target + fwd / n * step
+            new = max(new, self.MIN_DOLLY * 10)
+        self.cam.dist = max(self.MIN_DOLLY, new)
+
+    def _selection_points(self):
+        """World points that outline what is selected: control curve shapes, set objects, mesh components."""
+        comp = getattr(self.app, "model_comp", None)
+        if comp and getattr(self.app, "model_mode", "object") != "object":
+            vs = self.model_tools.comp_vertices()
+            m = self.app.scene.model(comp["name"])
+            if vs and m is not None:
+                M = self.model_tools.world(comp["name"], self.snaps)
+                return (np.c_[np.asarray(m["mesh"]["points"], float)[vs], np.ones(len(vs))] @ M)[:, :3]
+        if self.set_sel is not None and not self.app.selection:
+            g = self._set_mesh(*self.set_sel)
+            if g is not None:
+                B = np.asarray(g["bbox"], float).reshape(-1, 3)
+                return (np.c_[B, np.ones(len(B))] @ self.set_matrix(g))[:, :3]
+        if not self.snaps or not self.app.selection:
+            return None
         pts = []
+        rigs = self.app.scene.rigs
+        for ri, name in self.app.selection:
+            if ri >= len(self.snaps):
+                continue
+            m = self.snaps[ri]["ctrl"].get(name)
+            if m is None:
+                continue
+            pts.append(m[3:4, :3])
+            node = getattr(rigs[ri].rig, "nodes", {}).get(name) if ri < len(rigs) else None
+            for shp in getattr(node, "shapes", None) or []:
+                sp = np.asarray(shp.get("points") or [], float)
+                if sp.ndim == 2 and len(sp):
+                    pts.append((np.c_[sp, np.ones(len(sp))] @ m)[:, :3])
+        return np.vstack(pts) if pts else None
+
+    def frame_selection(self):
+        """F (Maya): frame exactly what is selected, keeping the view direction; nothing selected frames all."""
         if not self.snaps and self.app.scene.rigs:
             self.snaps = self.app.scene.snapshot(self.app.scene.frame)
-        if self.snaps and not self.app.selection and self.mesh_gpu:
-            c, r, _ = self._scene_bounds(self.snaps)
+        pts = self._selection_points()
+        if pts is None or not len(pts):
+            if not (self.mesh_gpu or self.snaps):
+                return
+            if self.scene_cam is not None:
+                self._persp_from_scene_cam()
+            c, r, _ = self._scene_bounds(self.snaps or [])
             self.cam.target = np.array(c, float)
-            self.cam.dist = r * 1.15 / math.tan(math.radians(self.cam.fov / 2))
+            self.cam.dist = max(self.MIN_DOLLY, r * 1.15 / math.tan(math.radians(self.cam.fov / 2)))
             self.update()
             return
-        if self.snaps:
-            items = self.app.selection or [(ri, n.name) for ri, n in self.pick_targets]
-            for ri, name in items:
-                m = self.snaps[ri]["ctrl"].get(name)
-                if m is not None:
-                    pts.append(m[3, :3])
-        if not pts:
-            return
-        pts = np.array(pts)
-        c = pts.mean(0)
-        r = float(np.linalg.norm(pts - c, axis=1).max()) * 1.4
-        if len(pts) == 1:
-            r = max(r, 25.0)
-        r = max(r, 2.0)
+        if self.scene_cam is not None:       # the locked shot camera does not move: continue in persp
+            self._persp_from_scene_cam()
+        lo, hi = pts.min(0), pts.max(0)
+        c = (lo + hi) * 0.5
+        r = max(float(np.linalg.norm(hi - lo)) * 0.5, 0.05)
+        # bounding sphere fully in view (the narrower of the two fields of view), a little margin like Maya
+        fov = math.radians(self.cam.fov)
+        aspect = getattr(self.cam, "_aspect", 16 / 9.0) or 1.0
+        half = min(fov, 2 * math.atan(math.tan(fov / 2) * aspect)) / 2 if aspect < 1 else fov / 2
         self.cam.target = c
-        self.cam.dist = r / math.tan(math.radians(self.cam.fov / 2))
+        self.cam.dist = max(self.MIN_DOLLY, r * 1.1 / math.sin(half))
         self.update()
 
     # ------------------------------------------------------------------ manipulation

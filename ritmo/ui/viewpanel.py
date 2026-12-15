@@ -141,6 +141,12 @@ def _icon(kind, size=22, color=QtGui.QColor(215, 215, 215)):
         path = QtGui.QPainterPath(QtCore.QPointF(s * 0.12, s * 0.5))
         path.cubicTo(QtCore.QPointF(s * 0.3, s * 0.2), QtCore.QPointF(s * 0.45, s * 0.75), QtCore.QPointF(s * 0.6, s * 0.55))
         p.drawPath(path)
+    elif kind == "xray":
+        # a control circle seen through a translucent body
+        p.setPen(QtCore.Qt.NoPen); p.setBrush(QtGui.QColor(200, 200, 200, 90))
+        p.drawRoundedRect(QtCore.QRectF(s * 0.3, s * 0.12, s * 0.4, s * 0.76), s * 0.15, s * 0.15)
+        p.setBrush(QtCore.Qt.NoBrush); p.setPen(QtGui.QPen(QtGui.QColor(90, 140, 240), 1.6))
+        p.drawEllipse(c, r * 1.2, r * 0.45)
     elif kind == "selvis":
         p.setBrush(QtCore.Qt.NoBrush); p.setPen(QtGui.QPen(color, 1.2, QtCore.Qt.DashLine))
         p.drawRect(QtCore.QRectF(s * 0.12, s * 0.2, s * 0.76, s * 0.6))
@@ -305,6 +311,8 @@ class ViewportPanel(QtWidgets.QWidget):
         shading.addSeparator()
         toggle("mayalight", "Maya default lighting (like a playblast)", "maya_lighting", None, shading)
         toggle("alllights", "Use All Lights (scene lights, 7)", "use_all_lights", None, shading)
+        shading.addSeparator()
+        toggle("xray", "X-Ray controls (see controls through the geometry)", "xray_controls", "xray", shading)
         show = self.menu.addMenu("Show")
         show.addAction("All", lambda: self._show_all(True))
         show.addAction("None", lambda: self._show_all(False))
@@ -367,8 +375,9 @@ class ViewportPanel(QtWidgets.QWidget):
             b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts[key]); b.setFocusPolicy(QtCore.Qt.NoFocus)
             il.addWidget(b)
         il.addSpacing(10)
-        b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts["selvis"]); b.setFocusPolicy(QtCore.Qt.NoFocus)
-        il.addWidget(b)
+        for key in ("xray", "selvis"):
+            b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts[key]); b.setFocusPolicy(QtCore.Qt.NoFocus)
+            il.addWidget(b)
         il.addSpacing(10)
         for key in ("ghosts", "trails"):
             b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts[key]); b.setFocusPolicy(QtCore.Qt.NoFocus)
@@ -397,6 +406,6 @@ class ViewportPanel(QtWidgets.QWidget):
                     "mesh": "show_mesh", "sets": "show_sets", "floor": "floor", "ghosts": "ghosts", "trails": "show_trails",
                     "mayalight": "maya_lighting", "selvis": "select_visible", "grid": "show_grid",
                     "filmgate": "show_film_gate", "resgate": "show_res_gate", "gatemask": "gate_mask",
-                    "panzoom": "pan_zoom_ui", "dof": "show_dof", "alllights": "use_all_lights"}[k]
+                    "panzoom": "pan_zoom_ui", "dof": "show_dof", "alllights": "use_all_lights", "xray": "xray_controls"}[k]
             if a.isChecked() != bool(getattr(self.vp, attr)):
                 a.blockSignals(True); a.setChecked(bool(getattr(self.vp, attr))); a.blockSignals(False)

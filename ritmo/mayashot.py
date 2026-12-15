@@ -28,7 +28,7 @@ def find_mayapy():
 
 
 SHOT_EXPORT_VERSION = 11     # bump when the shot exporter changes
-RIG_EXPORT_VERSION = 18      # bump when the rig exporter changes, so cached rigs are exported again
+RIG_EXPORT_VERSION = 22      # bump when the rig exporter changes, so cached rigs are exported again
 
 
 def cache_dir(*parts):

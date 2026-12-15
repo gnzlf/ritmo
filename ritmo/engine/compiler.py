@@ -35,7 +35,7 @@ OUTPUTS = {
     "ikSolver": {"outRotate0", "outRotate1", "outRotate2"}, "ikSpline": {"outRotate%d" % i for i in range(64)},
     "skinCluster": {"outputGeometry"}, "blendShape": {"outputGeometry"}, "cluster": {"outputGeometry"},
     "softMod": {"outputGeometry"}, "ffd": {"outputGeometry"}, "tweak": {"outputGeometry"},
-    "wire": {"outputGeometry"}, "shrinkWrap": {"outputGeometry"},
+    "wire": {"outputGeometry"}, "shrinkWrap": {"outputGeometry"}, "wrap": {"outputGeometry"},
     "transformGeometry": {"outputGeometry"}, "geoPass": {"outputGeometry"}, "curveFromMeshEdge": {"outputCurve"},
     "pointOnCurveInfo": {"position", "tangent", "result"}, "motionPath": {"allCoordinates"}, "curveInfo": {"arcLength"},
     "follicle": {"outTranslate", "outRotate"}, "locator": {"worldPosition"},
@@ -493,7 +493,7 @@ class Compiler:
 
     # ------------------------------------------------------------------ ordering (by node parts)
     GEO_DEFORMERS = {"skinCluster", "blendShape", "cluster", "softMod", "ffd", "tweak", "wire", "shrinkWrap",
-                     "tension", "textureDeformer", "deltaMush"}
+                     "tension", "textureDeformer", "deltaMush", "wrap"}
     LOCAL_PLUGS = {"translate", "rotate", "scale", "rotateOrder", "rotateAxis", "shear", "rotatePivot",
                    "rotatePivotTranslate", "scalePivot", "scalePivotTranslate", "jointOrient",
                    "segmentScaleCompensate", "inverseScale"}
@@ -1193,7 +1193,7 @@ class Compiler:
 
     def c_follicle(self, n):
         nm = n["name"]
-        g = self.ginp(nm, "inputSurface")
+        g = self.ginp(nm, "inputSurface", world_space=True)   # worldSpace[0] -> surface in world space
         if g is None:
             return
         self.prog.emit("FOLLICLE", [g[0], self.geo_topo(g[1]), self.inp(nm, "parameterU", 1), self.inp(nm, "parameterV", 1),
@@ -1387,6 +1387,39 @@ class Compiler:
                 args += [b[0], dfm[0], self.geo_topo(b[1]), self.geo_topo(dfm[1]),
                          self.inp(nm, "dropoffDistance[%d]" % i, 1, 1.0), self.inp(nm, "scale[%d]" % i, 1, 1.0)]
             self.prog.emit("WIRE", args)
+        self._deformer(n, emit)
+
+    def c_wrap(self, n):
+        """Maya wrap: each point rides on the triangle of the driver mesh it was bound to (closest triangle of
+        the base mesh at bind time, see ritmo_export._wrap_bind). Maya blends several close influences; one
+        triangle frame gives the same result at the bind pose and a close, smooth one when the driver bends."""
+        nm0 = n["name"]
+        drv = None
+        for plug in ("driverPoints[0]", "driverPoints"):
+            if (nm0, plug, -1) in self.incoming or self._has(nm0, plug):
+                drv = self.ginp(nm0, plug, world_space=True)
+                if drv is not None:
+                    break
+        if drv is None:
+            self.warnings.append("wrap %s: no driver mesh, geometry passes through" % nm0)
+
+        def emit(nm, gi, off, out, desc):
+            d = n["data"]
+            ik, ck = d.get("wi%d" % gi), d.get("wc%d" % gi)
+            if drv is None or not isinstance(ik, str) or not isinstance(ck, str):
+                if drv is not None:
+                    self.warnings.append("wrap %s: no binding, geometry passes through" % nm)
+                self.prog.emit("GEOCOPY", [off, out, desc["n"]])
+                return
+            ids = self.blob[ik].astype(np.int64).reshape(-1)
+            if len(ids) != 3 * desc["n"] or (len(ids) and ids.max() >= drv[1]["n"]):
+                self.warnings.append("wrap %s: binding does not match the meshes, geometry passes through" % nm)
+                self.prog.emit("GEOCOPY", [off, out, desc["n"]])
+                return
+            wo, mo, nm_ = self._w(n, gi)
+            gm = self.gmatrix_in(nm, "input[%d].inputGeometry" % gi) or self.ident
+            self.prog.emit("WRAP", [off, out, desc["n"], self.inp(nm, "envelope", 1, 1.0), gm, wo, mo, nm_,
+                                    drv[0], self.prog.iput(ids), self.prog.dput(self.blob[ck].astype(float))])
         self._deformer(n, emit)
 
     def c_shrinkWrap(self, n):

@@ -259,11 +259,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.create_menu = cr
         pp = cr.addMenu("Polygon Primitives")
         for kind in ("sphere", "cube", "cylinder", "cone", "plane", "torus"):
-            act(pp, kind.capitalize(), lambda k=kind: self.create_model(k))
+            act(pp, kind.capitalize(), lambda _=False, k=kind: self.create_model(k))
         lm = cr.addMenu("Lights")
         for typ, label in (("ambient", "Ambient Light"), ("directional", "Directional Light"),
                            ("point", "Point Light"), ("spot", "Spot Light")):
-            act(lm, label, lambda t=typ: self.create_light(t))
+            act(lm, label, lambda _=False, t=typ: self.create_light(t))
         se = mb.addMenu("&Select")
         act(se, "All Controls", self.select_all, "Ctrl+Shift+A")
         act(se, "Controls of the Selected Characters", self.select_character_controls)
@@ -323,7 +323,7 @@ class MainWindow(QtWidgets.QMainWindow):
         pl = v.addMenu("Panel Layouts")
         from .panes import LAYOUTS
         for key, label in LAYOUTS:
-            act(pl, label, lambda k=key: self.panes.set_layout(k))
+            act(pl, label, lambda _=False, k=key: self.panes.set_layout(k))
         act(v, "Maximize / Restore Pane (space bar tap)", lambda: self.panes.toggle_maximize(), "Shift+Space")
         act(v, "Image Plane…", self.image_plane_dialog)
         act(v, "Remove Image Planes", self.remove_image_planes)
@@ -343,7 +343,7 @@ class MainWindow(QtWidgets.QMainWindow):
         wn.addSeparator()
         for title in ("Pose Library", "Picker", "Selection Sets", "Grease Pencil", "Sculpt", "Dynamics",
                       "Anim Layers", "Display Layers"):
-            act(wn, title, lambda t=title: self.toggle_dock(t, True))
+            act(wn, title, lambda _=False, t=title: self.toggle_dock(t, True))
         wn.addSeparator()
         act(wn, "Script Editor…", self.open_console, "Ctrl+Shift+P")
         act(wn, "Hotkey / Shortcuts Editor…", lambda: extras.ShortcutsManager(self).exec())
@@ -422,7 +422,7 @@ class MainWindow(QtWidgets.QMainWindow):
         nl = self.deform_menu.addMenu("Nonlinear")
         for typ, label in (("bend", "Bend"), ("flare", "Flare"), ("sine", "Sine"), ("squash", "Squash"),
                            ("twist", "Twist"), ("wave", "Wave")):
-            act(nl, label, lambda t=typ: self.create_deformer(t))
+            act(nl, label, lambda _=False, t=typ: self.create_deformer(t))
         act(self.deform_menu, "Cluster", lambda: self.create_deformer("cluster"))
         act(self.deform_menu, "Delta Mush", lambda: self.create_deformer("deltaMush"))
         self.deform_menu.addSeparator()
@@ -458,7 +458,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.constrain_menu = mb.addMenu("&Constrain")
         for typ, label in (("parent", "Parent"), ("point", "Point"), ("orient", "Orient"), ("scale", "Scale")):
-            act(self.constrain_menu, label, lambda t=typ: self.create_constraint(t))
+            act(self.constrain_menu, label, lambda _=False, t=typ: self.create_constraint(t))
         self.mo_act = QtGui.QAction("Maintain Offset", self, checkable=True)
         self.mo_act.setChecked(True)
         self.constrain_menu.addAction(self.mo_act)
@@ -845,9 +845,26 @@ class MainWindow(QtWidgets.QMainWindow):
             out.append((ri, m) if m and m in self.scene.rigs[ri].rig.nodes else (ri, name))
         self.set_selection(out)
 
-    def toggle_geo_select(self):
-        self.viewport.select_geometry = self.geo_select_act.isChecked()
-        self.status.showMessage("Click selects %s" % ("geometry" if self.viewport.select_geometry else "controls"), 2500)
+    def toggle_geo_select(self, on=None):
+        on = self.geo_select_act.isChecked() if on is None or not isinstance(on, bool) else on
+        self.viewport.set_select_mask("geometry", on)
+        self.status.showMessage("Click selects %s" % ("geometry" if on else "controls"), 2500)
+
+    def set_select_mask(self, curves=None, joints=None, geometry=None, sets=None):
+        """Maya selection mask: which object types a click / box selects."""
+        for k, v in (("curves", curves), ("joints", joints), ("geometry", geometry), ("sets", sets)):
+            if v is not None:
+                self.viewport.set_select_mask(k, v)
+        return dict(self.viewport.sel_mask)
+
+    def _sync_select_mask(self):
+        m = self.viewport.sel_mask
+        for k, b in getattr(self, "mask_buttons", {}).items():
+            if b.isChecked() != bool(m[k]):
+                b.blockSignals(True); b.setChecked(bool(m[k])); b.blockSignals(False)
+        a = getattr(self, "geo_select_act", None)
+        if a is not None and a.isChecked() != bool(m["geometry"]):
+            a.blockSignals(True); a.setChecked(bool(m["geometry"])); a.blockSignals(False)
 
     def open_api_docs(self):
         from .. import api
@@ -1999,6 +2016,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dressing_act.setChecked(vp.set_dressing)
         if not vp.set_dressing:
             vp.set_sel = None
+        self._sync_select_mask()
         self.status.showMessage("Set dressing %s" % ("ON: click set objects, W/E to move/rotate" if vp.set_dressing else "off"), 4000)
         vp.update()
 

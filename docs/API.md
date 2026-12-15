@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.12.3). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.12.4). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -163,6 +163,12 @@ Select controls (a name or a list). add=True keeps the current selection.
 ### `ta.select_all(rig=None)`
 
 Select every control (of one rig, or of the scene).
+
+### `ta.select_mask(curves=None, joints=None, geometry=None, sets=None)`
+
+Maya selection mask (status line): which object types a click or box selects. Each argument True / False
+turns that type on or off (None leaves it). curves = controls, joints = joint controls, geometry = meshes,
+sets = set objects and props (set dressing). Returns the mask, e.g. {"curves": True, "joints": True, ...}.
 
 ### `ta.selected()`
 

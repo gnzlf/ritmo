@@ -54,6 +54,58 @@ def run():
     from ritmo.core.scene import Scene
     s2 = Scene(); s2.load(p)
     check("camera edits saved with the scene", s2.camera_overrides.get("persp", {}).get("horizontalPan") == 0.2)
+    # F frames exactly the selection: the control's curve fits the view, centred, view direction kept
+    import math
+    rig = w.scene.rigs[0]
+    ctrl = next(n for n in rig.rig.nodes.values() if n.is_control and n.shapes and len(n.shapes[0]["points"]) > 2)
+    w.selection = [(0, ctrl.name)]
+    vp.snaps = w.scene.snapshot(w.scene.frame)
+    yaw0 = vp.cam.yaw; vp.frame_selection()
+    pts = vp._selection_points(); lo, hi = pts.min(0), pts.max(0)
+    r = float(np.linalg.norm(hi - lo)) * 0.5
+    check("F centres on the selected control", np.allclose(vp.cam.target, (lo + hi) * 0.5))
+    check("F keeps the view direction", abs(vp.cam.yaw - yaw0) < 1e-12)
+    check("F fills the view with the control (no fixed minimum size)", vp.cam.dist < r * 3.0 / math.tan(math.radians(vp.cam.fov / 2)),
+          "dist %.2f radius %.2f" % (vp.cam.dist, r))
+    # dolly in: no wall at the centre of interest
+    t0 = vp.cam.target.copy()
+    for _ in range(80):
+        vp._dolly(0.8)
+    check("dolly keeps going forward past the centre of interest", np.linalg.norm(vp.cam.target - t0) > 0.05 and vp.cam.dist >= vp.MIN_DOLLY)
+    w.selection = []
+    # controls hidden by the geometry (Maya), X-Ray controls shows and picks them through it
+    vp.frame_selection(); grab("cam_ctrl_depth.png")
+    depth = vp.mesh_depth(); H, Wd = depth.shape; dpr = vp.devicePixelRatioF(); VP = vp.view_proj()
+    hidden_pt = None
+    for ri, n in vp.pick_targets:
+        m = vp.snaps[ri]["ctrl"].get(n.name)
+        if m is None or not n.shapes:
+            continue
+        P = np.c_[np.asarray(n.shapes[0]["points"], float), np.ones(len(n.shapes[0]["points"]))] @ m
+        for q in P:
+            clip = q @ VP
+            if clip[3] <= 0:
+                continue
+            nd = clip[:3] / clip[3]
+            px, py = (nd[0] * 0.5 + 0.5) * vp.width(), (1 - (nd[1] * 0.5 + 0.5)) * vp.height()
+            if vp.behind_mesh(q[:3], depth) and (q[:3] - vp.cam.target) @ (vp.cam.eye() - vp.cam.target) < 0:
+                hidden_pt = (QtCore.QPointF(px, py), (ri, n.name)); break
+        if hidden_pt:
+            break
+    check("found a control behind the body", hidden_pt is not None,
+          "targets %d depth min %.4f max %.4f" % (len(vp.pick_targets), float(depth.min()), float(depth.max())))
+    if hidden_pt:
+        vp.xray_controls = False; grab("cam_ctrl_depth.png")
+        hg = vp.pick_curve(hidden_pt[0], radius=2.0)
+        check("geometry mask off: a curve behind the body is still picked", hg is not None, str(hg))
+        vp.sel_mask["geometry"] = True
+        h0 = vp.pick_curve(hidden_pt[0], radius=2.0)
+        vp.sel_mask["geometry"] = False
+        vp.xray_controls = True; img_x = grab("cam_ctrl_xray.png")
+        h1 = vp.pick_curve(hidden_pt[0], radius=2.0)
+        check("geometry mask on: the body in front wins", h0 != hidden_pt[1], str(h0))
+        check("X-Ray controls picks it through the body", h1 is not None, str(h1))
+        vp.xray_controls = False
     w.camera_attributes(); app.processEvents()
     check("Camera Attributes panel", w.camera_panel.isVisible() and w.camera_panel.name.text() == "persp")
     w.grab().save(os.path.join(OUT, "cam_window.png"))

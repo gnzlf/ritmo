@@ -162,6 +162,19 @@ def build_top(app):
     app.cache_btn.setToolTip("Cached Playback (Maya): frames are evaluated in the background and played from memory")
     app.cache_btn.toggled.connect(lambda on: app.set_evaluation(cached=on))
     st.addWidget(app.cache_btn)
+    # Maya status line: selection mask by object type
+    st.addSeparator()
+    st.addWidget(QtWidgets.QLabel(" Select "))
+    app.mask_buttons = {}
+    for key, text, tip in (("curves", "Ctrl", "Select controls (NURBS curves); clicking a body picks its control"),
+                           ("joints", "Jnt", "Select joints (joint controls, when joints are shown)"),
+                           ("geometry", "Geo", "Select geometry: clicking a mesh selects the mesh"),
+                           ("sets", "Set", "Select set objects and props (set dressing)")):
+        b = _btn(text, tip, None, 34, checkable=True)
+        b.setChecked(bool(app.viewport.sel_mask[key]))
+        b.toggled.connect(lambda on, k=key: app.viewport.set_select_mask(k, on))
+        app.mask_buttons[key] = b
+        st.addWidget(b)
 
     app.addToolBarBreak(QtCore.Qt.TopToolBarArea)
     sh = _tb(app, "Shelf")

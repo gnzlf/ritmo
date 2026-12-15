@@ -162,6 +162,12 @@
   "doc": "Select every control (of one rig, or of the scene)."
  },
  {
+  "name": "select_mask",
+  "category": "Selection",
+  "signature": "ta.select_mask(curves=None, joints=None, geometry=None, sets=None)",
+  "doc": "Maya selection mask (status line): which object types a click or box selects. Each argument True / False\nturns that type on or off (None leaves it). curves = controls, joints = joint controls, geometry = meshes,\nsets = set objects and props (set dressing). Returns the mask, e.g. {\"curves\": True, \"joints\": True, ...}."
+ },
+ {
   "name": "selected",
   "category": "Selection",
   "signature": "ta.selected()",

@@ -423,7 +423,8 @@ def export_rig(roots, path, log=print):
             src = p.sourceWithConversion() if p.isDestination else om.MPlug()
             if src.isNull or ntype(node_name(src)).startswith("animCurveT"):
                 free.append(a)
-        if free and _visible(x):
+        if _visible(x):
+            # curves with every channel locked (frames, labels like a face ctrlBox) are still drawn and selectable
             controls[x] = free
     log("toolanim: %d controls" % len(controls))
 
@@ -1280,6 +1281,58 @@ def _exp_blendshape(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
         d["data"]["t%d" % gi] = targets
 
 
+def _wrap_bind(n, fn, gi, warnings):
+    """Maya wrap: every wrapped point bound to its closest triangle of the base mesh (world space, bind pose):
+    three driver vertex ids + (u, v) on the triangle + offset along the triangle's frame (edge, side, normal).
+    The engine rebuilds the point on the same triangle of the deformed driver."""
+    import math
+    drv = fn.findPlug("driverPoints", False)
+    base = fn.findPlug("basePoints", False)
+    if drv.numConnectedElements() == 0 or base.numConnectedElements() == 0:
+        warnings.append("wrap %s: no driver / base mesh" % n)
+        return None
+    if drv.numConnectedElements() > 1:
+        warnings.append("wrap %s: %d drivers, only the first one is used" % (n, drv.numConnectedElements()))
+    bsrc = base.connectionByPhysicalIndex(0).source()
+    bnode = bsrc.node()
+    sel = om.MSelectionList(); sel.add(om.MFnDependencyNode(bnode).name() if not bnode.hasFn(om.MFn.kDagNode)
+                                       else om.MFnDagNode(bnode).fullPathName())
+    bpath = sel.getDagPath(0)
+    bmesh = om.MFnMesh(bpath)
+    BP = bmesh.getPoints(om.MSpace.kWorld)
+    inter = om.MMeshIntersector()
+    inter.create(bpath.node(), bpath.inclusiveMatrix())
+    ip = fn.findPlug("input", False).elementByLogicalIndex(gi).child(0)
+    gobj = ip.asMObject()
+    if gobj.isNull() or not gobj.hasFn(om.MFn.kMesh):
+        return None
+    pts = om.MFnMesh(gobj).getPoints(om.MSpace.kObject)
+    try:
+        gm = om.MFnMatrixData(fn.findPlug("geomMatrix", False).elementByLogicalIndex(gi).asMObject()).matrix()
+    except Exception:
+        gm = om.MMatrix()
+    ids, coef = [], []
+    for p in pts:
+        w = om.MPoint(p) * gm
+        pom = inter.getClosestPoint(w)
+        tv = bmesh.getPolygonTriangleVertices(pom.face, pom.triangle)
+        P0, P1, P2 = om.MVector(BP[tv[0]]), om.MVector(BP[tv[1]]), om.MVector(BP[tv[2]])
+        e1, e2 = P1 - P0, P2 - P0
+        c = om.MVector(w)
+        # barycentric of the point projected on the closest triangle's plane (exact at the bind pose)
+        d00, d01, d11 = e1 * e1, e1 * e2, e2 * e2
+        r = c - P0
+        d20, d21 = r * e1, r * e2
+        den = d00 * d11 - d01 * d01
+        u = (d11 * d20 - d01 * d21) / den if abs(den) > 1e-20 else 0.0
+        v = (d00 * d21 - d01 * d20) / den if abs(den) > 1e-20 else 0.0
+        X = e1.normal(); N = (e1 ^ e2).normal(); Y = N ^ X
+        off = om.MVector(w) - (P0 + e1 * u + e2 * v)
+        ids += [tv[0], tv[1], tv[2]]
+        coef += [u, v, off * X, off * Y, off * N]
+    return ids, coef
+
+
 def _exp_weightgeo(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
     """cluster / softMod / ffd / tweak / transformGeometry common part."""
     t = d["type"]
@@ -1294,6 +1347,11 @@ def _exp_weightgeo(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
     used = _deformer_common(n, d, fn, inc, E, conns, blob)
     for gi, g in used:
         nv = g["n"] if g else 0
+        if t == "wrap" and g:
+            b = _wrap_bind(n, fn, gi, warnings)
+            if b is not None and len(b[0]) == 3 * nv:
+                d["data"]["wi%d" % gi] = blob.add(b[0], "i4")
+                d["data"]["wc%d" % gi] = blob.add(b[1], "f8")
         w = _weights(n, gi, nv)
         if w is not None:
             d["data"]["w%d" % gi] = blob.add(w, "f8")
@@ -1322,6 +1380,8 @@ def _exp_weightgeo(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
         pk = plug_key(p)[0]
         if pk.startswith("input[") or pk.startswith("geomMatrix") or pk == "envelope" or pk.startswith("originalGeometry"):
             continue
+        if t == "wrap" and (pk.startswith("basePoints") or pk.startswith("driverWindow")):
+            continue                     # the binding is computed above; the base mesh is not needed after it
         if pk == "deformedLatticePoints":
             src_n = node_name(s)
             if src_n in E:
@@ -1554,6 +1614,7 @@ SPECIAL = {
     "ffd": _exp_weightgeo,
     "wire": _exp_weightgeo,
     "shrinkWrap": _exp_weightgeo,
+    "wrap": _exp_weightgeo,
     "tweak": _exp_weightgeo,
     "textureDeformer": _exp_weightgeo,
     "deltaMush": _exp_weightgeo,
