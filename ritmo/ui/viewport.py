@@ -23,6 +23,7 @@ from PySide6 import QtCore, QtGui
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from ..core import mathutil as mu
+from . import theme
 from .render import Lighting
 from .textures import TextureCache, build_render_mesh
 
@@ -158,6 +159,7 @@ def compute_normals(pts, tris):
     return (n / l[:, None]).astype(np.float32)
 
 
+_SET_CACHE = {}          # (set file, mtime) -> meshes, shared by every viewport pane
 _IDENT = np.identity(4)
 MAYA_CURVE_DEFAULT = [0.0, 0.016, 0.376]    # Maya draws curves without a colour override in dark blue
 _IDENT.setflags(write=False)
@@ -310,7 +312,9 @@ class Viewport(QOpenGLWidget):
         self._bslash = False           # Maya: \ + drag = 2D pan / zoom
         self._pz = None
         self.bg_color = (0.27, 0.28, 0.30)
-        self.silhouette = False        # comparison masks: meshes drawn flat white
+        if not theme.option("vp_use_gradient"):    # Color Settings: solid background
+            self.bg_mode = 1; self._apply_bg()
+        self.silhouette = False       # comparison masks: meshes drawn flat white
         self.frustum_culling = True    # skip objects whose bounding box is outside the camera (Display menu)
         self.use_all_lights = False    # Maya Lighting > Use All Lights (7): the scene's lights
         from .modeling import ModelTools
@@ -406,13 +410,30 @@ class Viewport(QOpenGLWidget):
             off += size * 4
         gl.glBindVertexArray(0)
 
-    BACKGROUNDS = [((0.44, 0.47, 0.51), (0.20, 0.21, 0.22)), (0.27, 0.27, 0.27), (0.63, 0.63, 0.63), (0.0, 0.0, 0.0)]
+    # Alt+B cycles these (Maya): the palette's gradient, the palette's solid colour, light grey, black.
+    # The first two come from Windows > Settings/Preferences > Color Settings > 3D Views.
+    @property
+    def BACKGROUNDS(self):
+        return [(theme.rgbf("vp_grad_top"), theme.rgbf("vp_grad_bottom")), theme.rgbf("vp_bg"),
+                (0.63, 0.63, 0.63), (0.0, 0.0, 0.0)]
 
     def cycle_background(self):
         self.bg_mode = (self.bg_mode + 1) % len(self.BACKGROUNDS)
+        self._apply_bg()
+        self.update()
+
+    def _apply_bg(self):
         b = self.BACKGROUNDS[self.bg_mode]
         self.bg_gradient = isinstance(b[0], tuple)
         self.bg_color = b[1] if self.bg_gradient else b
+
+    def apply_theme(self):
+        """The palette changed (Color Settings): background, grid and selection colours."""
+        if self.bg_mode in (0, 1):                  # the palette's own backgrounds follow "Use gradient"
+            self.bg_mode = 0 if theme.option("vp_use_gradient") else 1
+        self._apply_bg()
+        self.__dict__.pop("_grid_cache", None)
+        self._cb_data_key = None                     # selected-control colours
         self.update()
 
     def manip_size(self, k):
@@ -440,9 +461,10 @@ class Viewport(QOpenGLWidget):
         if not hasattr(self, "_grid_cache"):
             lines = []
             n = 10
+            axes, minor, major = theme.rgbf("vp_grid_axes"), theme.rgbf("vp_grid"), theme.rgbf("vp_grid_major")
             for i in range(-n, n + 1):
-                c = 0.05 if i == 0 else (0.58 if i % 5 else 0.50)
-                lines += [[i, 0, -n, c, c, c], [i, 0, n, c, c, c], [-n, 0, i, c, c, c], [n, 0, i, c, c, c]]
+                c = axes if i == 0 else (minor if i % 5 else major)
+                lines += [[i, 0, -n, *c], [i, 0, n, *c], [-n, 0, i, *c], [n, 0, i, *c]]
             self._grid_cache = np.array(lines, np.float32)
         return self._grid_cache
 
@@ -519,7 +541,12 @@ class Viewport(QOpenGLWidget):
                     remap = None; groups = None; ruv = None; mats = None
                     if sh is not None and len(sh["triUV"]) == len(tris.reshape(-1, 3)):
                         mats = sh["materials"]
-                        remap, ruv, tris, groups = build_render_mesh(tris, sh["triUV"], sh["triMat"], sh["uv"], len(mats))
+                        # the same split for every pane (computed once per mesh)
+                        rk = (id(m["tris"]), len(tris), id(sh["triUV"]))
+                        hit = sh.get("_render")
+                        if hit is None or hit[0] != rk:
+                            hit = sh["_render"] = (rk, build_render_mesh(tris, sh["triUV"], sh["triMat"], sh["uv"], len(mats)))
+                        remap, ruv, tris, groups = hit[1]
                     nv = len(remap) if remap is not None else nv0
                     pids = pids0[remap] if remap is not None else pids0
                     if ruv is None:
@@ -717,14 +744,19 @@ class Viewport(QOpenGLWidget):
         return None
 
     def _load_set(self, path):
-        cache = self.__dict__.setdefault("_set_cache", {})
+        cache = _SET_CACHE                       # shared by every pane: a set file is read once
         key = (path, os.path.getmtime(path) if os.path.exists(path) else 0)
         if key not in cache:
             from ..io import sets as setio
             cache[key] = setio.load(path)[0]
         return cache[key]
 
-    def _upload_static(self, m, si, mi, base_dir):
+    @staticmethod
+    def _static_prep(m):
+        """CPU side of a set mesh, computed once and shared by every viewport pane (each pane only uploads it)."""
+        hit = m.get("_render")
+        if hit is not None:
+            return hit
         P = np.asarray(m["points"], np.float32)
         tris = np.asarray(m["tris"], np.int64)
         N = m.get("normals")
@@ -737,14 +769,22 @@ class Viewport(QOpenGLWidget):
         uv = m.get("uv")
         if uv is None:
             uv = np.zeros((len(P), 2), np.float32)
-        mats = m["materials"]
-        remap, ruv, idx, groups = build_render_mesh(tris, tris, m["tri_mat"], uv, len(mats))
-        nv = len(remap)
+        remap, ruv, idx, groups = build_render_mesh(tris, tris, m["tri_mat"], uv, len(m["materials"]))
         pos = np.ascontiguousarray(P[remap], np.float32); nrm = np.ascontiguousarray(N[remap], np.float32)
+        from ..io.sets import mesh_pivot
+        hit = m["_render"] = {"pos": pos, "nrm": nrm, "ruv": np.asarray(ruv, np.float32), "idx": idx, "groups": groups,
+                              "bbox": _box_corners(P.min(0), P.max(0)), "pivot": mesh_pivot(P)}
+        return hit
+
+    def _upload_static(self, m, si, mi, base_dir):
+        pr = self._static_prep(m)
+        pos, nrm, ruv, idx, groups = pr["pos"], pr["nrm"], pr["ruv"], pr["idx"], pr["groups"]
+        mats = m["materials"]
+        nv = len(pos)
         self.set_pick.append((si, m.get("path", m["name"])))
         spid = float(SET_PID + len(self.set_pick) - 1)
-        stat = np.hstack([np.zeros((nv, 4), np.float32), np.tile(np.array([1, 0, 0, 0], np.float32), (nv, 1)),
-                          np.full((nv, 1), spid, np.float32), ruv]).astype(np.float32)
+        stat = np.empty((nv, 11), np.float32)
+        stat[:, :4] = 0.0; stat[:, 4:8] = (1, 0, 0, 0); stat[:, 8] = spid; stat[:, 9:11] = ruv
         vao = gl.glGenVertexArrays(1); vbo = gl.glGenBuffers(1); ebo = gl.glGenBuffers(1); dvbo = gl.glGenBuffers(1)
         gl.glBindVertexArray(vao)
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
@@ -764,11 +804,11 @@ class Viewport(QOpenGLWidget):
         gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, idx.nbytes, idx, gl.GL_STATIC_DRAW)
         gl.glBindVertexArray(0)
         self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "dvbo": dvbo, "count": idx.size, "ri": -1, "mi": mi,
-                              "set": si, "static": True, "bbox": _box_corners(P.min(0), P.max(0)), "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
+                              "set": si, "static": True, "bbox": pr["bbox"], "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
                               "base_dirs": [base_dir] + ([os.path.dirname(self.app.scene.sets[si]["source"])]
                                                          if si < len(self.app.scene.sets) and self.app.scene.sets[si].get("source") else []),
                               "path": m.get("path", m["name"]), "pid": spid,
-                              "pivot": __import__("ritmo.io.sets", fromlist=["x"]).mesh_pivot(P), "anim": m.get("anim"),
+                              "pivot": pr["pivot"], "anim": m.get("anim"),
                               "vis": m.get("vis"),
                               "parts": {x.split(":")[-1] for x in m.get("path", m["name"]).split("/") if x}})
 
@@ -1417,10 +1457,10 @@ class Viewport(QOpenGLWidget):
                     k = self._cb_kidx.get(tuple(it))
                     if k is not None:
                         selk[k] = True
-                cols[selk[self._cb_owner]] = (0.26, 1.0, 0.64)
+                cols[selk[self._cb_owner]] = theme.rgbf("vp_sel")
                 lk = self._cb_kidx.get(tuple(sel[-1]))
                 if lk is not None:
-                    cols[self._cb_owner == lk] = (1.0, 1.0, 1.0)
+                    cols[self._cb_owner == lk] = theme.rgbf("vp_lead")
             hidden = ~np.asarray(vis, bool)[self._cb_ri] if len(vis) else np.zeros(len(self._cb_ri), bool)
             hidden |= ~cvis
             keep = ~hidden[self._cb_owner[self._cb_seg]]
@@ -2520,7 +2560,20 @@ void main() {
         painter.end()
 
     # ------------------------------------------------------------------ input
+    def event(self, e):
+        # the grease pencil's keys (Tab, E, G / R / S in Edit...) win over the window's shortcuts while it is on
+        if e.type() == QtCore.QEvent.ShortcutOverride and self.tool == "pencil":
+            from . import grease
+            if grease.wants_key(self, e):
+                e.accept()
+                return True
+        return super().event(e)
+
     def keyPressEvent(self, e):
+        if self.tool == "pencil":
+            from . import grease
+            if grease.key(self, e):
+                return
         if e.key() == QtCore.Qt.Key_Backslash and not e.isAutoRepeat():
             self._bslash = True
             return

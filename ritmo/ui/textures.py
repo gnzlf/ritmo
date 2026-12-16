@@ -7,6 +7,25 @@ from OpenGL import GL as gl
 from PySide6 import QtCore, QtGui
 
 MAX_SIZE = 2048
+# decoded images, shared by every viewport pane (each pane has its own GL context and uploads its own copy, but
+# reading and scaling the file is done once): path -> (mtime, width, height, RGBA bytes)
+_IMAGES = {}
+
+
+def _image(path):
+    mt = os.path.getmtime(path)
+    hit = _IMAGES.get(path)
+    if hit is not None and hit[0] == mt:
+        return hit[1:]
+    img = QtGui.QImage(path)
+    if img.isNull():
+        return None
+    if max(img.width(), img.height()) > MAX_SIZE:
+        img = img.scaled(MAX_SIZE, MAX_SIZE, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+    img = img.convertToFormat(QtGui.QImage.Format_RGBA8888).mirrored(False, True)
+    data = np.frombuffer(img.constBits(), np.uint8, img.sizeInBytes()).copy()
+    _IMAGES[path] = (mt, img.width(), img.height(), data)
+    return img.width(), img.height(), data
 
 
 def udim_tile(u, v):
@@ -73,17 +92,13 @@ class TextureCache:
     def _load(self, path):
         tid = 0
         if os.path.exists(path):
-            img = QtGui.QImage(path)
-            if not img.isNull():
-                if max(img.width(), img.height()) > MAX_SIZE:
-                    img = img.scaled(MAX_SIZE, MAX_SIZE, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
-                img = img.convertToFormat(QtGui.QImage.Format_RGBA8888).mirrored(False, True)
-                ptr = img.constBits()
-                data = np.frombuffer(ptr, np.uint8, img.sizeInBytes()).copy()
+            im = _image(path)
+            if im is not None:
+                w, h, data = im
                 tid = gl.glGenTextures(1)
                 gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
                 gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4)
-                gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, img.width(), img.height(), 0,
+                gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, w, h, 0,
                                 gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, data)
                 gl.glGenerateMipmap(gl.GL_TEXTURE_2D)
                 gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR)

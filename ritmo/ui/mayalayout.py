@@ -10,7 +10,7 @@ the title to float it. The layout is saved on exit; Windows > Reset layout resto
 """
 from PySide6 import QtCore, QtGui, QtWidgets
 
-LAYOUT_VERSION = 2          # bumped when the default layout changes (saved layouts are reset once)
+LAYOUT_VERSION = 3          # bumped when the default layout changes (saved layouts are reset once)
 import os as _os
 SETTINGS = ("toolanim", _os.environ.get("RITMO_LAYOUT_PROFILE", "toolanim"))   # tests use their own profile
 
@@ -183,9 +183,12 @@ def build_top(app):
     st.setStyleSheet(STATUS_QSS)
     st.setIconSize(QtCore.QSize(20, 20))
     menuset = QtWidgets.QComboBox()
-    menuset.addItems(["Animation", "Rigging", "Modeling"])
-    menuset.setToolTip("Menu set (toolanim is an animation tool: menus stay the animation ones)")
+    menuset.addItems(["Modeling", "Rigging", "Animation", "FX"])
+    menuset.setCurrentText("Animation")
+    menuset.setToolTip("Menu set (Maya): the menus after Windows. F2 Modeling, F3 Rigging, F4 Animation, F5 FX")
     menuset.setFixedWidth(110)
+    menuset.currentTextChanged.connect(lambda t: app.set_menu_set(t))
+    app.menuset_combo = menuset
     st.addWidget(menuset)
     _sep(st)
     for kind, tip, fn in (("new", "Create a new scene", getattr(app, "new_scene", None)),
@@ -261,11 +264,16 @@ def build_top(app):
     _sep(st)
 
     def tool_settings():
-        dock = {"skinpaint": "Paint Skin Weights", "sculpt": "Sculpt", "pencil": "Grease Pencil"}.get(app.viewport.tool)
-        if dock:
-            app.toggle_dock(dock)
-        else:
-            app.status.showMessage("The current tool has no settings", 3000)
+        # Maya: Tool Settings shows the current tool's options (or says it has none)
+        ts = getattr(app, "tool_settings", None)
+        d = docks(app).get("Tool Settings")
+        if ts is None or d is None:
+            return
+        if d.isVisible():
+            d.hide()
+            return
+        ts.for_tool(app.viewport.tool)
+        d.show(); d.raise_()
     st.addWidget(_sicon("outliner", "Show / hide the Outliner", lambda _=False: app.toggle_dock("Outliner")))
     st.addWidget(_sicon("attr_editor", "Show / hide the Attribute Editor", lambda _=False: app.toggle_dock("Attribute Editor")))
     st.addWidget(_sicon("tool_settings", "Show / hide the Tool Settings", lambda _=False: tool_settings()))
@@ -519,18 +527,25 @@ def docks(app):
 
 
 def windows_menu(app, menu):
-    menu.addSeparator()
-    sub = menu.addMenu("Panels")
-    for name, d in sorted(docks(app).items()):
-        sub.addAction(d.toggleViewAction())
-    bars = menu.addMenu("UI elements")
+    """Windows > UI Elements (Maya: the bars and the side panels) and Windows > Workspaces (layout)."""
+    bars = getattr(app, "ui_elements_menu", None) or menu.addMenu("UI Elements")
     for tb in app.findChildren(QtWidgets.QToolBar):
         if tb.objectName() in ("Status Line", "Shelf", "Time Slider", "Range Slider", "Command Line"):
             bars.addAction(tb.toggleViewAction())
-    a = menu.addAction("Reset layout (Maya default)")
+    bars.addSeparator()
+    ds = docks(app)
+    for name in ("Channel Box", "Attribute Editor", "Tool Settings", "Outliner", "Anim Layers", "Display Layers"):
+        if name in ds:
+            bars.addAction(ds[name].toggleViewAction())
+    ws = getattr(app, "workspaces_menu", None) or menu.addMenu("Workspaces")
+    a = ws.addAction("Maya Classic (reset to the default layout)")
     a.triggered.connect(lambda: reset(app))
-    a = menu.addAction("Save layout")
+    a = ws.addAction("Save Current Workspace")
     a.triggered.connect(lambda: save(app))
+    ws.addSeparator()
+    sub = ws.addMenu("All Panels")
+    for name, d in sorted(ds.items()):
+        sub.addAction(d.toggleViewAction())
 
 
 def save(app):

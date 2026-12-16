@@ -13,10 +13,10 @@ import math
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-KEY = QtGui.QColor(204, 40, 40)                 # Maya key tick
-KEY_CUR = QtGui.QColor(255, 120, 120)           # key on the current frame
-RANGE = QtGui.QColor(190, 50, 50, 90)           # selected range band
-RANGE_EDGE = QtGui.QColor(230, 90, 90)
+from . import theme
+
+# colours come from the palette (Windows > Settings/Preferences > Color Settings > Animation); Maya defaults:
+# key tick (204, 40, 40), key on the current frame (255, 120, 120), selected range band (190, 50, 50, 90)
 TANGENTS = ("auto", "spline", "clamped", "linear", "flat", "step")
 
 
@@ -91,10 +91,13 @@ class Timeline(QtWidgets.QWidget):
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
         s = self.app.scene
-        p.fillRect(self.rect(), QtGui.QColor(68, 68, 68))           # Maya time slider grey
+        p.fillRect(self.rect(), theme.qcolor("tl_bg"))              # Maya time slider grey
+        KEY, KEY_CUR = theme.qcolor("tl_key"), theme.qcolor("tl_key_cur")
+        RANGE, RANGE_EDGE = theme.qcolor("tl_range_sel", 90), theme.qcolor("tl_range_sel").lighter(125)
+        TICK, NUM = theme.qcolor("tl_ticks"), theme.qcolor("ui_text")
         h = self.height()
         p.fillRect(QtCore.QRectF(self._x(s.start), 0, self._x(s.end + 1) - self._x(s.start), h),
-                   QtGui.QColor(82, 82, 82))
+                   theme.qcolor("tl_range"))
         cached = getattr(s, "cache", {})
         for f in range(s.start, s.end + 1):                         # cache bar
             if f in cached:
@@ -106,14 +109,14 @@ class Timeline(QtWidgets.QWidget):
             if (self.width() - 20) / (span / cand) > 40:
                 step = cand
                 break
-        p.setPen(QtGui.QColor(30, 30, 30))
+        p.setPen(TICK)
         for f in range(s.start, s.end + 1):
             x = self._x(f)
             if (f - s.start) % step == 0 or f == s.end:
                 p.drawLine(QtCore.QPointF(x, h - 14), QtCore.QPointF(x, h - 3))
-                p.setPen(QtGui.QColor(200, 200, 200))
+                p.setPen(NUM)
                 p.drawText(QtCore.QPointF(x + 2, h - 16), str(f))
-                p.setPen(QtGui.QColor(30, 30, 30))
+                p.setPen(TICK)
             elif step <= 5 or f % max(1, step // 5) == 0:
                 p.drawLine(QtCore.QPointF(x, h - 8), QtCore.QPointF(x, h - 3))
         self._draw_audio(p, s, h)
@@ -141,7 +144,7 @@ class Timeline(QtWidgets.QWidget):
             p.fillRect(QtCore.QRectF(x0, 0, x1 - x0, h), RANGE)
             p.setPen(QtGui.QPen(RANGE_EDGE, 1))
             p.drawRect(QtCore.QRectF(x0, 0, x1 - x0, h - 1))
-            self._draw_handles(p, x0, x1, h)
+            self._draw_handles(p, x0, x1, h, RANGE_EDGE)
         # key ticks: a frame wide when zoomed in, never thinner than 2 px (Maya)
         kw = max(2.0, min(fpx * 0.5, 8.0))
         cur = s.frame
@@ -150,8 +153,8 @@ class Timeline(QtWidgets.QWidget):
             p.fillRect(QtCore.QRectF(x, 2, kw, h - 6), KEY_CUR if abs(t - cur) < 1e-6 else KEY)
         x = self._x(cur)                                            # current frame block + number
         bw = max(3.0, fpx)
-        p.fillRect(QtCore.QRectF(x, 0, bw, h), QtGui.QColor(200, 200, 200, 120))
-        p.setPen(QtGui.QColor(20, 20, 20))
+        p.fillRect(QtCore.QRectF(x, 0, bw, h), theme.qcolor("tl_cursor", 120))
+        p.setPen(QtGui.QColor(240, 240, 240) if theme.qcolor("tl_cursor").lightness() < 100 else QtGui.QColor(20, 20, 20))
         f_ = p.font(); f_.setBold(True); p.setFont(f_)
         p.drawText(QtCore.QPointF(x + bw + 3, 13), str(int(cur)))
         if self.range and self.range[0] != self.range[1]:          # range frame numbers
@@ -162,11 +165,11 @@ class Timeline(QtWidgets.QWidget):
             p.drawText(QtCore.QPointF(self._x(self.range[1] + 1) - 4 - p.fontMetrics().horizontalAdvance(t), h - 26), t)
         p.end()
 
-    def _draw_handles(self, p, x0, x1, h):
+    def _draw_handles(self, p, x0, x1, h, edge):
         """Maya range handles: arrows at both ends (scale), a double arrow in the middle (move)."""
         y = h * 0.42
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(RANGE_EDGE)
+        p.setBrush(edge)
         for xe, d in ((x0, -1), (x1, 1)):
             xi = xe - d * 2
             p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(xi + d * 5, y), QtCore.QPointF(xi, y - 4),

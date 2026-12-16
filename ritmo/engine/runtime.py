@@ -80,6 +80,36 @@ def _compiled(path):
     return c, prog
 
 
+def _closest_triangle(pts, T, q):
+    """(triangle vertex ids, barycentrics) of the point of a triangle mesh closest to q."""
+    A = pts[T[:, 0]]; B = pts[T[:, 1]]; C = pts[T[:, 2]]
+    AB = B - A; AC = C - A; AQ = q - A
+    d00 = np.einsum("ij,ij->i", AB, AB); d01 = np.einsum("ij,ij->i", AB, AC); d11 = np.einsum("ij,ij->i", AC, AC)
+    d20 = np.einsum("ij,ij->i", AQ, AB); d21 = np.einsum("ij,ij->i", AQ, AC)
+    den = d00 * d11 - d01 * d01
+    flat = np.abs(den) <= 1e-12 * np.maximum(d00 * d11, 1e-300)      # degenerate triangles: use their edges
+    den[flat] = 1.0
+    v = (d11 * d20 - d01 * d21) / den
+    w = (d00 * d21 - d01 * d20) / den
+    # clamp into the triangle (project on the edges when outside), then pick the closest
+    bary = np.stack([1.0 - v - w, v, w], 1)
+    out = (bary < 0).any(1) | flat | ~np.isfinite(bary).all(1)
+    if out.any():
+        for k in np.nonzero(out)[0]:
+            best = None
+            for i0, i1 in ((0, 1), (1, 2), (2, 0)):
+                p0 = pts[T[k, i0]]; p1 = pts[T[k, i1]]; e = p1 - p0
+                t = float(np.clip(np.dot(q - p0, e) / max(np.dot(e, e), 1e-300), 0.0, 1.0))
+                dd = np.sum((p0 + t * e - q) ** 2)
+                if best is None or dd < best[0]:
+                    bb = np.zeros(3); bb[i0] = 1.0 - t; bb[i1] = t
+                    best = (dd, bb)
+            bary[k] = best[1]
+    P = bary[:, :1] * A + bary[:, 1:2] * B + bary[:, 2:] * C
+    k = int(np.argmin(np.sum((P - q) ** 2, 1)))
+    return T[k], bary[k]
+
+
 class RigProgram:
     def __init__(self, path):
         self.path = path
@@ -136,6 +166,9 @@ class RigProgram:
         self.V0 = np.ascontiguousarray(np.asarray(c.prog.V, np.float64))
         self.G0 = np.ascontiguousarray(np.asarray(c.prog.G, np.float64))
         self.reset()
+        if getattr(c, "follicle_binds", None):
+            self.run()
+            self._bind_follicles(c.follicle_binds)
         # settle the rest pose once (initialises IK rest references, stale cycle values)
         for _ in range(3):
             self.run()
@@ -150,6 +183,46 @@ class RigProgram:
         self._partial_ready = False      # prepare_partial(): when idle, or on the first interactive edit
         self._plans = {}
         self._setup_inputs()
+
+    def _bind_follicles(self, binds):
+        """Follicles on meshes exported without UVs: pin each one to the closest triangle of the rest mesh, at its
+        exported rest translate, with the rotation offset that reproduces its exported rest rotate."""
+        from .mathk import euler_mat
+        P = self.P.copy(); I = list(self.I); D = list(self.D)
+        for b in binds:
+            try:
+                g, n = b["g"], b["n"]
+                pts = self.G[g:g + 3 * n].reshape(-1, 3)
+                pc, pv = b["pc_"], b["pv"]
+                T = b["tris"]
+                if T is None or not len(T):
+                    starts = np.concatenate([[0], np.cumsum(pc)])
+                    T = np.array([[pv[starts[f]], pv[starts[f] + k], pv[starts[f] + k + 1]]
+                                  for f in range(len(pc)) for k in range(1, int(pc[f]) - 1)], np.int64)
+                pcs = int(b["pc"]); a = pcs + 2
+                if pcs + 1 >= len(P) or P[pcs] != vm.OP["FOLLICLEMESH"] or P[pcs + 1] != 6 or P[a + 1] != -1:
+                    raise ValueError("program does not match the follicle binding")
+                wm_slot = int(P[a + 5])
+                WM = self.V[wm_slot:wm_slot + 16].reshape(4, 4)
+                t0 = np.asarray(b["translate"], float)
+                q = np.append(t0, 1.0) @ np.linalg.inv(WM)
+                tri, bary = _closest_triangle(pts, T, q[:3])
+                io = len(I)
+                I.extend(self.compiler._pin_ring([int(x) for x in tri], [int(tri[0]), int(tri[1])], pc, pv))
+                do = len(D)
+                D.extend([float(x) for x in bary] + [0.0] + [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0])
+                Ia = np.asarray(I, np.int64); Da = np.asarray(D, np.float64)
+                _, F = vm.mesh_pin_frame(self.G, Ia, Da, g, io, do)
+                r = b["rotate"]
+                R0 = euler_mat(float(r[0]), float(r[1]), float(r[2]), int(b["rotateOrder"]))[:3, :3]
+                L = R0 @ np.linalg.inv(WM[:3, :3]) @ F.T
+                D[do + 4:do + 13] = [float(x) for x in L.reshape(-1)]
+                P[a + 1] = io; P[a + 2] = do
+            except Exception as e:          # never lose the rig over one pin
+                self.warnings.append("follicle %s: %s" % (b.get("node"), e))
+        self.P = P
+        self.I = np.ascontiguousarray(np.asarray(I, np.int64))
+        self.D = np.ascontiguousarray(np.asarray(D, np.float64))
 
     def reset(self):
         self.V = self.V0.copy()

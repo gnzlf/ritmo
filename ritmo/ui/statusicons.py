@@ -26,9 +26,8 @@ def _new(draw):
 
 def _fg():
     """Stroke colour of the plain (grey) pictograms: dark on a light theme, light on a dark one (Maya)."""
-    app = QtGui.QGuiApplication.instance()
-    light = app is not None and app.palette().window().color().lightness() > 128
-    return (70, 70, 70) if light else (215, 215, 215)
+    from . import theme                  # Color Settings palette, not the system's
+    return (70, 70, 70) if theme.is_light() else (215, 215, 215)
 
 
 def icon(kind):

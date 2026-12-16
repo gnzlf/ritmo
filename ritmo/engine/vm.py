@@ -18,7 +18,7 @@ OPS = ["COPY", "COPYN", "TRANSFORM", "MULTDIV", "PMA", "REVERSE", "CONDITION", "
        "DECOMPOSE", "COMPOSE", "PICKMATRIX", "BLENDMATRIX", "AIMMATRIX", "QUAT2EULER", "EULER2QUAT", "BLENDWEIGHTED",
        "ANIMCURVE", "PARENTCON", "POINTCON", "ORIENTCON", "SCALECON", "AIMCON", "POLECON", "IKRP", "IKSPLINE",
        "GEOCOPY", "GEOXFORM", "SKIN", "BLENDSHAPE", "CLUSTER", "SOFTMOD", "FFD", "TWEAK", "CFME", "POCI",
-       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV", "TENSION", "TEXDEFORM", "DELTAMUSH", "WRAP", "NONLINEAR", "UVPIN", "UVPINMESH"]
+       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV", "TENSION", "TEXDEFORM", "DELTAMUSH", "WRAP", "NONLINEAR", "UVPIN", "UVPINMESH", "FOLLICLEMESH"]
 OP = {n: i for i, n in enumerate(OPS)}
 for _n, _i in OP.items():
     globals()["OP_" + _n] = _i
@@ -1530,17 +1530,15 @@ def _pin_frame(V, P, n, t, na, ta, om_, ot):
 
 
 @njit(cache=True, error_model='numpy')
-def op_uvpinmesh(V, G, I, D, a):
-    # gmesh, I: [v0 v1 v2, per corner: nfaces, (count, verts...)*], D: [b0 b1 b2, u0 v0 u1 v1 u2 v2], nAxis, tAxis, outM, outT
-    g = a[0]; io = a[1]; do = a[2]
+def mesh_pin_pn(G, I, D, g, io, do):
+    """Point and smooth normal of a pin on a mesh triangle. I: [v0 v1 v2, e0 e1, per corner: nfaces, (count, verts...)*],
+    D: [b0 b1 b2, ...]. Vertex normals: plain average of the incident face normals (Maya)."""
     P = np.zeros(3); N = np.zeros(3)
-    C = np.zeros((3, 3))
     k = io + 5
     for c in range(3):
         vi = I[io + c]
         for j in range(3):
-            C[c, j] = G[g + 3 * vi + j]
-            P[j] += D[do + c] * C[c, j]
+            P[j] += D[do + c] * G[g + 3 * vi + j]
         nf = I[k]; k += 1
         vn = np.zeros(3)
         for f in range(nf):
@@ -1561,15 +1559,84 @@ def op_uvpinmesh(V, G, I, D, a):
         N += D[do + c] * vn
     l = math.sqrt(np.dot(N, N))
     N = N / l if l > 1e-300 else np.array([0.0, 1.0, 0.0])
-    # Maya: tangent along the polygon's first edge (vertex 0 -> vertex 1), made perpendicular to the normal
-    e0 = I[io + 3]; e1 = I[io + 4]
+    return P, N
+
+
+@njit(cache=True, error_model='numpy')
+def _ortho_dir(G, g, e0, e1, N):
     T = np.zeros(3)
     for j in range(3):
         T[j] = G[g + 3 * e1 + j] - G[g + 3 * e0 + j]
     T = T - np.dot(T, N) * N
     l = math.sqrt(np.dot(T, T))
-    T = T / l if l > 1e-300 else np.array([1.0, 0.0, 0.0])
+    return T / l if l > 1e-300 else np.array([1.0, 0.0, 0.0])
+
+
+@njit(cache=True, error_model='numpy')
+def op_uvpinmesh(V, G, I, D, a):
+    # gmesh, I: [v0 v1 v2, e0 e1, per corner: nfaces, (count, verts...)*], D: [b0 b1 b2, u0 v0 u1 v1 u2 v2], nAxis, tAxis, outM, outT
+    g = a[0]; io = a[1]; do = a[2]
+    P, N = mesh_pin_pn(G, I, D, g, io, do)
+    # Maya: tangent along the polygon's first edge (vertex 0 -> vertex 1), made perpendicular to the normal
+    T = _ortho_dir(G, g, I[io + 3], I[io + 4], N)
     _pin_frame(V, P, N, T, int(a[3]), int(a[4]), a[5], a[6])
+
+
+@njit(cache=True, error_model='numpy')
+def mesh_pin_frame(G, I, D, g, io, do):
+    """Frame of a follicle pinned on a mesh triangle, rows X Y Z (Maya follicle: X = dP/du, Z = normal, Y = Z x X).
+    D[do+3] = 1: dP/du from the corner UVs at D[do+4:do+10]; 0: X along the edge e0 -> e1 (calibrated offset applied
+    by the caller)."""
+    P, N = mesh_pin_pn(G, I, D, g, io, do)
+    X = np.zeros(3)
+    ok = False
+    if D[do + 3] > 0.5:
+        u0 = D[do + 4]; v0 = D[do + 5]; u1 = D[do + 6]; v1 = D[do + 7]; u2 = D[do + 8]; v2 = D[do + 9]
+        du1 = u1 - u0; dv1 = v1 - v0; du2 = u2 - u0; dv2 = v2 - v0
+        det = du1 * dv2 - du2 * dv1
+        if abs(det) > 1e-300:
+            i0 = I[io]; i1 = I[io + 1]; i2 = I[io + 2]
+            for j in range(3):
+                e1 = G[g + 3 * i1 + j] - G[g + 3 * i0 + j]
+                e2 = G[g + 3 * i2 + j] - G[g + 3 * i0 + j]
+                X[j] = (dv2 * e1 - dv1 * e2) / det
+            X = X - np.dot(X, N) * N
+            l = math.sqrt(np.dot(X, X))
+            if l > 1e-300:
+                X = X / l
+                ok = True
+    if not ok:
+        X = _ortho_dir(G, g, I[io + 3], I[io + 4], N)
+    R = np.empty((3, 3))
+    R[0] = X; R[1] = np.cross(N, X); R[2] = N
+    return P, R
+
+
+@njit(cache=True, error_model='numpy')
+def op_folliclemesh(V, G, I, D, a):
+    # gmesh io do outT outR inputWorldMatrix ; io < 0: not bound yet (the runtime binds it on the rest pose)
+    g = a[0]; io = a[1]; do = a[2]
+    if io < 0:
+        return
+    P, R = mesh_pin_frame(G, I, D, g, io, do)
+    if D[do + 3] < 0.5:
+        L = np.empty((3, 3))
+        for r in range(3):
+            for c in range(3):
+                L[r, c] = D[do + 4 + 3 * r + c]
+        R = L @ R
+    WM = getm(V, a[5])
+    P = xform_pt(P, WM)
+    M = np.identity(4)
+    M[:3, :3] = R
+    M = mm(M, WM)
+    R2 = M[:3, :3].copy()
+    for r in range(3):
+        l = math.sqrt(np.dot(R2[r], R2[r]))
+        if l > 1e-300:
+            R2[r] = R2[r] / l
+    setv(V, a[3], P)
+    setv(V, a[4], rot3_euler(R2, 0))
 
 
 @njit(cache=True, error_model='numpy')
@@ -2517,6 +2584,8 @@ def run(P, V, G, D, I, start, end):
             op_uvpin(V, G, D, a)
         elif op == 68:
             op_uvpinmesh(V, G, I, D, a)
+        elif op == 69:
+            op_folliclemesh(V, G, I, D, a)
         elif op == 56:
             # V2G vslot goff : one point written from values (add=a[2])
             if a[2] == 1:

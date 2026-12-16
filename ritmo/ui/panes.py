@@ -61,10 +61,21 @@ class PaneHost(QtWidgets.QWidget):
         self.active = 0
         self.root = None
         self._max = None                     # (layout, slot) while a pane is maximized
-        # panes not in the current layout wait here: same top-level window, so their GL context survives
-        self._holder = QtWidgets.QWidget(self)
+        # Every pane lives in this one container for good and is only moved / shown / hidden: a QOpenGLWidget
+        # that changes parent gets a new GL context and uploads the whole scene again (seconds on a production
+        # shot). Maya switches layouts instantly because its panels are never rebuilt; neither are ours.
+        self.area = QtWidgets.QWidget(self)
+        self.area.installEventFilter(self)
+        self.lay.addWidget(self.area, 1)
+        self._holder = QtWidgets.QWidget(self)    # editors between two layouts (never GL widgets)
         self._holder.hide()
-        self._place(first_panel)
+        self._struct = 0                     # the tree being shown (STRUCT entry, or a slot when maximized)
+        self._fracs = {}                     # (layout, splitter path) -> fractions the user dragged
+        self._handles = []
+        self._editors = {}                   # slot -> EditorPane shown in it
+        first_panel.setParent(self.area)
+        first_panel.show()
+        self.root = first_panel
         self.watch(first_panel, 0)
 
     # ------------------------------------------------------------------ panes
@@ -78,6 +89,8 @@ class PaneHost(QtWidgets.QWidget):
             vp.tool = self.app.viewport.tool
             vp.space = self.app.viewport.space
             p = self.panels[slot] = ViewportPanel(self.app, vp, toolbox=False)
+            p.setParent(self.area)
+            p.hide()
             p.addActions(getattr(self.app, "vp_actions", []))     # F, A, 4-7... work in every pane
             if DEFAULT_VIEWS.get(slot, "persp") != "persp":
                 vp.set_view(DEFAULT_VIEWS[slot])
@@ -111,6 +124,10 @@ class PaneHost(QtWidgets.QWidget):
 
     def eventFilter(self, obj, e):
         t = e.type()
+        if obj is self.area:
+            if t == QtCore.QEvent.Resize:
+                self._apply_geometry()
+            return False
         if t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.FocusIn):
             slot = self._slot_of(obj)
             if slot is not None and slot != self.active:
@@ -165,49 +182,158 @@ class PaneHost(QtWidgets.QWidget):
             dock.setWidget(QtWidgets.QLabel("  (shown in a viewport pane)"))
             dock.hide()
             self.borrowed[title] = (dock, w)
-        return EditorPane(self, slot, title, self.borrowed[title][1])
+        ep = self._editors.get(slot)
+        if ep is not None and ep.title == title:
+            return ep
+        if ep is not None:
+            self._drop_editor(slot)
+        ep = EditorPane(self, slot, title, self.borrowed[title][1])
+        ep.setParent(self.area)
+        self._editors[slot] = ep
+        return ep
+
+    def _drop_editor(self, slot):
+        ep = self._editors.pop(slot, None)
+        if ep is None:
+            return
+        ep.widget.setParent(self._holder)      # the editor itself survives (it goes back to its dock or a pane)
+        ep.hide()
+        ep.deleteLater()
 
     def _return_editor(self, title):
         dock, w = self.borrowed.pop(title)
         dock.setWidget(w)
-
-    def _build(self, st):
-        if isinstance(st, int):
-            return self._widget(st)
-        kind, items = st
-        sp = QtWidgets.QSplitter(QtCore.Qt.Horizontal if kind == "H" else QtCore.Qt.Vertical)
-        sp.setChildrenCollapsible(False)
-        sp.setHandleWidth(4)
-        sp.setStyleSheet("QSplitter::handle { background: #2a2a2a; }")
-        for it in items:
-            sp.addWidget(self._build(it))
-        sp.setSizes([10000] * len(items))
-        return sp
 
     def _slots(self, st):
         if isinstance(st, int):
             return [st]
         return [x for it in st[1] for x in self._slots(it)]
 
-    def _drop_root(self):
-        """Remove the current layout tree. Pane panels are never deleted (they live on in the holder); only the
-        splitters / editor wrappers go."""
-        old = self.root
-        self.root = None
-        if old is None:
-            return
-        self.lay.removeWidget(old)
-        if any(old is p for p in self.panels.values()):
-            old.setParent(self._holder)
-            return
-        old.hide()
-        old.deleteLater()
+    # ------------------------------------------------------------------ geometry (no splitters: nothing reparents)
+    HANDLE = 4
 
-    def _place(self, w):
-        if self.root is not None:
-            self.lay.removeWidget(self.root)
-        self.root = w
-        self.lay.addWidget(w, 1)
+    def _show_struct(self, st):
+        """Show the panes of a layout tree and hide the rest; their places are set by _apply_geometry."""
+        self._struct = st
+        slots = self._slots(st)
+        for s_ in list(self._editors):
+            if s_ not in slots or self.content.get(s_) != self._editors[s_].title:
+                self._drop_editor(s_)
+        for t in list(self.borrowed):
+            if t not in [self.content.get(s_) for s_ in slots]:
+                self._return_editor(t)
+        want = [self._widget(s_) for s_ in slots]
+        for w in [*self.panels.values(), *self._editors.values()]:
+            if not any(w is x for x in want):
+                w.hide()
+        for h in self._handles:
+            h.hide(); h.deleteLater()
+        self._handles = []
+        self._make_handles(st, ())
+        self._apply_geometry()
+        for w in want:
+            w.show()
+            w.raise_()
+        for h in self._handles:
+            h.show(); h.raise_()
+        self.root = want[0] if isinstance(st, int) else self.area
+
+    def _key(self):
+        return self.layout_name if not isinstance(self._struct, int) else None
+
+    def _fr(self, path, n):
+        f = self._fracs.get((self._key(), path))
+        return f if f is not None and len(f) == n else [1.0 / n] * n
+
+    def _make_handles(self, st, path):
+        if isinstance(st, int):
+            return
+        kind, items = st
+        for i in range(len(items) - 1):
+            self._handles.append(_Handle(self, kind, path, i))
+        for i, it in enumerate(items):
+            self._make_handles(it, path + (i,))
+
+    def _apply_geometry(self):
+        r = self.area.rect()
+        self._handle_rects = {}
+        self._layout(self._struct, r, ())
+        for h in self._handles:
+            g = self._handle_rects.get((h.path, h.index))
+            if g is not None:
+                h.setGeometry(g)
+
+    def _layout(self, st, r, path):
+        if isinstance(st, int):
+            w = self._editors.get(st) if self.content.get(st) and st in self._editors else self.panels.get(st)
+            if w is not None:
+                w.setGeometry(r)
+            return
+        kind, items = st
+        n = len(items)
+        horiz = kind == "H"
+        total = (r.width() if horiz else r.height()) - self.HANDLE * (n - 1)
+        fr = self._fr(path, n)
+        pos = r.x() if horiz else r.y()
+        for i, it in enumerate(items):
+            size = max(1, int(round(total * fr[i]))) if i < n - 1 else (r.right() + 1 if horiz else r.bottom() + 1) - pos
+            sub = QtCore.QRect(pos, r.y(), size, r.height()) if horiz else QtCore.QRect(r.x(), pos, r.width(), size)
+            self._layout(it, sub, path + (i,))
+            pos += size
+            if i < n - 1:
+                self._handle_rects[(path, i)] = (QtCore.QRect(pos, r.y(), self.HANDLE, r.height()) if horiz
+                                                 else QtCore.QRect(r.x(), pos, r.width(), self.HANDLE))
+                pos += self.HANDLE
+
+    def _drag_handle(self, h, delta):
+        """Move the border between two panes (like a splitter handle), keeping every pane at least 40 px."""
+        n = len(self._node(h.path)[1])
+        fr = list(self._fr(h.path, n))
+        length = self._node_len(h.path, self.area.rect())
+        if length <= 0:
+            return
+        d = delta / float(length)
+        a, b = fr[h.index], fr[h.index + 1]
+        lo = min(40.0 / length, (a + b) / 2)
+        d = max(-(a - lo), min(d, b - lo))
+        fr[h.index] = a + d; fr[h.index + 1] = b - d
+        self._fracs[(self._key(), h.path)] = fr
+        self._apply_geometry()
+
+    def _node_len(self, path, r):
+        """Pixels shared by the panes of the splitter at `path` (its rectangle minus its handles)."""
+        found = {}
+
+        def walk(st_, rr, p):
+            if p == path:
+                found["r"] = rr
+                return
+            if isinstance(st_, int):
+                return
+            kind_, items_ = st_
+            n_ = len(items_)
+            hz = kind_ == "H"
+            tot = (rr.width() if hz else rr.height()) - self.HANDLE * (n_ - 1)
+            f_ = self._fr(p, n_)
+            pos = rr.x() if hz else rr.y()
+            for k, it in enumerate(items_):
+                size = max(1, int(round(tot * f_[k]))) if k < n_ - 1 else (rr.right() + 1 if hz else rr.bottom() + 1) - pos
+                sub = QtCore.QRect(pos, rr.y(), size, rr.height()) if hz else QtCore.QRect(rr.x(), pos, rr.width(), size)
+                walk(it, sub, p + (k,))
+                pos += size + self.HANDLE
+        walk(self._struct, r, ())
+        node = self._node(path)
+        rr = found.get("r")
+        if rr is None or isinstance(node, int):
+            return 0
+        n = len(node[1])
+        return (rr.width() if node[0] == "H" else rr.height()) - self.HANDLE * (n - 1)
+
+    def _node(self, path):
+        st = self._struct
+        for i in path:
+            st = st[1][i]
+        return st
 
     def set_layout(self, name, keep_content=False):
         """Maya Panels > Layouts."""
@@ -216,28 +342,17 @@ class PaneHost(QtWidgets.QWidget):
         st = STRUCT[name]
         slots = self._slots(st)
         if not keep_content:
-            for t in [t for s_, t in self.content.items()]:
-                pass
             self.content = {}
             if name == "persp_graph":
                 self.content[1] = "Graph Editor"
             elif name == "persp_dope":
                 self.content[1] = "Dope Sheet"
-        # detach every pane widget from the old tree (they are reused)
-        for p in self.panels.values():
-            p.setParent(self._holder)
-        for t, (dock, w) in list(self.borrowed.items()):
-            if t not in self.content.values():
-                self._return_editor(t)
-            else:
-                w.setParent(self._holder)
-        self._drop_root()
-        self._place(self._build(st))
+        self._max = None
+        self.layout_name = name
+        self._show_struct(st)
         shown = [s_ for s_ in slots if not self.content.get(s_)]
         for s_ in shown:
-            self.panel(s_).show()
             self.panel(s_).toolbox.setVisible(s_ == shown[0])     # one tool box, in the first pane
-        self.layout_name = name
         if self.active not in slots or self.content.get(self.active):
             self.set_active(next(s_ for s_ in slots if not self.content.get(s_)))
         else:
@@ -254,8 +369,7 @@ class PaneHost(QtWidgets.QWidget):
                     del self.content[s_]
             self.content[slot] = what
         else:
-            if self.content.pop(slot, None):
-                pass
+            self.content.pop(slot, None)
             self.panel(slot).vp.set_view(what)
         self.set_layout(self.layout_name, keep_content=True)
 
@@ -272,15 +386,11 @@ class PaneHost(QtWidgets.QWidget):
             return
         self._last_multi = self.layout_name
         cur = self.active
+        self._show_struct(cur)
         self._max = (self.layout_name, cur)
-        content = dict(self.content)
-        for p in self.panels.values():
-            p.setParent(self._holder)
-        self._drop_root()
-        self._place(self._widget(cur))
-        self.panel(cur).show()
-        self.panel(cur).toolbox.setVisible(True)
-        self.content = content
+        if not self.content.get(cur):
+            self.panel(cur).toolbox.setVisible(True)
+
 
     # ------------------------------------------------------------------ menus
     def fill_panels_menu(self, m, slot):
@@ -302,3 +412,34 @@ class PaneHost(QtWidgets.QWidget):
             a = lm.addAction(label, lambda k=key: self.set_layout(k))
             a.setCheckable(True); a.setChecked(key == self.layout_name)
         m.addAction("Maximize / Restore Pane\tShift+Space", self.toggle_maximize)
+
+
+class _Handle(QtWidgets.QWidget):
+    """The border between two panes: drag it to resize them (Maya panel separators)."""
+
+    def __init__(self, host, kind, path, index):
+        super().__init__(host.area)
+        self.host, self.kind, self.path, self.index = host, kind, path, index
+        self.setCursor(QtCore.Qt.SplitHCursor if kind == "H" else QtCore.Qt.SplitVCursor)
+        self.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+        self.setStyleSheet("background: #2a2a2a;")
+        self._last = None
+
+    def mousePressEvent(self, e):
+        self._last = e.globalPosition().toPoint()
+
+    def mouseMoveEvent(self, e):
+        if self._last is None:
+            return
+        p = e.globalPosition().toPoint()
+        d = (p.x() - self._last.x()) if self.kind == "H" else (p.y() - self._last.y())
+        if d:
+            self.host._drag_handle(self, d)
+            self._last = p
+
+    def mouseReleaseEvent(self, e):
+        self._last = None
+
+    def mouseDoubleClickEvent(self, e):        # double click: equal sizes again
+        self.host._fracs.pop((self.host._key(), self.path), None)
+        self.host._apply_geometry()

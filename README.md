@@ -279,6 +279,14 @@ Cada panel se arrastra por su título para moverlo o apilarlo en pestañas con o
 
 **Aspecto**: tema gris de Maya (#444, campos #2b2b2b, selección azul #5285a6), fondo en degradado con grid gris y ejes negros (Alt+B cambia de fondo), eje de la vista abajo a la izquierda y nombre de la cámara abajo al centro, controles seleccionados en verde claro con el último en blanco, channel box con el nombre del objeto y los colores de Maya (rosa: key en este frame, rojo: animado, amarillo: cambiado sin key) y time slider gris con las keys en rojo.
 
+**Color Settings** (*Windows → Settings/Preferences → Color Settings…*, como en Maya): todos esos colores se pueden cambiar y se guardan entre sesiones.
+
+- Pestañas **Interface** (fondo, menús, campos, botones, texto, color de selección, Auto Key, tamaño de letra), **3D Views** (degradado superior/inferior o fondo sólido, líneas, divisiones y ejes del grid, controles seleccionados y el último seleccionado) y **Animation** (time slider: fondo, rango, marcas, keys, key en el frame actual, tiempo actual, rango seleccionado; fondo del Graph Editor; colores del Channel Box).
+- Cada fila tiene la muestra de color (clic: selector de color, el cambio se ve en vivo), el deslizador de brillo como en Maya, el valor hexadecimal y ↺ para volver al color del preset.
+- **Presets**: *Maya Default*, *Maya Dark*, *Maya Light*, *Maya Classic* (fondo gris sólido de las versiones antiguas) y *High Contrast*; también en *Settings/Preferences → Color Preset*.
+- **Export… / Import…** guardan y cargan la paleta en JSON para compartirla con el equipo.
+- Test: `python tests/ui_color_settings_test.py samples/hero.rrig.json [carpeta]` (no toca la paleta guardada del usuario).
+
 **Atajos de Maya** (además de los de Rumba):
 
 | Atajo | Acción |

@@ -1271,7 +1271,8 @@ class Scene:
                 # clips never change once made: shared; agents / sources copied
                 "crowd": ({"sources": copy.deepcopy(self.crowd.get("sources", [])), "clips": list(self.crowd.get("clips", [])),
                            "agents": copy.deepcopy(self.crowd.get("agents", [])), "seed": self.crowd.get("seed", 1),
-                           "visible": self.crowd.get("visible", True)} if self.crowd else {}),
+                           "visible": self.crowd.get("visible", True),
+                           "graph": copy.deepcopy(self.crowd.get("graph"))} if self.crowd else {}),
                 "sets": copy.deepcopy(self.sets)}
 
     def checkpoint(self):
@@ -1292,6 +1293,8 @@ class Scene:
             self.crowd = ({"sources": copy.deepcopy(st["sources"]), "clips": list(st["clips"]),
                            "agents": copy.deepcopy(st["agents"]), "seed": st.get("seed", 1),
                            "visible": st.get("visible", True)} if st else {})
+            if st and st.get("graph"):
+                self.crowd["graph"] = copy.deepcopy(st["graph"])
         if "models" in state and state["models"] != self.models:
             self.models = copy.deepcopy(state["models"])
             self._restore_model_rig = True
@@ -2163,6 +2166,11 @@ class Scene:
             data["lights"] = self.export_lights()
         if self.models:
             data["models"] = self.export_models()
+        if self.grease:
+            from ..ui import grease as _gp           # pure data helpers (no widgets are made)
+            gd = _gp.export_data(self)
+            if gd:
+                data["grease"] = gd
         for r in self.rigs:
             if getattr(r.rig, "is_deformer_rig", False) or getattr(r.rig, "is_constraint_rig", False) \
                     or getattr(r.rig, "is_light_rig", False) or getattr(r.rig, "is_model_rig", False):

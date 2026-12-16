@@ -1565,6 +1565,33 @@ def grease_tool(on=True):
 
 
 @command("Viewport and UI")
+def grease_mode(mode=None):
+    """Grease pencil mode, like Blender: "draw", "erase", "fill" or "edit". Returns the mode."""
+    from .ui import grease
+    a = _app()
+    if mode is not None:
+        if a is not None:
+            grease.set_mode(a, mode)
+        else:
+            grease.data(_scene())["mode"] = mode
+    return grease.data(_scene())["mode"]
+
+
+@command("Viewport and UI")
+def grease_interpolate(frame=None, easing="linear", all_layers=False):
+    """Grease pencil Interpolate Sequence: in-betweens from the drawing held at `frame` (default: current) to the
+    next one, stroke by stroke. easing: linear, ease in, ease out, ease in out. Returns the frames made."""
+    from .ui import grease
+    s = _scene()
+    _checkpoint()
+    g = grease.data(s)
+    made = grease.interpolate_sequence(s, s.frame if frame is None else frame, easing,
+                                       layers=None if all_layers else [g["active"]])
+    refresh()
+    return made
+
+
+@command("Viewport and UI")
 def grease_frames(layer=None):
     """Frames with a grease pencil drawing (of one layer, by name, or of all)."""
     g = getattr(_scene(), "grease", None) or {}

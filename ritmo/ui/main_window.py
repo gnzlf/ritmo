@@ -13,12 +13,14 @@ from .viewport import Viewport
 from .panels import Timeline, ChannelBox, Outliner, GraphEditor
 from .anim_panels import LayerPanel, PoseLibrary
 from .picker import PickerPanel
+from .toolsettings import ToolSettings
 from . import extras
 from ..core import tools
 from .. import __version__, APP_NAME, SCENE_EXT
 from .. import updater
 
-from .theme import STYLE  # noqa: E402  (Maya-like look)
+from .theme import STYLE  # noqa: E402,F401  (Maya-like look; tests and plugins read mw.STYLE)
+from . import theme  # noqa: E402  (Color Settings: palette changes at runtime)
 
 TR = {"tx": ("translate", 0), "ty": ("translate", 1), "tz": ("translate", 2),
       "rx": ("rotate", 0), "ry": ("rotate", 1), "rz": ("rotate", 2),
@@ -80,45 +82,45 @@ class MainWindow(QtWidgets.QMainWindow):
         dl_dock = self._dock("Display Layers", self.layer_editor, QtCore.Qt.RightDockWidgetArea)
         self.tabifyDockWidget(anim_layers_dock, dl_dock)
         anim_layers_dock.raise_()
-        lib_dock = self._dock("Pose Library", self.poselib, QtCore.Qt.LeftDockWidgetArea)
-        self.tabifyDockWidget(ctrl_dock, lib_dock)
-        self.picker = PickerPanel(self)
-        pick_dock = self._dock("Picker", self.picker, QtCore.Qt.LeftDockWidgetArea)
-        self.tabifyDockWidget(ctrl_dock, pick_dock)
+        # Maya: the left side is the Outliner alone. The options of the paint tools (Sculpt, Paint Skin Weights,
+        # Grease Pencil) live in one Tool Settings panel that shows the current tool's page; every other editor is
+        # a window of its own, opened from Windows (General / Animation / Relationship Editors) and floating.
         self.sculpt_panel = extras.SculptPanel(self)
-        sc_dock = self._dock("Sculpt", self.sculpt_panel, QtCore.Qt.LeftDockWidgetArea)
-        self.tabifyDockWidget(ctrl_dock, sc_dock)
         from .skinpaint import SkinPaintPanel
         self.skin_panel = SkinPaintPanel(self)
-        sk_dock = self._dock("Paint Skin Weights", self.skin_panel, QtCore.Qt.LeftDockWidgetArea)
-        self.tabifyDockWidget(ctrl_dock, sk_dock)
-        self.dyn_panel = extras.DynamicsPanel(self)
-        dyn_dock = self._dock("Dynamics", self.dyn_panel, QtCore.Qt.LeftDockWidgetArea)
-        self.tabifyDockWidget(ctrl_dock, dyn_dock)
-        from .refeditor import ReferenceEditor
-        self.ref_editor = ReferenceEditor(self)
-        ref_dock = self._dock("Reference Editor", self.ref_editor, QtCore.Qt.LeftDockWidgetArea)
-        self.tabifyDockWidget(ctrl_dock, ref_dock)
         from .grease import GreasePanel
         self.grease_panel = GreasePanel(self)
-        gp_dock = self._dock("Grease Pencil", self.grease_panel, QtCore.Qt.LeftDockWidgetArea)
-        self.tabifyDockWidget(ctrl_dock, gp_dock)
+        self.tool_settings = ToolSettings(self, {"Sculpt": self.sculpt_panel, "Paint Skin Weights": self.skin_panel,
+                                                 "Grease Pencil": self.grease_panel})
+        ts_dock = self._dock("Tool Settings", self.tool_settings, QtCore.Qt.LeftDockWidgetArea)
+        self.tabifyDockWidget(ctrl_dock, ts_dock)
+        ts_dock.hide()
+        self.picker = PickerPanel(self)
+        self.dyn_panel = extras.DynamicsPanel(self)
+        from .refeditor import ReferenceEditor
+        self.ref_editor = ReferenceEditor(self)
         self.selsets = extras.SelectionSets(self)
-        ss_dock = self._dock("Selection Sets", self.selsets, QtCore.Qt.LeftDockWidgetArea)
-        self.tabifyDockWidget(ctrl_dock, ss_dock)
         self.audio_player = extras.AudioPlayer()
+        from .crowd_panel import CrowdPanel
+        from .crowd_graph import CrowdGraphEditor
+        self.crowd_panel = CrowdPanel(self)
+        self.crowd_graph = CrowdGraphEditor(self)        # node-based crowds (Graph tab), agents by hand (Agents tab)
+        self.crowd_tabs = QtWidgets.QTabWidget()
+        self.crowd_tabs.addTab(self.crowd_graph, "Graph")
+        self.crowd_tabs.addTab(self.crowd_panel, "Agents")
+        from .collab_panel import CollabPanel
+        self.collab_panel = CollabPanel(self)
+        for title, widget, size in (("Reference Editor", self.ref_editor, (720, 420)),
+                                    ("Pose Library", self.poselib, (420, 520)),
+                                    ("Picker", self.picker, (460, 620)),
+                                    ("Selection Sets", self.selsets, (320, 420)),
+                                    ("Dynamics", self.dyn_panel, (360, 520)),
+                                    ("Crowd", self.crowd_tabs, (980, 620)),
+                                    ("Collaboration", self.collab_panel, (420, 520))):
+            self._window_dock(title, widget, size)
         ctrl_dock.raise_()
         gd = self._dock("Graph Editor", self.graph, QtCore.Qt.BottomDockWidgetArea)
         gd.setMinimumHeight(220)
-        from .crowd_panel import CrowdPanel
-        self.crowd_panel = CrowdPanel(self)
-        crd = self._dock("Crowd", self.crowd_panel, QtCore.Qt.LeftDockWidgetArea)
-        self.tabifyDockWidget(ctrl_dock, crd)
-        crd.hide()
-        from .collab_panel import CollabPanel
-        self.collab_panel = CollabPanel(self)
-        cld = self._dock("Collaboration", self.collab_panel, QtCore.Qt.RightDockWidgetArea)
-        cld.hide()
         from .dopesheet import DopeSheet
         self.dopesheet = DopeSheet(self)
         dsd = self._dock("Dope Sheet", self.dopesheet, QtCore.Qt.BottomDockWidgetArea)
@@ -130,13 +132,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabifyDockWidget(gd, nd)
         nd.hide()
         gd.raise_()
-
-        # Maya: the left side shows the Outliner (and the Reference Editor); the other tools are windows you open
-        # from Windows / the shelf (Sculpt and Grease Pencil open themselves with their tool)
-        for d in self.findChildren(QtWidgets.QDockWidget):
-            if d.objectName() in ("Pose Library", "Picker", "Selection Sets", "Grease Pencil", "Sculpt", "Dynamics",
-                                  "Camera Attributes"):
-                d.hide()
+        cam_dock.hide()
         ctrl_dock.raise_()
         from . import mayalayout
         mayalayout.build_bottom(self)       # Maya: time slider, range slider, command line across the bottom
@@ -154,6 +150,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if _lay and _lay != "single" and os.environ.get("RITMO_DEFAULT_LAYOUT") != "1":
             QtCore.QTimer.singleShot(0, lambda: self.panes.set_layout(str(_lay)))
         mayalayout.windows_menu(self, self.windows_menu)
+        self.set_menu_set(str(QtCore.QSettings("toolanim", "toolanim").value("ui/menuSet", "Animation") or "Animation"))
 
         self.play_timer = QtCore.QTimer(self)
         self.play_timer.setTimerType(QtCore.Qt.PreciseTimer)
@@ -182,6 +179,20 @@ class MainWindow(QtWidgets.QMainWindow):
         api.attach(app=self)                # scripting API: `import toolanim as ta`
         sys.modules.setdefault("toolanim", api)
         QtCore.QTimer.singleShot(0, self._run_startup_scripts)
+        theme.notifier.changed.connect(self._on_theme_changed)
+        if theme.colors() != theme.DEFAULTS:            # a saved palette: panels with their own style sheets
+            theme.restyle_widgets()
+
+    # ----------------------------------------------------------------- colours
+    def open_color_settings(self):
+        from .color_settings import ColorSettings
+        return ColorSettings.show_for(self)
+
+    def _on_theme_changed(self):
+        """Windows > Settings/Preferences > Color Settings changed the palette: repaint what draws itself."""
+        for v in getattr(self, "all_viewports", [self.viewport]):
+            v.apply_theme()
+        self.refresh_panels()
 
     def _run_startup_scripts(self):
         """%LOCALAPPDATA%/toolanim/scripts/startup/*.py run once the window is up (shelf buttons, helpers)."""
@@ -205,6 +216,15 @@ class MainWindow(QtWidgets.QMainWindow):
         d.setObjectName(title)
         d.setWidget(w)
         self.addDockWidget(area, d)
+        return d
+
+    def _window_dock(self, title, w, size):
+        """An editor that opens as a floating window (Maya: Reference Editor, Pose Library...). It can still be
+        docked by dragging it onto the main window."""
+        d = self._dock(title, w, QtCore.Qt.RightDockWidgetArea)
+        d.setFloating(True)
+        d.hide()
+        d._win_size = size
         return d
 
     def _build_menus(self):
@@ -336,28 +356,51 @@ class MainWindow(QtWidgets.QMainWindow):
         act(v, "Image Plane…", self.image_plane_dialog)
         act(v, "Remove Image Planes", self.remove_image_planes)
 
+        # Maya's Windows menu: Workspaces, the editors by family, UI Elements, then the most used windows
         wn = mb.addMenu("&Windows")
         self.windows_menu = wn
+        self.workspaces_menu = wn.addMenu("Workspaces")
+        wn.addSeparator()
+        ge = wn.addMenu("General Editors")
+        act(ge, "Reference Editor", lambda: (self.toggle_dock("Reference Editor", True), self.ref_editor.rebuild()))
+        act(ge, "Script Editor", self.open_console, "Ctrl+Shift+P")
+        act(ge, "Collaboration (several animators, one master)", lambda: self.toggle_dock("Collaboration", True))
+        act(ge, "Maya Script Compatibility Report", self.maya_compat_report)
+        me = wn.addMenu("Modeling Editors")
+        act(me, "Tool Settings", lambda: self.toggle_dock("Tool Settings", True))
+        act(me, "Sculpt Tool Settings", lambda: self.toggle_dock("Sculpt", True))
+        ae = wn.addMenu("Animation Editors")
+        act(ae, "Graph Editor", lambda: self.toggle_dock("Graph Editor", True))
+        act(ae, "Dope Sheet", lambda: self.toggle_dock("Dope Sheet", True))
+        act(ae, "Pose Library", lambda: self.toggle_dock("Pose Library", True))
+        act(ae, "Picker", lambda: self.toggle_dock("Picker", True))
+        act(ae, "Grease Pencil", lambda: self.toggle_dock("Grease Pencil", True))
+        act(ae, "AnimKey (Maya toolbar)", self.show_animkey)
+        ae.addSeparator()
+        act(ae, "Crowd Editor", lambda: self.toggle_dock("Crowd", True))
+        act(ae, "Dynamics", lambda: self.toggle_dock("Dynamics", True))
+        rge = wn.addMenu("Rigging Editors")
+        act(rge, "Paint Skin Weights Tool Settings", lambda: self.toggle_dock("Paint Skin Weights", True))
+        re_ = wn.addMenu("Relationship Editors")
+        act(re_, "Animation Layers", lambda: self.toggle_dock("Anim Layers", True))
+        act(re_, "Display Layers", lambda: self.toggle_dock("Display Layers", True))
+        act(re_, "Sets (Selection Sets)", lambda: self.toggle_dock("Selection Sets", True))
+        rde = wn.addMenu("Rendering Editors")
+        act(rde, "Camera Attributes", self.camera_attributes)
+        act(rde, "Playblast…", self.playblast_dialog)
+        self.ui_elements_menu = wn.addMenu("UI Elements")
+        wn.addSeparator()
         act(wn, "Attribute Editor", self.show_attribute_editor, "Ctrl+A")
         act(wn, "Channel Box / Layer Editor", lambda: self.toggle_dock("Channel Box", True))
         act(wn, "Outliner", lambda: self.toggle_dock("Outliner", True))
-        act(wn, "Graph Editor", lambda: self.toggle_dock("Graph Editor"))
         act(wn, "Node Editor", self.open_node_editor)
-        act(wn, "Dope Sheet", lambda: self.toggle_dock("Dope Sheet", True))
-        act(wn, "Collaboration (several animators, one master)", lambda: self.toggle_dock("Collaboration", True))
-        act(wn, "Crowd", lambda: self.toggle_dock("Crowd", True))
-        act(wn, "Reference Editor", lambda: (self.toggle_dock("Reference Editor", True), self.ref_editor.rebuild()))
-        act(wn, "Camera Attributes", self.camera_attributes)
         wn.addSeparator()
-        act(wn, "AnimKey (Maya toolbar)", self.show_animkey)
-        act(wn, "Maya Script Compatibility Report", self.maya_compat_report)
-        wn.addSeparator()
-        for title in ("Pose Library", "Picker", "Selection Sets", "Grease Pencil", "Sculpt", "Dynamics",
-                      "Anim Layers", "Display Layers"):
-            act(wn, title, lambda _=False, t=title: self.toggle_dock(t, True))
-        wn.addSeparator()
-        act(wn, "Script Editor…", self.open_console, "Ctrl+Shift+P")
-        act(wn, "Hotkey / Shortcuts Editor…", lambda: extras.ShortcutsManager(self).exec())
+        sp = wn.addMenu("Settings/Preferences")        # Maya: Windows > Settings/Preferences
+        act(sp, "Hotkey Editor (shortcuts)…", lambda: extras.ShortcutsManager(self).exec())
+        self.color_settings_action = act(sp, "Color Settings…", self.open_color_settings)
+        tm = sp.addMenu("Color Preset")
+        for name in theme.PRESETS:
+            act(tm, name, lambda _=False, n=name: theme.apply_preset(n))
 
         k = mb.addMenu("&Key")
         act(k, "Set Key", lambda: self.key_selected(), "S")
@@ -443,9 +486,11 @@ class MainWindow(QtWidgets.QMainWindow):
         act(self.deform_menu, "Delete Selected Deformers", self.delete_selected_deformers)
 
         cm = mb.addMenu("C&rowd")
-        act(cm, "Crowd Panel (variants, clips, scatter)", lambda: self.toggle_dock("Crowd", True))
-        act(cm, "Edit Agents (select / move / turn)", lambda: (self.toggle_dock("Crowd", True), self.crowd_panel.edit_b.setChecked(True)))
-        act(cm, "Scatter", lambda: (self.toggle_dock("Crowd", True), self.crowd_panel.scatter()))
+        act(cm, "Crowd Graph (nodes)", lambda: (self.toggle_dock("Crowd", True), self.crowd_tabs.setCurrentIndex(0)))
+        act(cm, "Cook Crowd Graph", lambda: self.crowd_graph.cook())
+        act(cm, "Crowd Agents Panel (variants, clips, scatter)", lambda: (self.toggle_dock("Crowd", True), self.crowd_tabs.setCurrentIndex(1)))
+        act(cm, "Edit Agents (select / move / turn)", lambda: (self.toggle_dock("Crowd", True), self.crowd_tabs.setCurrentIndex(1), self.crowd_panel.edit_b.setChecked(True)))
+        act(cm, "Scatter", lambda: (self.toggle_dock("Crowd", True), self.crowd_tabs.setCurrentIndex(1), self.crowd_panel.scatter()))
         act(cm, "Show / Hide Crowd", lambda: self.crowd_panel.toggle_visible())
 
         msh = mb.addMenu("&Mesh")                     # Maya Modeling: Mesh / Edit Mesh
@@ -483,11 +528,34 @@ class MainWindow(QtWidgets.QMainWindow):
         self.prism_menu = mb.addMenu("&Prism")         # Prism Pipeline (like in Maya); filled when Prism starts
         act(self.prism_menu, "Load Prism", self.load_prism)
 
+        # Maya menu sets: File..Windows are always there; the menus after them depend on the set (F2-F5)
+        self.menu_sets = {"Modeling": [msh, em], "Rigging": [self.deform_menu, self.constrain_menu],
+                          "Animation": [k, n, vz, self.deform_menu, self.constrain_menu], "FX": [cm, vz]}
+        ms_menu = sp.addMenu("Menu Set")
+        for key_, name_ in (("F2", "Modeling"), ("F3", "Rigging"), ("F4", "Animation"), ("F5", "FX")):
+            act(ms_menu, name_, lambda _=False, m_=name_: self.set_menu_set(m_), key_)
+
         h = mb.addMenu("&Help")
         act(h, "Scripting Reference (docs/API.md)", self.open_api_docs)
         act(h, "Rig Report", self.rig_report)
         act(h, "Check for Updates…", lambda: self.check_updates(manual=True))
         act(h, "About " + APP_NAME, self.about)
+
+    def set_menu_set(self, name):
+        """Maya's menu set (Status Line combo, F2 Modeling / F3 Rigging / F4 Animation / F5 FX): shows the menus of
+        that set after Windows. Hotkeys of hidden menus keep working, as in Maya."""
+        sets = getattr(self, "menu_sets", {})
+        if name not in sets:
+            return
+        shown = sets[name]
+        for menus in sets.values():
+            for m in menus:
+                m.menuAction().setVisible(any(m is x for x in shown))
+        self.menu_set = name
+        combo = getattr(self, "menuset_combo", None)
+        if combo is not None and combo.currentText() != name:
+            combo.blockSignals(True); combo.setCurrentText(name); combo.blockSignals(False)
+        QtCore.QSettings("toolanim", "toolanim").setValue("ui/menuSet", name)
 
     # ----------------------------------------------------------------- channels
     def channels_of(self, ri, name):
@@ -930,10 +998,27 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def toggle_dock(self, title, show=None):
         from . import mayalayout
+        if title in getattr(self, "tool_settings", ToolSettings).PAGES:
+            # Sculpt / Paint Skin Weights / Grease Pencil: pages of Tool Settings (Maya)
+            d = mayalayout.docks(self).get("Tool Settings")
+            vis = (not (d.isVisible() and self.tool_settings.current() == title)) if show is None else show
+            if vis:
+                self.tool_settings.show_page(title)
+            d.setVisible(vis)
+            if vis:
+                d.raise_()
+            return
         d = mayalayout.docks(self).get(title)
         if d is None:
             return
         vis = (not d.isVisible()) if show is None else show
+        if vis and d.isFloating() and getattr(d, "_win_size", None) and not getattr(d, "_placed", False):
+            # first time: a window of its own size, centred on the main window
+            w_, h_ = d._win_size
+            c = self.geometry().center()
+            d.resize(w_, h_)
+            d.move(c.x() - w_ // 2, c.y() - h_ // 2)
+            d._placed = True
         d.setVisible(vis)
         if vis:
             d.raise_()
@@ -1721,6 +1806,7 @@ class MainWindow(QtWidgets.QMainWindow):
             ids = {a["id"] for a in (self.scene.crowd or {}).get("agents", [])}
             self.crowd_sel = [i for i in getattr(self, "crowd_sel", []) if i in ids]
             self.crowd_panel.refresh()
+            self.crowd_graph.rebuild()
         self.viewport._vis_key = None; self.viewport._vis_base_key = None; self.viewport._cb_data_key = None
         self.pose_changed(True)
 
@@ -1871,6 +1957,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.crowd_sel = []
         if hasattr(self, "crowd_panel"):
             self.crowd_panel.refresh()
+            self.crowd_graph.rebuild()
             if getattr(self.scene, "crowd", None) and self.scene.crowd.get("agents"):
                 self.crowd_panel.ensure_baked()
         self.anim_start.setValue(self.scene.start)
@@ -2344,7 +2431,8 @@ def main(argv=None):
     QtGui.QSurfaceFormat.setDefaultFormat(fmt)
     app = QtWidgets.QApplication(argv)
     app.setStyle("Fusion")
-    app.setStyleSheet(STYLE)
+    app.setPalette(theme.palette())
+    app.setStyleSheet(theme.STYLE)          # the saved palette (Color Settings)
     w = MainWindow()
     w.show()
     _autostart_prism(w)

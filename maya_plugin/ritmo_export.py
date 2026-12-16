@@ -771,6 +771,14 @@ def _export_node(n, d, nodes, E, conns, blob, warnings):
                 pk = plug_key(p)[0]
                 if pk in ("inputSurface", "inputWorldMatrix", "parameterU", "parameterV", "inputMesh"):
                     _connect_or_bake(n, d, s, p, E, conns, blob)
+            # follicle on a mesh: bind its UV to a triangle (the engine has no UVs of rig meshes)
+            if fn.findPlug("inputMesh", False).isDestination:
+                try:
+                    _uvpin_bind(n, d, fn, warnings, plug="inputMesh", uvset_attr="mapSetName",
+                                coords={0: (fn.findPlug("parameterU", False).asDouble(),
+                                            fn.findPlug("parameterV", False).asDouble())})
+                except Exception as e:
+                    warnings.append("follicle %s: mesh UV bind failed (%s)" % (n, e))
         return
 
     if t.startswith("animCurveU"):
@@ -859,11 +867,12 @@ def _export_node(n, d, nodes, E, conns, blob, warnings):
         _connect_or_bake(n, d, s, p, E, conns, blob)
 
 
-def _uvpin_bind(n, d, fn, warnings):
-    """uvPin on a mesh: for every coordinate, the Maya triangle (mesh.getTriangles) whose UVs contain it, with its
-    UV barycentrics and corner UVs. Barycentrics in UV space do not depend on the pose, so the engine rebuilds the pin
-    on the same triangle of the deformed mesh (position, vertex normal, dP/du tangent)."""
-    p = fn.findPlug("deformedGeometry", False)
+def _uvpin_bind(n, d, fn, warnings, plug="deformedGeometry", coords=None, uvset_attr="uvSetName"):
+    """uvPin (or follicle) on a mesh: for every coordinate, the Maya triangle (mesh.getTriangles) whose UVs contain it,
+    with its UV barycentrics and corner UVs. Barycentrics in UV space do not depend on the pose, so the engine rebuilds
+    the pin on the same triangle of the deformed mesh (position, vertex normal, dP/du tangent).
+    coords: {index: (u, v)}; None reads the uvPin's coordinate array."""
+    p = fn.findPlug(plug, False)
     if not p.isDestination:
         return
     src = p.source()
@@ -871,7 +880,10 @@ def _uvpin_bind(n, d, fn, warnings):
         return
     sel = om.MSelectionList(); sel.add(om.MFnDagNode(src.node()).fullPathName())
     mesh = om.MFnMesh(sel.getDagPath(0))
-    uvset = fn.findPlug("uvSetName", False).asString() or mesh.currentUVSetName()
+    try:
+        uvset = fn.findPlug(uvset_attr, False).asString() or mesh.currentUVSetName()
+    except Exception:
+        uvset = mesh.currentUVSetName()
     if uvset not in mesh.getUVSetNames():
         uvset = mesh.currentUVSetName()
     us, vs = mesh.getUVs(uvset)
@@ -895,11 +907,14 @@ def _uvpin_bind(n, d, fn, warnings):
             if m:
                 tris.append((tri, [m[x] for x in tri], verts[:2], box))
         it.next()
-    cp = fn.findPlug("coordinate", False)
+    if coords is None:
+        cp = fn.findPlug("coordinate", False)
+        coords = {}
+        for i in cp.getExistingArrayAttributeIndices():
+            e = cp.elementByLogicalIndex(i)
+            coords[i] = (e.child(0).asDouble(), e.child(1).asDouble())
     out = {}
-    for i in cp.getExistingArrayAttributeIndices():
-        e = cp.elementByLogicalIndex(i)
-        u, v = e.child(0).asDouble(), e.child(1).asDouble()
+    for i, (u, v) in sorted(coords.items()):
         best = None
         for tri, uv, edge, box in tris:
             ax, ay = us[uv[0]], vs[uv[0]]; bx, by = us[uv[1]], vs[uv[1]]; cx, cy = us[uv[2]], vs[uv[2]]
@@ -917,7 +932,7 @@ def _uvpin_bind(n, d, fn, warnings):
         if best is None:
             continue
         if best[0][1] > 1e-6:
-            warnings.append("uvPin %s: coordinate[%d] (%.3f, %.3f) is outside the UVs, using the closest triangle" % (n, i, u, v))
+            warnings.append("%s %s: coordinate[%d] (%.3f, %.3f) is outside the UVs, using the closest triangle" % (d.get("type", "uvPin"), n, i, u, v))
         out[str(i)] = [list(best[1]) + list(best[4]), list(best[2]) + list(best[3])]
     d["data"]["meshPins"] = out
 

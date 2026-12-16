@@ -210,6 +210,7 @@ class Compiler:
         self.part = None
         self.prealloc = set()
         self.gworld = {}
+        self.follicle_binds = []     # mesh follicles the runtime binds on the rest pose
         self.ident = self.prog.valloc(16, np.identity(4))
         self.zero3 = self.prog.valloc(3)
 
@@ -1193,12 +1194,92 @@ class Compiler:
 
     def c_follicle(self, n):
         nm = n["name"]
+        if (nm, "inputMesh", -1) in self.incoming or isinstance(n["values"].get("inputMesh"), dict):
+            self._follicle_mesh(n)
+            return
         g = self.ginp(nm, "inputSurface", world_space=True)   # worldSpace[0] -> surface in world space
         if g is None:
             return
         self.prog.emit("FOLLICLE", [g[0], self.geo_topo(g[1]), self.inp(nm, "parameterU", 1), self.inp(nm, "parameterV", 1),
                                     self.oslot(nm, "outTranslate", 3), self.oslot(nm, "outRotate", 3), 0,
                                     self.inp(nm, "inputWorldMatrix", 16)])
+
+    def _follicle_mesh(self, n):
+        """Follicle on a polygon mesh (Maya: UV parameterU/V on inputMesh). A rig exported with data.meshPins carries
+        the triangle and its UVs (exact dP/du frame). Older exports have no UVs: the runtime binds the follicle to the
+        closest triangle of the rest mesh, at the follicle's exported rest position and orientation."""
+        nm = n["name"]
+        g = self.ginp(nm, "inputMesh", world_space=True)
+        if g is None:
+            return
+        topo = self._mesh_topology(nm, "inputMesh", g)
+        if topo is None:
+            self.warnings.append("follicle %s: mesh without polygons" % nm)
+            return
+        pc, pv = topo
+        wm = self.inp(nm, "inputWorldMatrix", 16)
+        outT = self.oslot(nm, "outTranslate", 3); outR = self.oslot(nm, "outRotate", 3)
+        pins = (n.get("data") or {}).get("meshPins") or {}
+        pin = pins.get("0")
+        if pin:
+            tri, w = pin
+            io = self.prog.iput(self._pin_ring([int(x) for x in tri[:3]], [int(x) for x in tri[3:5]], pc, pv))
+            do = self.prog.dput([float(x) for x in w[:3]] + [1.0] + [float(x) for x in w[3:9]])
+            self.prog.emit("FOLLICLEMESH", [g[0], io, do, outT, outR, wm])
+            return
+        xf = self.nodes.get(n.get("parent") or "", {})
+        vals = xf.get("values") or {}
+        if "translate" not in vals:
+            self.warnings.append("follicle %s: no rest position to bind on the mesh" % nm)
+            return
+        self.prog.emit("FOLLICLEMESH", [g[0], -1, -1, outT, outR, wm])
+        tris = g[1].get("tris")
+        self.follicle_binds.append({
+            "node": nm, "pc": self.prog.starts[-1], "g": g[0], "n": g[1]["n"],
+            "tris": self.blob[tris].astype(np.int64).reshape(-1, 3) if isinstance(tris, str) else None,
+            "pc_": pc, "pv": pv, "xform": xf.get("name"), "parent": xf.get("parent"),
+            "translate": list(vals.get("translate", [0.0, 0.0, 0.0])), "rotate": list(vals.get("rotate", [0.0, 0.0, 0.0])),
+            "rotateOrder": int(vals.get("rotateOrder", 0) or 0), "inherits": float(vals.get("inheritsTransform", 1.0)),
+            "parentWorld": vals.get("parentWorld")})
+
+    @staticmethod
+    def _pin_ring(tri, edge, pc, pv):
+        """I data of a pin: the triangle, an edge, then per corner its incident polygons (count, verts...)."""
+        starts = np.concatenate([[0], np.cumsum(pc)])
+        ring = []
+        for x in tri[:3]:
+            fl = np.nonzero(pv == x)[0]
+            faces = sorted(set(int(np.searchsorted(starts, k, side="right") - 1) for k in fl))
+            ring.append(len(faces))
+            for f in faces:
+                vs = [int(y) for y in pv[starts[f]:starts[f + 1]]]
+                ring.append(len(vs)); ring.extend(vs)
+        return list(tri[:3]) + list(edge[:2]) + ring
+
+    def _mesh_topology(self, nm, plug, g):
+        """(polyCounts, polyVerts) of the mesh arriving at nm.plug: walks up the deformer chain to the shape that
+        carries the topology."""
+        def arr(geo, key):
+            v = geo.get(key) if isinstance(geo, dict) else None
+            return self.blob[v].astype(np.int64).reshape(-1) if isinstance(v, str) else None
+        orig = self.nodes[nm]["values"].get("originalGeometry")
+        cands = [g[1], orig.get("geo") if isinstance(orig, dict) else None]
+        src, seen = self.incoming.get((nm, plug, -1)), 0
+        while src is not None and seen < 64:
+            seen += 1
+            sn = self.nodes.get(src[0], {})
+            cands.append(sn.get("data", {}).get("geo"))
+            nxt = None
+            for ip in ("inMesh", "input[0].inputGeometry", "originalGeometry[0]"):
+                nxt = self.incoming.get((src[0], ip, -1))
+                if nxt is not None:
+                    break
+            src = nxt
+        for geo in cands:
+            pc, pv = arr(geo, "polyCounts"), arr(geo, "polyVerts")
+            if pc is not None and pv is not None:
+                return pc, pv
+        return None
 
     # ---- geometry nodes
     def c_geoPass(self, n):

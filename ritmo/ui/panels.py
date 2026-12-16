@@ -4,6 +4,8 @@ import math
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from . import theme as _theme   # Color Settings palette
+
 KEY_RED = QtGui.QColor(225, 70, 70)
 CURVE_COLORS = [QtGui.QColor(235, 80, 80), QtGui.QColor(90, 220, 90), QtGui.QColor(90, 140, 255),
                 QtGui.QColor(240, 200, 80), QtGui.QColor(200, 120, 240), QtGui.QColor(80, 220, 220)]
@@ -159,7 +161,7 @@ class ChannelBox(QtWidgets.QTableWidget):
             if item.text() != txt:
                 item.setText(txt)
             c = s.rigs[ri].curves.get(cid)
-            fg = QtGui.QColor(220, 220, 220)
+            fg = _theme.qcolor("cb_text")
             if (ri, cid) in s.pending:
                 bg = QtGui.QColor(*CHANGED); fg = QtGui.QColor(20, 20, 20)
             elif c and c.key_at(s.frame):
@@ -169,7 +171,7 @@ class ChannelBox(QtWidgets.QTableWidget):
             elif cid in getattr(self, "_blend", ()):
                 bg = QtGui.QColor(*self.STATE_COLORS["blend"][0]); fg = QtGui.QColor(20, 20, 20)
             else:
-                bg = QtGui.QColor(43, 43, 43)
+                bg = _theme.qcolor("ui_field")           # Maya field grey (#2b2b2b), Color Settings
             item.setBackground(bg)
             item.setForeground(fg)
         self._updating = False
@@ -236,9 +238,9 @@ class _OutlinerDelegate(QtWidgets.QStyledItemDelegate):
         r = opt.rect
         sel = opt.state & QtWidgets.QStyle.State_Selected
         if sel:
-            p.fillRect(r, QtGui.QColor(82, 133, 166))
+            p.fillRect(r, _theme.qcolor("ui_highlight"))
         elif opt.state & QtWidgets.QStyle.State_MouseOver:
-            p.fillRect(r, QtGui.QColor(70, 70, 70))
+            p.fillRect(r, QtGui.QColor(70, 70, 70) if not _theme.is_light() else _theme.qcolor("ui_hover"))
         kind = idx.data(KIND_ROLE) or "group"
         ico = OUTLINER_ICONS.get(kind)
         x = r.x() + 2
@@ -261,8 +263,11 @@ class _OutlinerDelegate(QtWidgets.QStyledItemDelegate):
             p.drawText(x, y, ns + ":")
             x += fm.horizontalAdvance(ns + ":")
         c = col.color() if isinstance(col, QtGui.QBrush) else (col if isinstance(col, QtGui.QColor) else QtGui.QColor(200, 200, 200))
+        if _theme.is_light() and c.saturation() < 30 and c.lightness() > 128:
+            c = _theme.qcolor("ui_text")              # plain grey names stay readable on a light palette
         if hidden and not sel:
-            c = QtGui.QColor(c.red() // 2 + 40, c.green() // 2 + 40, c.blue() // 2 + 40)
+            b = _theme.qcolor("ui_bg")                # Maya: hidden nodes fade toward the background
+            c = QtGui.QColor((c.red() + b.red()) // 2 + 8, (c.green() + b.green()) // 2 + 8, (c.blue() + b.blue()) // 2 + 8)
         ref = idx.data(REF_ROLE)
         if ref == "unloaded":
             c = QtGui.QColor(120, 120, 120)
@@ -369,7 +374,7 @@ OUTLINER_ICONS = {}
 class _OutlinerTree(QtWidgets.QTreeWidget):
     """Maya's outliner arrows: a small triangle (right = collapsed, down = expanded) on nodes with children."""
     def drawBranches(self, p, rect, idx):
-        p.fillRect(rect, QtGui.QColor(43, 43, 43))
+        p.fillRect(rect, _theme.qcolor("ui_field"))
         if not self.model().hasChildren(idx):
             return
         p.save()
@@ -377,7 +382,7 @@ class _OutlinerTree(QtWidgets.QTreeWidget):
         cx = rect.right() - self.indentation() / 2.0
         cy = rect.center().y() + 0.5
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor(190, 190, 190))
+        p.setBrush(QtGui.QColor(190, 190, 190) if not _theme.is_light() else _theme.qcolor("ui_text_dim"))
         if self.isExpanded(idx):
             pts = [QtCore.QPointF(cx - 4, cy - 2), QtCore.QPointF(cx + 4, cy - 2), QtCore.QPointF(cx, cy + 3)]
         else:
@@ -838,7 +843,7 @@ class GraphCanvas(QtWidgets.QWidget):
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
-        p.fillRect(self.rect(), QtGui.QColor(57, 57, 57))
+        p.fillRect(self.rect(), _theme.qcolor("ge_bg"))           # Color Settings > Animation
         # grid
         p.setPen(QtGui.QColor(70, 70, 70))
         def nice(span, px):

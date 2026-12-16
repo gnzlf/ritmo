@@ -878,6 +878,11 @@ def import_animation(path=None, namespace=None):
         print("toolanim: lights: %s" % ", ".join(lts))
     if data.get("crowd"):
         import_crowd(data["crowd"])
+    if data.get("grease"):
+        try:
+            import_grease(data["grease"])
+        except Exception as e:
+            print("toolanim: grease pencil not imported: %s" % e)
     if cons:
         print("toolanim: constraints: %s" % ", ".join(cons))
     global LAST_IMPORT
@@ -981,6 +986,144 @@ def import_crowd(d):
                     cmds.setKeyframe(full, attribute=attr, time=t, value=v)
         made += 1
     print("toolanim: %d crowd agents referenced" % made)
+    return made
+
+
+# ----------------------------------------------------------------------------- grease pencil drawings
+GREASE_ROOT = "toolanim_greasePencil"
+GREASE_REF_PX = 1000.0        # stroke widths are panel pixels: this many pixels span the film back's width
+
+
+def _find_camera(name):
+    """(transform, shape) of a camera by toolanim's name for it (with or without namespace), or (None, None)."""
+    short = name.split("|")[-1].split(":")[-1]
+    cands = [name] + (cmds.ls("*:" + short, "*:*:" + short, short) or [])
+    for c in cands:
+        if not cmds.objExists(c):
+            continue
+        if cmds.nodeType(c) == "camera":
+            return (cmds.listRelatives(c, parent=True, fullPath=True) or [c])[0], c
+        shp = cmds.listRelatives(c, shapes=True, type="camera", fullPath=True) or []
+        if shp:
+            return c, shp[0]
+    return None, None
+
+
+def _grease_shader(rgba, cache):
+    key = tuple(round(x, 3) for x in rgba)
+    if key not in cache:
+        sh = cmds.shadingNode("surfaceShader", asShader=True, name="toolanim_gpFill#")
+        cmds.setAttr(sh + ".outColor", *rgba[:3], type="double3")
+        t = 1.0 - (rgba[3] if len(rgba) > 3 else 1.0)
+        cmds.setAttr(sh + ".outTransparency", t, t, t, type="double3")
+        sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=sh + "SG")
+        cmds.connectAttr(sh + ".outColor", sg + ".surfaceShader")
+        cache[key] = sg
+    return cache[key]
+
+
+def _paint_stroke(curve_shape, rgba, width, opacity, parent):
+    """A Paint Effects stroke drawn along a curve (what Maya's Attach Brush to Curves makes)."""
+    brush = cmds.createNode("brush", name="toolanim_gpBrush#")
+    cmds.setAttr(brush + ".brushType", 0)                 # Paint
+    cmds.setAttr(brush + ".globalScale", 1.0)
+    cmds.setAttr(brush + ".brushWidth", max(width, 1e-4))
+    cmds.setAttr(brush + ".color1", *rgba[:3], type="double3")
+    cmds.setAttr(brush + ".color2", *rgba[:3], type="double3")
+    cmds.setAttr(brush + ".incandescence1", *[c * 0.6 for c in rgba[:3]], type="double3")
+    t = 1.0 - (rgba[3] if len(rgba) > 3 else 1.0) * opacity
+    cmds.setAttr(brush + ".transparency1", t, t, t, type="double3")
+    cmds.setAttr(brush + ".transparency2", t, t, t, type="double3")
+    cmds.connectAttr("time1.outTime", brush + ".time")
+    xf = cmds.createNode("transform", name="toolanim_gpStroke#", parent=parent)
+    st = cmds.createNode("stroke", name=xf.split("|")[-1] + "Shape", parent=xf)
+    cmds.setAttr(st + ".displayPercent", 100)
+    cmds.connectAttr(curve_shape + ".worldSpace[0]", st + ".pathCurve[0].curve")
+    n = cmds.getAttr(curve_shape + ".spans") + cmds.getAttr(curve_shape + ".degree")
+    cmds.setAttr(st + ".pathCurve[0].samples", max(8, 4 * n))
+    cmds.connectAttr(brush + ".outBrush", st + ".brush")
+    return xf
+
+
+def import_grease(d, depth=None, paint_effects=True):
+    """toolanim grease pencil drawings in Maya: for each layer and camera a group that follows the camera, a group
+    per drawing shown from its frame until the next drawing (stepped visibility keys), each stroke a curve on the
+    film plane `depth` units in front of the lens with a Paint Effects stroke along it (paint_effects=False: just
+    coloured curves), fills as polygons with a surface shader. Re-importing replaces the previous drawings."""
+    if cmds.objExists(GREASE_ROOT):
+        kids = cmds.listRelatives(GREASE_ROOT, allDescendents=True, fullPath=True) or []
+        brushes = set()
+        for k in kids:
+            if cmds.nodeType(k) == "stroke":
+                brushes.update(cmds.listConnections(k + ".brush", source=True, destination=False) or [])
+        cmds.delete(GREASE_ROOT)
+        for b in brushes:
+            if cmds.objExists(b):
+                cmds.delete(b)
+    root = cmds.group(empty=True, name=GREASE_ROOT)
+    strokes_root = cmds.group(empty=True, name="strokes", parent=root)   # Paint Effects strokes read world space
+    start, end = d.get("start", 1), d.get("end", 100)
+    shaders = {}
+    made = 0
+    for L in d.get("layers", []):
+        lname = "".join(ch if ch.isalnum() else "_" for ch in L["name"]) or "layer"
+        frames = sorted(int(float(k)) for k in L.get("frames", {}))
+        byk = {int(float(k)): v for k, v in L.get("frames", {}).items()}
+        cams = sorted({s.get("cam", "persp") for k in frames for s in byk[k]})
+        for cam in cams:
+            xf, shape = _find_camera(cam)
+            if xf is None:
+                print("toolanim: grease pencil camera %r not found; using persp" % cam)
+                xf, shape = _find_camera("persp")
+            cname = "".join(ch if ch.isalnum() else "_" for ch in cam.split(":")[-1])
+            grp = cmds.group(empty=True, name="%s_%s" % (lname, cname), parent=root)
+            cmds.parentConstraint(xf, grp, maintainOffset=False)
+            cmds.setAttr(grp + ".visibility", bool(L.get("visible", True)))
+            sgrp = cmds.group(empty=True, name="%s_%s_strokes" % (lname, cname), parent=strokes_root)
+            cmds.setAttr(sgrp + ".visibility", bool(L.get("visible", True)))
+            near = cmds.getAttr(shape + ".nearClipPlane")
+            dd = float(depth) if depth else max(10.0 * near, 1.0)
+            for i, k in enumerate(frames):
+                strokes = [s for s in byk[k] if s.get("cam", "persp") == cam]
+                fg = cmds.group(empty=True, name="%s_%s_f%04d" % (lname, cname, k), parent=grp)
+                nxt = frames[i + 1] if i + 1 < len(frames) else None
+                keys = [(min(start, k) - 1, 0), (k, 1)] + ([(nxt, 0)] if nxt is not None else [])
+                for t, v in keys:
+                    cmds.setKeyframe(fg, attribute="visibility", time=t, value=v)
+                cmds.keyTangent(fg, attribute="visibility", outTangentType="step")
+                if not strokes:
+                    continue
+                f = cmds.getAttr(shape + ".focalLength", time=k) / max(cmds.getAttr(shape + ".cameraScale"), 1e-6)
+                hfa = cmds.getAttr(shape + ".horizontalFilmAperture", time=k) * 25.4
+                for j, s in enumerate(strokes):
+                    P = [(x / f * dd, y / f * dd, -dd) for x, y in s["pts"]]
+                    if len(P) == 1:
+                        P = P * 2
+                    if s.get("cyclic") and len(P) > 2:
+                        P = P + [P[0]]
+                    base = "%s_f%04d_s%02d" % (lname, k, j)
+                    try:
+                        if s.get("fill") and len(s["pts"]) > 2:
+                            fp = [(x / f * dd * 1.0005, y / f * dd * 1.0005, -dd * 1.0005) for x, y in s["pts"]]
+                            mesh = cmds.polyCreateFacet(point=fp, name=base + "_fill", constructionHistory=False)[0]
+                            mesh = cmds.parent(mesh, fg, relative=True)[0]
+                            cmds.sets(mesh, edit=True, forceElement=_grease_shader(s["fill"], shaders))
+                        if s.get("color"):
+                            crv = cmds.curve(degree=3 if len(P) > 3 else 1, point=P, name=base)
+                            crv = cmds.parent(crv, fg, relative=True)[0]
+                            cshape = cmds.listRelatives(crv, shapes=True, fullPath=True)[0]
+                            cmds.setAttr(cshape + ".overrideEnabled", 1)
+                            cmds.setAttr(cshape + ".overrideRGBColors", 1)
+                            cmds.setAttr(cshape + ".overrideColorRGB", *s["color"][:3])
+                            if paint_effects:
+                                w = float(s.get("width", 3.0)) * hfa / GREASE_REF_PX / f * dd
+                                sx = _paint_stroke(cshape, s["color"], w, float(L.get("opacity", 1.0)), sgrp)
+                                cmds.connectAttr(fg + ".visibility", sx + ".visibility")
+                                cmds.setAttr(cshape + ".visibility", 0)      # the stroke shows it
+                        made += 1
+                    except Exception as e:
+                        print("toolanim: grease stroke %s skipped: %s" % (base, e))
+    print("toolanim: %d grease pencil strokes" % made)
     return made
 
 
