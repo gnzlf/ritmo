@@ -783,6 +783,95 @@ def _write_keys(fn, cd, sec_per_frame):
             fn.setOutTangentType(i, oma.MFnAnimCurve.kTangentStep)
 
 
+def _ref_lock_editable():
+    """Maya's File References preference "Allow locking and unlocking edits on referenced attributes"."""
+    for name in ("refLockEditable", "referenceLockEditable"):
+        try:
+            if cmds.optionVar(exists=name):
+                return bool(cmds.optionVar(q=name))
+        except Exception:
+            pass
+    return None                  # unknown in this Maya version: try, and report what Maya refuses
+
+
+def _attr_edits(edits, target_of, report, before=True, muted=(), ref_locked=False):
+    """toolanim's Channel Box edits on the referenced rig, as reference edits in Maya.
+    before (ahead of the keys): unlock, make keyable, break connections. After: lock, hide, nonkeyable, mute,
+    lock reference. Locking / unlocking referenced attributes needs the same preference on in Maya that toolanim
+    asks for; Maya refuses otherwise (reported, nothing else is touched)."""
+    allowed = _ref_lock_editable()
+
+    def each(kind):
+        for cid in edits.get(kind, ()):
+            node, attr = cid.rsplit(".", 1)
+            t = target_of(node, attr)
+            if t is None:
+                report.append(cid)
+                continue
+            yield t + "." + attr
+
+    def lock_edit(plug, on):
+        if allowed is False and cmds.referenceQuery(plug.split(".")[0], isNodeReferenced=True):
+            report.append(plug + " (turn on Preferences > File References > Allow locking and unlocking edits "
+                                 "on referenced attributes)")
+            return False
+        try:
+            cmds.setAttr(plug, lock=on)
+            return True
+        except Exception as e:
+            report.append("%s (%s)" % (plug, e))
+            return False
+    if before:
+        for plug in each("unlock"):
+            lock_edit(plug, False)
+        for plug in each("keyable"):
+            try:
+                cmds.setAttr(plug, keyable=True)
+            except Exception as e:
+                report.append("%s (%s)" % (plug, e))
+        for plug in each("break"):
+            try:
+                for src in cmds.listConnections(plug, s=True, d=False, p=True, skipConversionNodes=True) or []:
+                    cmds.disconnectAttr(src, plug)
+                for src in cmds.listConnections(plug, s=True, d=False, p=True) or []:
+                    cmds.disconnectAttr(src, plug)
+            except Exception as e:
+                report.append("%s (%s)" % (plug, e))
+        return
+    for plug in each("lock"):
+        lock_edit(plug, True)
+    for plug in each("nonkeyable"):
+        try:
+            cmds.setAttr(plug, keyable=False, channelBox=True)
+        except Exception as e:
+            report.append("%s (%s)" % (plug, e))
+    for plug in each("hide"):
+        try:
+            cmds.setAttr(plug, keyable=False, channelBox=False)
+        except Exception as e:
+            report.append("%s (%s)" % (plug, e))
+    for cid in muted:
+        node, attr = cid.rsplit(".", 1)
+        t = target_of(node, attr)
+        if t is not None:
+            try:
+                cmds.mute(t + "." + attr)
+            except Exception as e:
+                report.append("%s mute (%s)" % (cid, e))
+    if ref_locked:
+        nodes = [target_of(*cid.rsplit(".", 1)) for k in edits for cid in edits[k]] + \
+                [target_of(*cid.rsplit(".", 1)) for cid in muted]
+        for n in nodes:
+            if not n:
+                continue
+            try:
+                rfn = cmds.referenceQuery(n, referenceNode=True)
+                cmds.setAttr(rfn + ".locked", True)        # Reference Editor: Lock Reference (applies on reload)
+            except Exception as e:
+                report.append("lock reference (%s)" % e)
+            break
+
+
 def import_animation(path=None, namespace=None):
     """Apply a toolanim .ranim.json to the matching rig in the open Maya scene.
 
@@ -827,6 +916,9 @@ def import_animation(path=None, namespace=None):
                     cmds.setAttr(target + ".rotateOrder", int(ro))
                 except Exception:
                     missing.append(node + ".rotateOrder")
+        edits = rig.get("attrEdits") or {}
+        if edits or rig.get("muted") or rig.get("refLocked"):
+            _attr_edits(edits, _target, missing, before=True)
         for cid, cd in rig["curves"].items():
             node, attr = cid.rsplit(".", 1)
             target = _target(node, attr)
@@ -866,6 +958,9 @@ def import_animation(path=None, namespace=None):
             fn.create(plug)
             _write_keys(fn, cd, sec_per_frame)
             count += 1
+        if edits or rig.get("muted") or rig.get("refLocked"):
+            _attr_edits(edits, _target, missing, before=False, muted=rig.get("muted") or (),
+                        ref_locked=bool(rig.get("refLocked")))
     cmds.playbackOptions(minTime=data.get("start", 1), maxTime=data.get("end", 100))
     made = import_deformers(data.get("deformers") or [], namespace)
     import_display_layers(data.get("displayLayers") or {}, namespace)
@@ -900,6 +995,23 @@ def import_models(defs):
     made = []
     TR = [a + x for a in ("translate", "rotate", "scale") for x in "XYZ"]
     for e in defs:
+        if e.get("nurbs"):                      # NURBS made in toolanim: curve / surface with Maya's own lists
+            nb = e["nurbs"]
+            if "degree" in nb:
+                xf = cmds.curve(degree=nb["degree"], point=[tuple(p) for p in nb["cvs"]], knot=nb["knots"],
+                                periodic=(nb["form"] == "periodic"), name=e["name"])
+            else:
+                xf = cmds.surface(degreeU=nb["degreeU"], degreeV=nb["degreeV"], formU=nb["formU"], formV=nb["formV"],
+                                  knotU=nb["knotsU"], knotV=nb["knotsV"], point=[tuple(p) for p in nb["cvs"]])
+                xf = cmds.listRelatives(xf, parent=True)[0] if cmds.nodeType(xf) == "nurbsSurface" else xf
+                xf = cmds.rename(xf, e["name"])
+                shp = (cmds.listRelatives(xf, shapes=True) or [None])[0]
+                if shp:
+                    cmds.sets(shp, edit=True, forceElement="initialShadingGroup")
+            for a in TR:
+                _set_channel(xf, a, e)
+            made.append(xf)
+            continue
         pts = [om.MPoint(*p) for p in e["points"]]
         counts = [len(f) for f in e["faces"]]
         conn = [v for f in e["faces"] for v in f]
@@ -1045,6 +1157,60 @@ def _paint_stroke(curve_shape, rgba, width, opacity, parent):
     return xf
 
 
+def _grease_keys(fg, frames, i, start):
+    k = frames[i]
+    nxt = frames[i + 1] if i + 1 < len(frames) else None
+    for t, v in [(min(start, k) - 1, 0), (k, 1)] + ([(nxt, 0)] if nxt is not None else []):
+        cmds.setKeyframe(fg, attribute="visibility", time=t, value=v)
+    cmds.keyTangent(fg, attribute="visibility", outTangentType="step")
+
+
+def _grease_stroke(s, P, base, fg, sgrp, width, opacity, shaders, paint_effects, fill_pts=None):
+    if s.get("fill") and len(P) > 2:
+        mesh = cmds.polyCreateFacet(point=fill_pts or P, name=base + "_fill", constructionHistory=False)[0]
+        mesh = cmds.parent(mesh, fg, relative=True)[0]
+        cmds.sets(mesh, edit=True, forceElement=_grease_shader(s["fill"], shaders))
+    if s.get("color"):
+        Q = list(P)
+        if len(Q) == 1:
+            Q = Q * 2
+        if s.get("cyclic") and len(Q) > 2:
+            Q = Q + [Q[0]]
+        crv = cmds.curve(degree=3 if len(Q) > 3 else 1, point=Q, name=base)
+        crv = cmds.parent(crv, fg, relative=True)[0]
+        cshape = cmds.listRelatives(crv, shapes=True, fullPath=True)[0]
+        cmds.setAttr(cshape + ".overrideEnabled", 1)
+        cmds.setAttr(cshape + ".overrideRGBColors", 1)
+        cmds.setAttr(cshape + ".overrideColorRGB", *s["color"][:3])
+        if paint_effects:
+            sx = _paint_stroke(cshape, s["color"], width, opacity, sgrp)
+            cmds.connectAttr(fg + ".visibility", sx + ".visibility")
+            cmds.setAttr(cshape + ".visibility", 0)      # the stroke shows it
+
+
+def _grease_3d(L, lname, frames, byk, root, strokes_root, start, shaders, paint_effects):
+    """3D strokes: curves (and Paint Effects strokes) where they were drawn in the world."""
+    grp = cmds.group(empty=True, name="%s_3d" % lname, parent=root)
+    cmds.setAttr(grp + ".visibility", bool(L.get("visible", True)))
+    sgrp = cmds.group(empty=True, name="%s_3d_strokes" % lname, parent=strokes_root)
+    cmds.setAttr(sgrp + ".visibility", bool(L.get("visible", True)))
+    made = 0
+    for i, k in enumerate(frames):
+        strokes = [s for s in byk[k] if s.get("space") == "3d"]
+        fg = cmds.group(empty=True, name="%s_3d_f%04d" % (lname, k), parent=grp)
+        _grease_keys(fg, frames, i, start)
+        for j, s in enumerate(strokes):
+            base = "%s_f%04d_s%02d" % (lname, k, j)
+            try:
+                P = [tuple(p) for p in s["pts"]]
+                _grease_stroke(s, P, base, fg, sgrp, float(s.get("width", 0.1)), float(L.get("opacity", 1.0)),
+                               shaders, paint_effects)
+                made += 1
+            except Exception as e:
+                print("toolanim: grease stroke %s skipped: %s" % (base, e))
+    return made
+
+
 def import_grease(d, depth=None, paint_effects=True):
     """toolanim grease pencil drawings in Maya: for each layer and camera a group that follows the camera, a group
     per drawing shown from its frame until the next drawing (stepped visibility keys), each stroke a curve on the
@@ -1069,7 +1235,9 @@ def import_grease(d, depth=None, paint_effects=True):
         lname = "".join(ch if ch.isalnum() else "_" for ch in L["name"]) or "layer"
         frames = sorted(int(float(k)) for k in L.get("frames", {}))
         byk = {int(float(k)): v for k, v in L.get("frames", {}).items()}
-        cams = sorted({s.get("cam", "persp") for k in frames for s in byk[k]})
+        cams = sorted({s.get("cam", "persp") for k in frames for s in byk[k] if s.get("space") != "3d"})
+        if any(s.get("space") == "3d" for k in frames for s in byk[k]):
+            made += _grease_3d(L, lname, frames, byk, root, strokes_root, start, shaders, paint_effects)
         for cam in cams:
             xf, shape = _find_camera(cam)
             if xf is None:
@@ -1084,7 +1252,7 @@ def import_grease(d, depth=None, paint_effects=True):
             near = cmds.getAttr(shape + ".nearClipPlane")
             dd = float(depth) if depth else max(10.0 * near, 1.0)
             for i, k in enumerate(frames):
-                strokes = [s for s in byk[k] if s.get("cam", "persp") == cam]
+                strokes = [s for s in byk[k] if s.get("space") != "3d" and s.get("cam", "persp") == cam]
                 fg = cmds.group(empty=True, name="%s_%s_f%04d" % (lname, cname, k), parent=grp)
                 nxt = frames[i + 1] if i + 1 < len(frames) else None
                 keys = [(min(start, k) - 1, 0), (k, 1)] + ([(nxt, 0)] if nxt is not None else [])

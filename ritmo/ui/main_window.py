@@ -13,6 +13,7 @@ from .viewport import Viewport
 from .panels import Timeline, ChannelBox, Outliner, GraphEditor
 from .anim_panels import LayerPanel, PoseLibrary
 from .picker import PickerPanel
+from . import animkey_host
 from .toolsettings import ToolSettings
 from . import extras
 from ..core import tools
@@ -171,6 +172,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._upd_bridge.found.connect(self._update_found)
         if updater.can_self_update() and os.environ.get("RITMO_NO_UPDATE_CHECK") != "1":
             QtCore.QTimer.singleShot(4000, lambda: self.check_updates(manual=False))
+        if os.environ.get("RITMO_NO_STARTUP_SCRIPTS") != "1":
+            # AnimKey in the shelf (like in Maya), and a look for a newer AnimKey on GitHub
+            QtCore.QTimer.singleShot(300, lambda: animkey_host.load_into_shelf(self, quiet=True))
+            if os.environ.get("RITMO_NO_UPDATE_CHECK") != "1":
+                QtCore.QTimer.singleShot(6000, lambda: animkey_host.check_async(self, manual=False))
         sec = int(os.environ.get("RITMO_AUTOSAVE", "300"))
         if sec > 0:
             self.autosave_timer.start(sec * 1000)
@@ -288,6 +294,12 @@ class MainWindow(QtWidgets.QMainWindow):
         pp = cr.addMenu("Polygon Primitives")
         for kind in ("sphere", "cube", "cylinder", "cone", "plane", "torus"):
             act(pp, kind.capitalize(), lambda _=False, k=kind: self.create_model(k))
+        npm = cr.addMenu("NURBS Primitives")         # Maya: Create > NURBS Primitives
+        for kind in ("sphere", "cylinder", "cone", "plane", "torus", "circle"):
+            act(npm, kind.capitalize(), lambda _=False, k=kind: self.create_nurbs(k))
+        ctm = cr.addMenu("Curve Tools")              # Maya: Create > Curve Tools
+        act(ctm, "CV Curve Tool", lambda: self.set_tool("cvcurve"))
+        act(ctm, "EP Curve Tool", lambda: self.set_tool("epcurve"))
         lm = cr.addMenu("Lights")
         for typ, label in (("ambient", "Ambient Light"), ("directional", "Directional Light"),
                            ("point", "Point Light"), ("spot", "Spot Light")):
@@ -376,6 +388,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(ae, "Picker", lambda: self.toggle_dock("Picker", True))
         act(ae, "Grease Pencil", lambda: self.toggle_dock("Grease Pencil", True))
         act(ae, "AnimKey (Maya toolbar)", self.show_animkey)
+        act(ae, "Check for AnimKey Updates…", lambda: animkey_host.check_async(self, manual=True))
         ae.addSeparator()
         act(ae, "Crowd Editor", lambda: self.toggle_dock("Crowd", True))
         act(ae, "Dynamics", lambda: self.toggle_dock("Dynamics", True))
@@ -401,6 +414,13 @@ class MainWindow(QtWidgets.QMainWindow):
         tm = sp.addMenu("Color Preset")
         for name in theme.PRESETS:
             act(tm, name, lambda _=False, n=name: theme.apply_preset(n))
+        fr = sp.addMenu("File References")             # Maya: Preferences > File References
+        from . import channelbox_menu as _cbm
+        self.ref_lock_action = fr.addAction("Allow Locking and Unlocking Edits on Referenced Attributes")
+        self.ref_lock_action.setCheckable(True)
+        self.ref_lock_action.setChecked(_cbm.allow_ref_lock_edits())
+        self.ref_lock_action.toggled.connect(_cbm.set_allow_ref_lock_edits)
+        fr.aboutToShow.connect(lambda: self.ref_lock_action.setChecked(_cbm.allow_ref_lock_edits()))
 
         k = mb.addMenu("&Key")
         act(k, "Set Key", lambda: self.key_selected(), "S")
@@ -610,23 +630,10 @@ class MainWindow(QtWidgets.QMainWindow):
             m.fire(name, *args)
 
     def show_animkey(self):
-        """AnimKey (the Maya animation toolbar) running inside toolanim on the maya.cmds compatibility layer.
-        It is loaded from where it is installed for Maya (Documents/maya/AnimKey) and shares its settings."""
-        from .. import mayacompat
-        mayacompat.install(self)
-        try:
-            import AnimKey
-        except ImportError:
-            QtWidgets.QMessageBox.information(
-                self, "AnimKey", "AnimKey is not installed for Maya.\n\nInstall it in Maya "
-                "(github.com/gnzlf/animkey): toolanim loads it from %s." % mayacompat.maya_app_dir())
-            return
-        try:
-            AnimKey.show()
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            self.status.showMessage("AnimKey: %s" % e, 8000)
+        """AnimKey (the Maya animation toolbar) running inside toolanim on the maya.cmds compatibility layer, in
+        the shelf's AnimKey tab. It is loaded from where it is installed for Maya (Documents/maya/AnimKey) and
+        shares its settings."""
+        animkey_host.load_into_shelf(self)
 
     def maya_compat_report(self):
         from .. import mayacompat
@@ -1359,6 +1366,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ----------------------------------------------------------------- editing
     def set_tool(self, name):
+        old = getattr(self.viewport, "tool", None)
+        if old in ("cvcurve", "epcurve") and name != old:
+            from . import curvetool                     # Maya: picking another tool finishes the curve
+            curvetool.finish(self)
+        if name in ("cvcurve", "epcurve"):
+            self.status.showMessage("%s Curve Tool: click to place points, Enter to finish (hold X: snap to grid)"
+                                    % ("EP" if name == "epcurve" else "CV"), 6000)
         for v in getattr(self, "all_viewports", [self.viewport]):
             v.tool = name                            # Maya: the tool is the same in every pane
         for p in getattr(getattr(self, "panes", None), "panels", {}).values():
@@ -1556,16 +1570,26 @@ class MainWindow(QtWidgets.QMainWindow):
     model_comp = None
 
     def create_model(self, kind):
-        vp = self.viewport
-        c = np.asarray(vp.cam.target if getattr(vp.cam, "target", None) is not None else (0, 0, 0), float)
-        size = max(0.1, float(getattr(vp.cam, "dist", 10.0)) * 0.12)
-        name = self.scene.add_model(kind, size=size, t=[float(c[0]), float(c[1]), float(c[2])])
+        """Maya Create > Polygon Primitives: at the world origin with Maya's default size; its creation
+        attributes (polyCube1 width, subdivisions...) are edited in the Channel Box INPUTS."""
+        name = self.scene.add_model(kind, size=1.0, t=[0.0, 0.0, 0.0])
         self._chan_cache = {}
         self.viewport.rebuild(); self.outliner.rebuild()
         mr = self.scene.model_rig()
         self.set_model_mode("object")
         self.set_selection([(self.scene.rigs.index(mr), name)])
         self.status.showMessage("%s: W / E / R move it; F9 / F10 / F11 vertices / edges / faces" % name, 5000)
+        return name
+
+    def create_nurbs(self, kind):
+        """Maya Create > NURBS Primitives: at the origin with Maya's defaults; INPUTS in the Channel Box."""
+        name = self.scene.add_nurbs(kind, size=1.0, t=[0.0, 0.0, 0.0])
+        self._chan_cache = {}
+        self.viewport.rebuild(); self.outliner.rebuild()
+        mr = self.scene.model_rig()
+        self.set_model_mode("object")
+        self.set_selection([(self.scene.rigs.index(mr), name)])
+        self.status.showMessage("%s: W / E / R move it; F9 Control Vertex" % name, 5000)
         return name
 
     def _model_target(self):
@@ -1594,6 +1618,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if name is None:
             self.status.showMessage("Select a polygon model first (Create > Polygon Primitives)", 4000)
             return
+        if self.scene.model(name).get("nurbs") and mode != "vertex":
+            self.status.showMessage("NURBS: F9 shows the Control Vertices (no edges / faces)", 4000)
+            mode = "vertex"
         if self.model_comp is None or self.model_comp.get("name") != name or self.model_mode != mode:
             self.model_comp = {"name": name, "items": set()}
         self.model_mode = mode
@@ -1611,6 +1638,9 @@ class MainWindow(QtWidgets.QMainWindow):
         m = self.scene.model(name) if name else None
         if m is None:
             self.status.showMessage("Select a polygon model (or its faces / edges)", 4000)
+            return
+        if m.get("nurbs"):
+            self.status.showMessage("%s is NURBS: Edit Mesh works on polygons" % name, 4000)
             return
         mesh = pm.PolyMesh.from_dict(m["mesh"])
         items = set((self.model_comp or {}).get("items", set())) if self.model_mode != "object" else set()
@@ -1656,7 +1686,7 @@ class MainWindow(QtWidgets.QMainWindow):
         names = [n for r, n in self.selection if r == ri] or ([self.model_comp["name"]] if self.model_comp else [])
         for n in names:
             m = self.scene.model(n)
-            if m is not None:
+            if m is not None and not m.get("nurbs"):
                 m["smooth"] = int(level) * 2 if level else 0
         self.viewport.update()
 

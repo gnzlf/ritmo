@@ -146,10 +146,89 @@ class Program:
         self.nops += 1
 
 
+def _cb_internal(row, v):
+    return math.radians(v) if row[5] == "angle" else float(v)
+
+
+def apply_reference_edits(data, edits):
+    """Maya reference edits made in toolanim on the rig data, before it compiles:
+    unlock (attributes locked in the rig file), keyable (non-keyable ones made keyable), break (connections into
+    an attribute removed: it keeps the value it had and becomes free). Attributes that end up free and unlocked
+    become channels (animatable) of their control. edits: {"unlock": [cid], "keyable": [cid], "break": [cid]}."""
+    nodes = {n["name"]: n for n in data["nodes"]}
+    todo = {}
+    for kind in ("unlock", "keyable", "break"):
+        for cid in edits.get(kind, ()):
+            node, attr = cid.split(".", 1)
+            todo.setdefault((node, attr), set()).add(kind)
+    broken_plugs = set()
+    for (node, attr), kinds in todo.items():
+        n = nodes.get(node)
+        if n is None:
+            continue
+        for row in n.get("channelBox") or ():
+            if row[0] != attr:
+                continue
+            if "unlock" in kinds:
+                row[3] = False
+            if "keyable" in kinds and row[2] == "nonkeyable":
+                row[2] = "free"
+            if "break" in kinds and row[2] not in ("free", "nonkeyable"):
+                broken_plugs.add((node, norm_plug(row[7]), row[8] if row[8] is not None else -1))
+                row[2] = "free"
+                row[6] = ""
+    if broken_plugs:
+        keep = []
+        for c in data["connections"]:
+            sn, sp, sc, dn, dp, dc = c
+            hit = False
+            for node, plug, comp in broken_plugs:
+                if dn == node and norm_plug(dp) == plug and (dc == comp or dc < 0 or comp < 0):
+                    hit = True
+                    break
+            if not hit:
+                keep.append(c)
+        data["connections"] = keep
+    # free, unlocked rows of edited attributes become channels with the value they have
+    for (node, attr), kinds in todo.items():
+        n = nodes.get(node)
+        if n is None:
+            continue
+        for row in n.get("channelBox") or ():
+            if row[0] != attr or row[3] or row[2] != "free":
+                continue
+            plug, comp = row[7], row[8] if row[8] is not None else -1
+            vals = n.setdefault("values", {})
+            if "break" in kinds and plug in vals and not isinstance(vals[plug], dict):
+                v = _cb_internal(row, row[4])        # Maya: a broken input keeps the value it gave
+                if isinstance(vals[plug], list):
+                    if comp is not None and 0 <= comp < len(vals[plug]):
+                        vals[plug][comp] = v
+                    elif len(vals[plug]) == 1:
+                        vals[plug] = [v]
+                else:
+                    vals[plug] = v
+            if plug not in vals or isinstance(vals[plug], dict):
+                if comp is None or comp < 0:
+                    vals[plug] = [_cb_internal(row, row[4])]
+                else:
+                    comps = {r[8]: _cb_internal(r, r[4]) for r in n["channelBox"] if r[7] == plug and r[8] is not None and r[8] >= 0}
+                    vals[plug] = [comps.get(i, 0.0) for i in range(max(comps) + 1 if comps else 3)]
+            meta = {"plug": plug, "comp": comp, "type": row[5], "nice": row[1], "keyable": True}
+            if row[5] == "enum" and len(row) > 9 and row[9]:
+                meta["enum"] = row[9]
+            n.setdefault("attrs", {}).setdefault(attr, meta)
+            n["attrs"][attr].pop("driven", None)
+    return data
+
+
 class Compiler:
-    def __init__(self, path):
+    def __init__(self, path, edits=None):
         with open(path) as f:
             self.data = json.load(f)
+        self.edits = edits or {}
+        if self.edits:
+            apply_reference_edits(self.data, self.edits)
         base = os.path.dirname(os.path.abspath(path))
         raw = open(os.path.join(base, self.data["geometry"]), "rb").read()
         self.blob = {}

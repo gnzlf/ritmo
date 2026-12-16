@@ -117,6 +117,55 @@ def body():
           s2.model(name)["mesh"] == s.model(name)["mesh"])
     ex = s.export_models()
     check("export for Maya: points / faces / transform", ex[0]["faces"] == s.model(name)["mesh"]["faces"] and "translateX" in ex[0]["static"])
+    components_like_maya()
+
+
+def components_like_maya():
+    """Created like Maya (origin, default size, INPUTS), F9 vertices picked where they are drawn: only the ones
+    you see, and a click over the manipulator selects instead of grabbing it."""
+    s = w.scene; vp = w.viewport; cb = w.channelbox
+    vp.persp.target = np.array([0.0, 0.0, 0.0]); vp.persp.dist = 6.0
+    vp.persp.yaw = 0.6; vp.persp.pitch = -0.45
+    for m in list(s.models):
+        s.delete_model(m["name"])
+    name = w.create_model("cube")
+    m = s.model(name)
+    pts = np.asarray(m["mesh"]["points"], float)
+    check("created at the origin with Maya's size", m["t"] == [0.0, 0.0, 0.0] and np.allclose(np.ptp(pts, axis=0), 1.0))
+    cb.rows = []; cb.refresh()
+    labels = [cb.item(i, 0).text() for i in range(cb.rowCount())]
+    check("Channel Box INPUTS: polyCube1", "INPUTS" in labels and "polyCube1" in labels and "Subdivisions Width" in labels)
+    row = labels.index("Subdivisions Width")
+    cb.item(row, 1).setText("2"); app.processEvents()
+    check("editing an INPUT rebuilds the cube", len(s.model(name)["mesh"]["faces"]) == 10, str(len(s.model(name)["mesh"]["faces"])))
+    s.undo()
+    check("undo the INPUT", len(s.model(name)["mesh"]["faces"]) == 6)
+    w.set_selection([(s.rigs.index(s.model_rig()), name)])
+    w.set_model_mode("vertex"); vp.snaps = s.snapshot(s.frame); vp.repaint(); app.processEvents()
+    _m, W, T, _O = vp.model_tools._world_tris(s.model(name))
+    sp, ok = vp.project(W)
+    vis = vp.model_tools._visible_points(W, T)
+    check("some cube corners are hidden behind it", 0 < int((~vis).sum()) < 8, str(int((~vis).sum())))
+    for tool in ("select", "translate", "rotate", "scale"):
+        w.set_tool(tool); app.processEvents()
+        got = []
+        for k in range(len(W)):
+            click(vp, *sp[k])
+            got.append(sorted(w.model_comp["items"]))
+        want = [[k] if vis[k] else [] for k in range(len(W))]
+        check("%s tool: a click selects the vertex under it" % tool, got == want, str(got))
+    w.set_tool("translate")
+    click(vp, *sp[int(np.nonzero(vis)[0][0])])
+    w.model_comp["items"] = {int(np.nonzero(vis)[0][0])}
+    gf = vp.gizmo_frame(); cs = vp.project(gf[0][None])[0][0]
+    p0 = np.asarray(s.model(name)["mesh"]["points"], float).copy()
+    vp.mousePressEvent(QtGui.QMouseEvent(QtCore.QEvent.MouseButtonPress, P(*cs), P(*cs), QtCore.Qt.LeftButton, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier))
+    for dx in (5, 15, 30):
+        vp.mouseMoveEvent(QtGui.QMouseEvent(QtCore.QEvent.MouseMove, P(cs[0] + dx, cs[1]), P(cs[0] + dx, cs[1]), QtCore.Qt.NoButton, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier))
+    vp.mouseReleaseEvent(QtGui.QMouseEvent(QtCore.QEvent.MouseButtonRelease, P(cs[0] + 30, cs[1]), P(cs[0] + 30, cs[1]), QtCore.Qt.LeftButton, QtCore.Qt.NoButton, QtCore.Qt.NoModifier))
+    moved = np.abs(np.asarray(s.model(name)["mesh"]["points"], float) - p0).max()
+    check("dragging the manipulator still moves the vertex", moved > 1e-3, "%.3f" % moved)
+    w.set_model_mode("object")
 
 
 QtCore.QTimer.singleShot(300, run)

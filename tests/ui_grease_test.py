@@ -31,6 +31,8 @@ def run():
     vp = w.viewport
     ta.grease_tool(True)
     check("pencil tool on", vp.tool == "pencil" and w.grease_panel.tool_b.isChecked())
+    check("new strokes are 3D by default (Blender)", ta.grease_placement() == ("origin", "view"))
+    ta.grease_placement("view")                      # 2D notes on the camera's film for the checks below
     ta.set_frame(5)
     stroke(vp, [(300 + i * 10, 300 + (i % 3) * 8) for i in range(20)])
     check("stroke drawn on frame 5", ta.grease_frames() == [5])
@@ -87,6 +89,30 @@ def run():
     wd2, _, _ = grease.stroke_widths(st2)
     check("taper thins the ends", wd2[0] < 0.5 * wd2[len(wd2) // 2] and wd2[-1] < 0.5 * wd2[len(wd2) // 2])
     vp.repaint(); app.processEvents(); vp.grabFramebuffer().save(os.path.join(OUT, "grease_pressure.png"))
+    # 3D strokes (Blender Grease Pencil object): in the world, seen from every view, thinner farther away
+    ta.grease_placement("origin", "top"); g["taper"] = 0.0
+    ta.set_frame(20)
+    W, H = vp.width(), vp.height()
+    stroke(vp, [(W * 0.3 + i * W * 0.02, H * 0.8) for i in range(20)])
+    s3 = grease.layer(w.scene)["frames"][20][0]
+    P = np.asarray(s3["pts"])
+    check("3D stroke in world space on the Top plane", grease.is3d(s3) and P.shape[1] == 3 and float(np.abs(P[:, 1]).max()) < 1e-6)
+    pp, ok = grease.panel_pts(vp, s3)
+    check("3D stroke projects back under the pen", ok.all() and float(np.abs(pp[0] - [W * 0.3, H * 0.8]).max()) < 0.6)
+    tris = grease.ribbon(vp, s3)
+    check("3D stroke drawn as a ribbon in GL", len(tris) > 0 and len(tris) % 3 == 0)
+    k0 = grease.ppu(vp, P[:1])[0]
+    vp.persp.dist *= 2.0
+    k1 = grease.ppu(vp, P[:1])[0]
+    check("thinner farther away", k1 < 0.75 * k0, "%.2f -> %.2f px/unit" % (k0, k1))
+    vp.persp.dist /= 2.0
+    vp.persp.yaw += 0.8
+    pp2, _ = grease.panel_pts(vp, s3)
+    check("seen from another angle (world points kept)", np.allclose(np.asarray(s3["pts"]), P) and float(np.abs(pp2 - pp).max()) > 5)
+    vp.repaint(); app.processEvents(); vp.grabFramebuffer().save(os.path.join(OUT, "grease_3d.png"))
+    ex = grease.export_data(w.scene)
+    e3 = [e for L in ex["layers"] for e in L["frames"]["20"]][0]
+    check("3D strokes exported in world units", e3.get("space") == "3d" and len(e3["pts"][0]) == 3 and e3["width"] > 0)
     ta.grease_tool(False)
     print("ALL OK" if not fails else "FAILED %s" % fails)
     app.exit(0)

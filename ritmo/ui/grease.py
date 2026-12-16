@@ -17,8 +17,11 @@ Like Blender's Grease Pencil:
   Insert Blank Keyframe, Duplicate Active Keyframe, Delete Keyframe, Interpolate Sequence (in-betweens made from
   the previous and next drawings, stroke by stroke).
 * Onion skin: Keyframes or Frames mode, colours before / after, fade.
-* Strokes live on the camera's film plane (millimetres): they stay on the framing when the panel is resized or the
-  gates / overscan / 2D pan-zoom change, and each camera keeps its own drawings.
+* Strokes live in 3D, like Blender's Grease Pencil objects: Stroke Placement Origin, 3D Cursor (the orbit pivot) or
+  Surface (on the meshes under the pen), on a Drawing Plane (View, Front X-Y, Side Y-Z, Top X-Z). They are seen from
+  every camera, hidden by the geometry in front of them (a layer can be In Front), and get thinner with distance.
+  Placement View keeps the old 2D annotation: strokes on the camera's film plane (millimetres) that stay on the
+  framing, each camera with its own drawings.
 * Export to Maya (File > Export Animation / Export to Maya scene): every stroke becomes a Paint Effects stroke on
   a curve that rides with its camera on the film plane, fills become polygons, each drawing is shown from its
   frame until the next one (ritmo_maya.import_grease).
@@ -27,8 +30,9 @@ Data: scene.grease = {"layers": [{"name", "color", "visible", "lock", "onion", "
 "active", "materials": [{"name", "stroke": rgba | None, "fill": rgba, "show_stroke", "show_fill"}], "mat",
 "onion": {"on", "mode", "before", "after", "opacity", "before_color", "after_color"}, "mode", "erase_mode",
 "eraser", "additive", "width", "brush", "stabilizer", "taper", "pressure", "fill_gap", "playblast"};
-stroke = {"cam", "pts": [[x, y] mm], "p": [pressure], "color", "width", "brush", "taper", "mat", "cyclic",
-"fill": rgba (fill shapes), "show_stroke"}.
+stroke = {"space": "3d", "pts": [[x, y, z] world], "ppu": pixels per unit when drawn (for the thickness),
+"p": [pressure], "color", "width", "brush", "taper", "mat", "cyclic", "fill": rgba (fill shapes), "show_stroke"};
+a View (2D) stroke has "cam" and "pts": [[x, y] mm on the film plane] instead.
 """
 import copy
 import math
@@ -37,6 +41,8 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 MODES = ("draw", "erase", "fill", "edit")
+PLACEMENTS = ("origin", "cursor", "surface", "view")
+PLANES = ("view", "front", "side", "top")
 ERASE_MODES = ("point", "soft", "stroke")
 
 DEFAULT_MATERIALS = [
@@ -58,7 +64,8 @@ def data(scene):
                             "active": 0, "onion": {"before": 1, "after": 1, "opacity": 0.35, "on": True},
                             "additive": False, "width": 3.0, "playblast": True}
     for k, v in (("brush", "pen"), ("stabilizer", 0.45), ("taper", 0.35), ("pressure", True), ("mode", "draw"),
-                 ("erase_mode", "point"), ("eraser", 14.0), ("mat", 0), ("fill_gap", 3.0)):
+                 ("erase_mode", "point"), ("eraser", 14.0), ("mat", 0), ("fill_gap", 3.0), ("placement", "origin"),
+                 ("plane", "view")):
         g.setdefault(k, v)
     if not g.get("materials"):
         g["materials"] = copy.deepcopy(DEFAULT_MATERIALS)
@@ -67,7 +74,7 @@ def data(scene):
                  ("before_color", [0.95, 0.3, 0.3]), ("after_color", [0.3, 0.85, 0.4])):
         on.setdefault(k, v)
     for lay in g["layers"]:
-        for k, v in (("visible", True), ("lock", False), ("onion", True), ("opacity", 1.0)):
+        for k, v in (("visible", True), ("lock", False), ("onion", True), ("opacity", 1.0), ("in_front", False)):
             lay.setdefault(k, v)
     return g
 
@@ -150,6 +157,138 @@ def film_to_camera(pts, focal_mm, depth, camera_scale=1.0):
     return np.c_[p[:, 0] / f * depth, p[:, 1] / f * depth, np.full(len(p), -float(depth))]
 
 
+# ----------------------------------------------------------------------------- 3D
+def is3d(s):
+    return s.get("space") == "3d"
+
+
+def visible_in(s, cam):
+    """3D strokes show in every camera; View (2D) strokes only in the camera they were drawn in."""
+    return is3d(s) or s.get("cam", cam) == cam
+
+
+def _axes(vp):
+    W = np.asarray(vp.cam.world(), float).copy()
+    R = W[:3, :3]
+    R = R / np.maximum(np.linalg.norm(R, axis=1, keepdims=True), 1e-12)
+    return R[0], R[1], R[2], W[3, :3]                # right, up, back, eye
+
+
+def unproject(vp, xs, ys, zs, VP=None):
+    """Panel pixels + NDC depth (-1 near .. 1 far) -> world points."""
+    VP = vp.view_proj() if VP is None else VP
+    W, H = max(1, vp.width()), max(1, vp.height())
+    xs, ys, zs = (np.atleast_1d(np.asarray(a, float)) for a in (xs, ys, zs))
+    h = np.c_[xs / W * 2 - 1, 1 - ys / H * 2, zs, np.ones(len(xs))] @ np.linalg.inv(VP)
+    return h[:, :3] / np.where(np.abs(h[:, 3:4]) < 1e-12, 1e-12, h[:, 3:4])
+
+
+def _ray(vp, x, y, VP=None):
+    a, b = unproject(vp, [x, x], [y, y], [-1.0, 1.0], VP)
+    d = b - a
+    return a, d / max(float(np.linalg.norm(d)), 1e-12)
+
+
+def ndc_z(vp, P, VP=None):
+    VP = vp.view_proj() if VP is None else VP
+    P = np.asarray(P, float).reshape(-1, 3)
+    h = np.c_[P, np.ones(len(P))] @ VP
+    return h[:, 2] / np.where(np.abs(h[:, 3]) < 1e-12, 1e-12, h[:, 3])
+
+
+def ppu(vp, P, VP=None):
+    """Pixels per world unit at world points P (for the thickness of 3D strokes: Blender's thinner far away)."""
+    P = np.asarray(P, float).reshape(-1, 3)
+    right, _up, _back, eye = _axes(vp)
+    k = 0.01 * np.maximum(np.linalg.norm(P - eye, axis=1), 1e-3)
+    a, _ = vp.project(P, VP)
+    b, _ = vp.project(P + right * k[:, None], VP)
+    return np.maximum(np.linalg.norm(b - a, axis=1) / k, 1e-9)
+
+
+def panel_pts(vp, s, VP=None):
+    """(panel pixels, in front of the camera) of a stroke's points."""
+    if is3d(s):
+        pp, ok = vp.project(np.asarray(s["pts"], float).reshape(-1, 3), VP)
+        return pp, ok
+    pp = to_panel(vp, s["pts"])
+    return pp, np.ones(len(pp), bool)
+
+
+def _interp_pts(P, par):
+    """Points along a polyline at fractional indices `par`."""
+    P = np.asarray(P, float)
+    par = np.asarray(par, float)
+    i = np.clip(np.floor(par).astype(int), 0, len(P) - 1)
+    j = np.clip(i + 1, 0, len(P) - 1)
+    t = (par - i)[:, None]
+    return P[i] * (1 - t) + P[j] * t
+
+
+def _plane_normal(vp, plane):
+    """Maya is Y-up: Front = the X-Y plane, Side = Y-Z, Top = X-Z; View faces the camera."""
+    if plane == "front":
+        return np.array([0.0, 0.0, 1.0])
+    if plane == "side":
+        return np.array([1.0, 0.0, 0.0])
+    if plane == "top":
+        return np.array([0.0, 1.0, 0.0])
+    return _axes(vp)[2]
+
+
+def place_context(vp, g, x=None, y=None):
+    """Where the points of a new stroke go (Blender's Stroke Placement + Drawing Plane)."""
+    VP = vp.view_proj()
+    mode = g.get("placement", "origin")
+    o = np.zeros(3)
+    if mode == "cursor":
+        o = np.asarray(getattr(getattr(vp, "persp", None), "target", np.zeros(3)), float).copy()
+    ctx = {"VP": VP, "o": o, "n": _plane_normal(vp, g.get("plane", "view")), "depth": None}
+    if mode == "surface":
+        try:
+            ctx["depth"] = vp.mesh_depth()
+        except Exception:
+            ctx["depth"] = None
+        if x is not None:
+            hit = _surface(vp, ctx, x, y)
+            if hit is not None:
+                ctx["o"] = hit
+    return ctx
+
+
+def _surface(vp, ctx, x, y):
+    d = ctx.get("depth")
+    if d is None:
+        return None
+    H, W = d.shape
+    ix = int(min(max(x * W / max(1, vp.width()), 0), W - 1))
+    iy = int(min(max(y * H / max(1, vp.height()), 0), H - 1))
+    z = float(d[iy, ix])
+    if z >= 0.99999:
+        return None
+    P = unproject(vp, [x], [y], [2 * z - 1], ctx["VP"])[0]
+    o, dv = _ray(vp, x, y, ctx["VP"])
+    return P - dv * 0.002 * float(np.linalg.norm(P - o))        # a hair in front, so the mesh does not cut it
+
+
+def place(vp, ctx, x, y):
+    """World point for panel (x, y): on the surface under it (Surface), else on the drawing plane."""
+    hit = _surface(vp, ctx, x, y)
+    if hit is not None:
+        ctx["o"] = hit                                   # gaps between surfaces stay at the last depth
+        return hit
+    o, dv = _ray(vp, x, y, ctx["VP"])
+    n = ctx["n"]
+    den = float(dv @ n)
+    if abs(den) < 1e-6:                                  # plane seen edge-on: the view plane through the point
+        n = _axes(vp)[2]
+        den = float(dv @ n)
+    t = float((ctx["o"] - o) @ n) / den
+    if t <= 0:
+        t = float(np.linalg.norm(ctx["o"] - o))
+    return o + dv * t
+
+
 # ----------------------------------------------------------------------------- style
 def _material(g, s):
     m, mats = s.get("mat"), g.get("materials") or []
@@ -205,7 +344,7 @@ def draw(vp, painter):
             _draw_strokes(vp, painter, lay["frames"].get(k, []), cam, None, lop, g, lay, sel)
     st = getattr(vp, "_gp_stroke", None)
     if st is not None and st.get("pts"):
-        _draw_strokes(vp, painter, [st], cam, None, 1.0, g, layer(scene))
+        _draw_strokes(vp, painter, [st], cam, None, 1.0, g, layer(scene), live=True)
     box = getattr(vp, "_gp_box", None)
     if box is not None:
         painter.setPen(QtGui.QPen(QtGui.QColor(240, 240, 240), 1, QtCore.Qt.DashLine)); painter.setBrush(QtCore.Qt.NoBrush)
@@ -286,16 +425,26 @@ def _stroke_path(pp, r, cyclic=False):
     return path
 
 
-def _draw_strokes(vp, painter, strokes, cam, tint, alpha, g=None, lay=None, sel=()):
+def _draw_strokes(vp, painter, strokes, cam, tint, alpha, g=None, lay=None, sel=(), live=False):
+    """2D strokes (and the stroke being drawn) with QPainter; 3D strokes are drawn in GL (draw_gl), here only
+    their selection."""
     painter.setPen(QtCore.Qt.NoPen)
     for s in strokes:
-        if s.get("cam", cam) != cam or len(s["pts"]) < 1:
+        if not visible_in(s, cam) or len(s["pts"]) < 1:
+            continue
+        if is3d(s) and not live:
+            if id(s) in sel:
+                pp, ok = panel_pts(vp, s)
+                _draw_sel(painter, pp[ok])
             continue
         col, fill = stroke_style(g, s, lay)
         if tint is not None:
             col = list(tint[:3]) + [1.0] if col is not None else None
             fill = list(tint[:3]) + [0.5] if fill is not None else None
-        pp = to_panel(vp, s["pts"])
+        pp, ok = panel_pts(vp, s)
+        pp = pp[ok]
+        if not len(pp):
+            continue
         if fill is not None and len(pp) > 2:
             painter.setBrush(QtGui.QColor.fromRgbF(fill[0], fill[1], fill[2], max(0.0, min(1.0, alpha * fill[3]))))
             painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(*v) for v in pp]))
@@ -305,13 +454,196 @@ def _draw_strokes(vp, painter, strokes, cam, tint, alpha, g=None, lay=None, sel=
             painter.setBrush(QtGui.QColor.fromRgbF(col[0], col[1], col[2], max(0.0, min(1.0, a))))
             painter.drawPath(_stroke_path(pp, np.maximum(w * 0.5, 0.35), s.get("cyclic", False)))
         if id(s) in sel:
-            painter.setBrush(QtGui.QColor(255, 160, 40))
-            for x, y in pp:
-                painter.drawRect(QtCore.QRectF(x - 2, y - 2, 4, 4))
-            painter.setPen(QtGui.QPen(QtGui.QColor(255, 160, 40), 1))
-            painter.setBrush(QtCore.Qt.NoBrush)
-            painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(*v) for v in pp]))
-            painter.setPen(QtCore.Qt.NoPen)
+            _draw_sel(painter, pp)
+
+
+def _draw_sel(painter, pp):
+    painter.setBrush(QtGui.QColor(255, 160, 40))
+    painter.setPen(QtCore.Qt.NoPen)
+    for x, y in pp:
+        painter.drawRect(QtCore.QRectF(x - 2, y - 2, 4, 4))
+    painter.setPen(QtGui.QPen(QtGui.QColor(255, 160, 40), 1))
+    painter.setBrush(QtCore.Qt.NoBrush)
+    painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(*v) for v in pp]))
+    painter.setPen(QtCore.Qt.NoPen)
+
+
+# ----------------------------------------------------------------------------- 3D strokes in GL
+_TRIS = {}
+
+
+def draw_gl(vp, VP):
+    """3D strokes and fills as camera-facing ribbons in the scene, depth-tested against the geometry (a layer with
+    In Front draws over it). Called by the viewport after the meshes."""
+    import OpenGL.GL as gl
+    scene = vp.app.scene
+    g = getattr(scene, "grease", None)
+    if not g or not g.get("layers"):
+        return
+    if getattr(vp, "hide_overlay", False) and not g.get("playblast", True):
+        return
+    f = int(round(scene.frame))
+    on = g.get("onion", {})
+    items = []                                            # (stroke, stroke rgba, fill rgba, in front)
+    for lay in g["layers"]:
+        if not lay.get("visible", True):
+            continue
+        lop = float(lay.get("opacity", 1.0))
+        front = bool(lay.get("in_front", False))
+        if on.get("on", True) and lay.get("onion", True) and not getattr(vp, "hide_overlay", False):
+            prev, nxt = neighbour_keys(lay, f, int(on.get("before", 1)), int(on.get("after", 1)), on.get("mode", "keyframes"))
+            op = float(on.get("opacity", 0.35)) * lop
+            for keys, tint in ((prev, on.get("before_color", (0.95, 0.3, 0.3))), (nxt, on.get("after_color", (0.3, 0.85, 0.4)))):
+                for n, k in enumerate(reversed(keys) if keys is prev else keys):
+                    a = op * (1.0 - n / (len(keys) + 0.5))
+                    for s in lay["frames"].get(k, []):
+                        if is3d(s):
+                            col, fill = stroke_style(g, s, lay)
+                            items.append((s, list(tint[:3]) + [a] if col is not None else None,
+                                          list(tint[:3]) + [a * 0.5] if fill is not None else None, front))
+        k = held_key(lay, f)
+        for s in (lay["frames"].get(k, []) if k is not None else []):
+            if is3d(s):
+                col, fill = stroke_style(g, s, lay)
+                if col is not None:
+                    _w, pr, ko = stroke_widths(s)
+                    col = col[:3] + [lop * col[3] * (1.0 - ko + ko * float(np.clip(pr.mean(), 0.05, 1.0)))]
+                if fill is not None:
+                    fill = fill[:3] + [lop * fill[3]]
+                items.append((s, col, fill, front))
+    if not items:
+        return
+    gl.glUseProgram(vp.line_prog)
+    vp._set_mat(vp.line_prog, "viewProj", VP)
+    blend = gl.glIsEnabled(gl.GL_BLEND)
+    gl.glEnable(gl.GL_BLEND)
+    gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+    gl.glDepthMask(gl.GL_FALSE)
+    gl.glDisable(gl.GL_CULL_FACE)
+    axes = _axes(vp)
+    for s, col, fill, front in items:
+        if front:
+            gl.glDisable(gl.GL_DEPTH_TEST)
+        else:
+            gl.glEnable(gl.GL_DEPTH_TEST)
+        if fill is not None and len(s["pts"]) > 2:
+            tris = _fill_tris(s)
+            if len(tris):
+                vp._draw_dyn(tris, gl.GL_TRIANGLES, tuple(fill))
+        if col is not None:
+            tris = ribbon(vp, s, VP, axes)
+            if len(tris):
+                vp._draw_dyn(tris, gl.GL_TRIANGLES, tuple(col))
+    gl.glDepthMask(gl.GL_TRUE)
+    gl.glEnable(gl.GL_DEPTH_TEST)
+    if not blend:
+        gl.glDisable(gl.GL_BLEND)
+
+
+def ribbon(vp, s, VP=None, axes=None):
+    """Triangles (world) of a 3D stroke: a band facing the camera, as wide in pixels as the brush made it at the
+    distance it was drawn (wider closer, thinner farther), round ends."""
+    VP = vp.view_proj() if VP is None else VP
+    right, up, _back, _eye = axes or _axes(vp)
+    P = np.asarray(s["pts"], float).reshape(-1, 3)
+    w, _pr, _ko = stroke_widths(s, len(P))
+    cyc = bool(s.get("cyclic")) and len(P) > 2
+    if cyc:
+        P = np.vstack([P, P[:1]]); w = np.r_[w, w[:1]]
+    pp, ok = vp.project(P, VP)
+    if not ok.all():
+        P, w, pp = P[ok], w[ok], pp[ok]
+    if not len(P):
+        return np.zeros((0, 3))
+    k = ppu(vp, P, VP)
+    ref = float(s.get("ppu") or np.median(k))
+    r = np.clip(w * 0.5 * k / ref, 0.35, 600.0) / k        # world radius at each point
+    if len(P) == 1:
+        return _disc(P[0], r[0], right, up, 0.0, 2 * math.pi)
+    d = np.diff(pp, axis=0)
+    ln = np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-9)
+    nrm = np.c_[-d[:, 1], d[:, 0]] / ln                     # pixel normals of the segments
+    pn = np.vstack([nrm[:1], nrm[:-1] + nrm[1:], nrm[-1:]])
+    if cyc:
+        pn[0] = pn[-1] = nrm[0] + nrm[-1]
+    pn /= np.maximum(np.linalg.norm(pn, axis=1, keepdims=True), 1e-9)
+    off = (right[None, :] * pn[:, :1] - up[None, :] * pn[:, 1:2]) * r[:, None]   # panel y runs down
+    A, B = P + off, P - off
+    tri = np.empty((len(P) - 1, 6, 3))
+    tri[:, 0], tri[:, 1], tri[:, 2] = A[:-1], B[:-1], A[1:]
+    tri[:, 3], tri[:, 4], tri[:, 5] = B[:-1], B[1:], A[1:]
+    out = [tri.reshape(-1, 3)]
+    if not cyc:                                             # round caps outside the ends
+        for i, t in ((0, -d[0]), (len(P) - 1, d[-1])):
+            a0 = math.atan2(-t[1], t[0])                    # outward direction in world right / up terms
+            out.append(_disc(P[i], r[i], right, up, a0 - math.pi / 2, a0 + math.pi / 2))
+    return np.vstack(out)
+
+
+def _disc(c, r, right, up, a0, a1, n=8):
+    t = np.linspace(a0, a1, n + 1)
+    rim = c + (np.cos(t)[:, None] * right + np.sin(t)[:, None] * up) * r
+    tri = np.empty((n, 3, 3))
+    tri[:, 0] = c; tri[:, 1] = rim[:-1]; tri[:, 2] = rim[1:]
+    return tri.reshape(-1, 3)
+
+
+def _fill_tris(s):
+    """Triangles of a 3D fill (ear clipping on its best-fit plane), cached until the stroke changes."""
+    P = np.asarray(s["pts"], float).reshape(-1, 3)
+    key = (len(P), tuple(np.round(P[0], 5)), tuple(np.round(P[-1], 5)), tuple(np.round(P.mean(0), 5)))
+    hit = _TRIS.get(id(s))
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    c = P.mean(0)
+    _u, _sv, vt = np.linalg.svd(P - c, full_matrices=False)
+    P2 = (P - c) @ vt[:2].T
+    idx = earclip(P2)
+    tris = P[np.asarray(idx, int).reshape(-1)] if idx else np.zeros((0, 3))
+    if len(_TRIS) > 4000:
+        _TRIS.clear()
+    _TRIS[id(s)] = (key, tris)
+    return tris
+
+
+def earclip(P2):
+    """Triangles (index triples) of a simple polygon."""
+    P2 = np.asarray(P2, float)
+    n = len(P2)
+    if n < 3:
+        return []
+    idx = list(range(n))
+    area = 0.5 * float(np.sum(P2[:, 0] * np.roll(P2[:, 1], -1) - np.roll(P2[:, 0], -1) * P2[:, 1]))
+    if area < 0:
+        idx.reverse()
+    tris = []
+    guard = 0
+    while len(idx) > 3 and guard < 4 * n:
+        guard += 1
+        m = len(idx)
+        found = False
+        for k in range(m):
+            i0, i1, i2 = idx[k - 1], idx[k], idx[(k + 1) % m]
+            a, b, c = P2[i0], P2[i1], P2[i2]
+            if (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) <= 1e-12:
+                continue
+            others = np.asarray([j for j in idx if j not in (i0, i1, i2)], int)
+            if len(others):
+                q = P2[others]
+                d1 = (b[0] - a[0]) * (q[:, 1] - a[1]) - (b[1] - a[1]) * (q[:, 0] - a[0])
+                d2 = (c[0] - b[0]) * (q[:, 1] - b[1]) - (c[1] - b[1]) * (q[:, 0] - b[0])
+                d3 = (a[0] - c[0]) * (q[:, 1] - c[1]) - (a[1] - c[1]) * (q[:, 0] - c[0])
+                if ((d1 >= 0) & (d2 >= 0) & (d3 >= 0)).any():
+                    continue
+            tris.append((i0, i1, i2))
+            idx.pop(k)
+            found = True
+            break
+        if not found:                                       # self-intersecting outline: fan the rest
+            break
+    for k in range(1, len(idx) - 1):
+        tris.append((idx[0], idx[k], idx[k + 1]))
+    return tris
 
 
 # ----------------------------------------------------------------------------- input helpers
@@ -339,15 +671,15 @@ def _finish(st):
     pr = np.asarray(st.get("p") or [1.0] * len(P), float)
     if st.get("_stab", 0.0) > 0 and len(P) > 3:
         for _ in range(2):
-            Q = np.empty((2 * (len(P) - 1), 2)); R = np.empty(2 * (len(P) - 1))
+            Q = np.empty((2 * (len(P) - 1), P.shape[1])); R = np.empty(2 * (len(P) - 1))
             Q[0::2] = 0.75 * P[:-1] + 0.25 * P[1:]; Q[1::2] = 0.25 * P[:-1] + 0.75 * P[1:]
             R[0::2] = 0.75 * pr[:-1] + 0.25 * pr[1:]; R[1::2] = 0.25 * pr[:-1] + 0.75 * pr[1:]
             P = np.vstack([P[:1], Q, P[-1:]]); pr = np.r_[pr[:1], R, pr[-1:]]
     if st.get("brush") == "ink rough" and len(P) > 2:        # a hand-inked edge: a little seeded wobble
         rng = np.random.RandomState(len(P))
         d = np.linalg.norm(np.diff(P, axis=0), axis=1).mean() if len(P) > 1 else 0.0
-        P[1:-1] += rng.normal(0.0, d * 0.25, (len(P) - 2, 2))
-    st["pts"] = np.round(P, 4).tolist()
+        P[1:-1] += rng.normal(0.0, d * 0.25, (len(P) - 2, P.shape[1]))
+    st["pts"] = np.round(P, 5 if P.shape[1] == 3 else 4).tolist()
     st["p"] = np.round(pr, 3).tolist()
 
 
@@ -424,11 +756,20 @@ def press(vp, e):
         pr0 = _pressure(vp, e, g)
         mats = g.get("materials") or []
         mi = int(g.get("mat", 0)) if 0 <= int(g.get("mat", 0)) < len(mats) else None
-        vp._gp_stroke = {"cam": vp.cam.name, "pts": [to_film(vp, p.x(), p.y())], "p": [pr0],
-                         "color": list(lay.get("color", [1, 0.55, 0.1])), "width": float(g.get("width", 3.0)),
-                         "brush": g.get("brush", "pen"), "taper": float(g.get("taper", 0.35)), "mat": mi,
-                         "line": bool(e.modifiers() & QtCore.Qt.ShiftModifier), "_frame": f,
-                         "_raw": (p.x(), p.y()), "_sm": (p.x(), p.y()), "_stab": float(g.get("stabilizer", 0.45))}
+        st = {"pts": [], "p": [pr0],
+              "color": list(lay.get("color", [1, 0.55, 0.1])), "width": float(g.get("width", 3.0)),
+              "brush": g.get("brush", "pen"), "taper": float(g.get("taper", 0.35)), "mat": mi,
+              "line": bool(e.modifiers() & QtCore.Qt.ShiftModifier), "_frame": f, "_last": (p.x(), p.y()),
+              "_raw": (p.x(), p.y()), "_sm": (p.x(), p.y()), "_stab": float(g.get("stabilizer", 0.45))}
+        if g.get("placement", "origin") == "view":
+            st["cam"] = vp.cam.name
+        else:                                                      # a 3D stroke (Blender Grease Pencil object)
+            st["space"] = "3d"
+            st["_ctx"] = place_context(vp, g, p.x(), p.y())
+        st["pts"] = [_to_space(vp, st, p.x(), p.y())]
+        if is3d(st):
+            st["ppu"] = round(float(ppu(vp, [st["pts"][0]], st["_ctx"]["VP"])[0]), 6)
+        vp._gp_stroke = st
     vp.update()
     return True
 
@@ -461,7 +802,7 @@ def move(vp, e):
         g = data(vp.app.scene)
         pr = _pressure(vp, e, g)
         if st["line"]:
-            st["pts"] = [st["pts"][0], to_film(vp, p.x(), p.y())]
+            st["pts"] = [st["pts"][0], _to_space(vp, st, p.x(), p.y())]
             st["p"] = [st["p"][0], pr]
         else:
             # StreamLine: the pen point follows the hand with a lag, which takes out the jitter
@@ -469,10 +810,11 @@ def move(vp, e):
             sx, sy = st["_sm"]
             sx += (p.x() - sx) * k; sy += (p.y() - sy) * k
             st["_sm"] = (sx, sy)
-            last = to_panel(vp, [st["pts"][-1]])[0]
+            last = st["_last"]
             if math.hypot(last[0] - sx, last[1] - sy) >= 1.2:
-                st["pts"].append(to_film(vp, sx, sy))
+                st["pts"].append(_to_space(vp, st, sx, sy))
                 st["p"].append(pr)
+                st["_last"] = (sx, sy)
         st["_raw"] = (p.x(), p.y())
     vp.update()
     return True
@@ -491,13 +833,12 @@ def release(vp, e):
         lay = layer(vp.app.scene)
         f = st.pop("_frame")
         if not st.pop("line", False):
-            sx, sy = st["_sm"]                       # catch up with the hand at the end of the stroke
-            last = to_panel(vp, [st["pts"][-1]])[0]
+            last = st["_last"]                       # catch up with the hand at the end of the stroke
             raw = st["_raw"]
             if math.hypot(last[0] - raw[0], last[1] - raw[1]) >= 1.2:
-                st["pts"].append(to_film(vp, *raw)); st["p"].append(st["p"][-1])
+                st["pts"].append(_to_space(vp, st, *raw)); st["p"].append(st["p"][-1])
             _finish(st)
-        for k in ("_raw", "_sm", "_stab"):
+        for k in ("_raw", "_sm", "_stab", "_last", "_ctx"):
             st.pop(k, None)
         if st.get("mat") is None:
             st.pop("mat", None)
@@ -508,6 +849,13 @@ def release(vp, e):
     if hasattr(vp.app, "timeline"):
         vp.app.timeline.update()
     return True
+
+
+def _to_space(vp, st, x, y):
+    """A panel point of the stroke being drawn: film-plane mm (View) or a world point (3D placement)."""
+    if is3d(st):
+        return [round(float(v), 5) for v in place(vp, st["_ctx"], x, y)]
+    return to_film(vp, x, y)
 
 
 # ----------------------------------------------------------------------------- erase
@@ -533,16 +881,20 @@ def erase(vp, strokes, p, radius, mode="point"):
     cam = vp.cam.name
     q = np.array([p.x(), p.y()])
     out = []
+    VP = vp.view_proj()
     for s in strokes:
-        if s.get("cam", cam) != cam:
+        if not visible_in(s, cam):
             out.append(s); continue
-        pp = to_panel(vp, s["pts"])
+        pp, ok = panel_pts(vp, s, VP)
+        pp = np.where(ok[:, None], pp, 1e9)                  # points behind the camera are never under the cursor
         if _dist(pp, q) >= radius:
             out.append(s); continue
         if mode == "stroke" or len(pp) < 2 or (s.get("fill") is not None and not s.get("show_stroke", True)):
             continue
         cyc = bool(s.get("cyclic")) and len(pp) > 2
         src = np.vstack([pp, pp[:1]]) if cyc else pp
+        S = np.asarray(s["pts"], float)
+        S = np.vstack([S, S[:1]]) if cyc else S
         pr0 = np.asarray(s.get("p") or [1.0] * len(pp), float)
         if cyc:
             pr0 = np.r_[pr0, pr0[:1]]
@@ -557,7 +909,7 @@ def erase(vp, strokes, p, radius, mode="point"):
             keep = d >= radius
         if keep.all() and mode == "soft":
             ns = dict(s)
-            ns["pts"] = np.round(to_film_arr(vp, rp[:-1] if cyc else rp), 4).tolist()
+            ns["pts"] = np.round(_interp_pts(S, par[:-1] if cyc else par), 5).tolist()
             ns["p"] = np.round(prs[:-1] if cyc else prs, 3).tolist()
             out.append(ns); continue
         runs, cur = [], []
@@ -575,7 +927,7 @@ def erase(vp, strokes, p, radius, mode="point"):
             if len(r) < 2:
                 continue
             ns = {k: v for k, v in s.items() if k not in ("pts", "p", "cyclic")}
-            ns["pts"] = np.round(to_film_arr(vp, rp[r]), 4).tolist()
+            ns["pts"] = np.round(_interp_pts(S, par[r]), 5).tolist()
             ns["p"] = np.round(prs[r], 3).tolist()
             out.append(ns)
     strokes[:] = out
@@ -606,10 +958,15 @@ def fill_at(vp, x, y):
             continue
         k = held_key(L, f)
         for s in (L["frames"].get(k, []) if k is not None else []):
-            if s.get("cam", cam) != cam or len(s["pts"]) < 2 or not s.get("show_stroke", True):
+            if not visible_in(s, cam) or len(s["pts"]) < 2 or not s.get("show_stroke", True):
                 continue
-            pp = to_panel(vp, s["pts"])
+            pp, ok = panel_pts(vp, s)
+            if not ok.all():
+                continue
             w, _pr, _ko = stroke_widths(s, len(pp))
+            if is3d(s):
+                k_ = ppu(vp, s["pts"])
+                w = w * k_ / float(s.get("ppu") or np.median(k_))
             pt.drawPath(_stroke_path(pp, np.maximum(w * 0.5, 1.0), s.get("cyclic", False)))
     pt.end()
     bpl = img.bytesPerLine()
@@ -636,7 +993,17 @@ def fill_at(vp, x, y):
     m_ = mats[mi] if mi is not None else None
     fcol = (m_.get("fill") if m_ and m_.get("show_fill") else
             ((m_.get("stroke") or list(lay.get("color", [1, 0.55, 0.1])) + [1.0]) if m_ else list(lay.get("color", [1, 0.55, 0.1])) + [1.0]))
-    st = {"cam": cam, "pts": np.round(to_film_arr(vp, cont), 4).tolist(), "p": [1.0] * len(cont),
+    if g.get("placement", "origin") == "view":
+        where = {"cam": cam, "pts": np.round(to_film_arr(vp, cont), 4).tolist()}
+    else:                                              # on the drawing plane through the point clicked
+        ctx = place_context(vp, g, x, y)
+        o = _surface(vp, ctx, x, y)
+        if o is not None:
+            ctx["o"] = o
+        ctx["depth"] = None
+        P3 = np.asarray([place(vp, ctx, a, b) for a, b in cont])
+        where = {"space": "3d", "pts": np.round(P3, 5).tolist(), "ppu": round(float(np.median(ppu(vp, P3))), 6)}
+    st = {**where, "p": [1.0] * len(cont),
           "color": list(lay.get("color", [1, 0.55, 0.1])), "width": 1.0, "brush": "marker", "taper": 0.0,
           "cyclic": True, "fill": list(fcol[:3]) + [fcol[3] if len(fcol) > 3 else 1.0], "show_stroke": False}
     if mi is not None:
@@ -725,9 +1092,10 @@ def _hit(vp, q, tol=8.0):
     cam = vp.cam.name
     best, bd = None, tol
     for s in reversed(_held_strokes(vp, lay)):
-        if s.get("cam", cam) != cam:
+        if not visible_in(s, cam):
             continue
-        pp = to_panel(vp, s["pts"])
+        pp, ok = panel_pts(vp, s)
+        pp = np.where(ok[:, None], pp, 1e9)
         if s.get("fill") is not None and len(pp) > 2:
             if QtGui.QPolygonF([QtCore.QPointF(*v) for v in pp]).containsPoint(QtCore.QPointF(*q), QtCore.Qt.OddEvenFill):
                 if best is None:
@@ -780,9 +1148,12 @@ def _box_select(vp, add):
         return
     cam = vp.cam.name
     for s in _held_strokes(vp, layer(vp.app.scene)):
-        if s.get("cam", cam) != cam or any(x is s for x in sel):
+        if not visible_in(s, cam) or any(x is s for x in sel):
             continue
-        pp = to_panel(vp, s["pts"])
+        pp, ok = panel_pts(vp, s)
+        pp = pp[ok]
+        if not len(pp):
+            continue
         if ((pp[:, 0] >= r.left()) & (pp[:, 0] <= r.right()) & (pp[:, 1] >= r.top()) & (pp[:, 1] <= r.bottom())).any():
             sel.append(s)
 
@@ -791,9 +1162,15 @@ def _xf_begin(vp, kind, p):
     sel = _sel(vp)
     if not sel:
         return False
-    allp = np.vstack([to_panel(vp, s["pts"]) for s in sel])
+    VP = vp.view_proj()
+    orig = []
+    for s in sel:
+        pp, _ok = panel_pts(vp, s, VP)
+        z = ndc_z(vp, s["pts"], VP) if is3d(s) else None
+        orig.append((s, [list(x) for x in s["pts"]], pp, z))
+    allp = np.vstack([o[2] for o in orig])
     piv = allp.mean(0)
-    vp._gp_xf = {"kind": kind, "orig": [(s, [list(x) for x in s["pts"]], to_panel(vp, s["pts"])) for s in sel],
+    vp._gp_xf = {"kind": kind, "orig": orig, "VP": VP,
                  "start": np.array([p.x(), p.y()]), "pivot": (float(piv[0]), float(piv[1]))}
     return True
 
@@ -805,7 +1182,7 @@ def _xf_update(vp, p):
     q = np.array([p.x(), p.y()])
     piv = np.array(xf["pivot"])
     a, b = xf["start"] - piv, q - piv
-    for s, _orig, pp in xf["orig"]:
+    for s, _orig, pp, z in xf["orig"]:
         if xf["kind"] == "G":
             n = pp + (q - xf["start"])
         elif xf["kind"] == "R":
@@ -816,7 +1193,10 @@ def _xf_update(vp, p):
         else:
             k = float(np.hypot(*b)) / max(float(np.hypot(*a)), 1e-6)
             n = piv + (pp - piv) * k
-        s["pts"] = np.round(to_film_arr(vp, n), 4).tolist()
+        if z is not None:                                   # 3D: moved in the view, each point at its depth
+            s["pts"] = np.round(unproject(vp, n[:, 0], n[:, 1], z, xf["VP"]), 5).tolist()
+        else:
+            s["pts"] = np.round(to_film_arr(vp, n), 4).tolist()
 
 
 def _xf_end(vp, ok):
@@ -824,7 +1204,7 @@ def _xf_end(vp, ok):
     vp._gp_xf = None
     vp._gp_drag = None
     if not ok:
-        for s, orig, _pp in xf["orig"]:
+        for s, orig, _pp, _z in xf["orig"]:
             s["pts"] = orig
     vp.update()
 
@@ -858,7 +1238,7 @@ def key(vp, e):
     cur = getattr(vp, "_gp_cursor", None) or QtCore.QPointF(vp.width() / 2, vp.height() / 2)
     if k == QtCore.Qt.Key_A and not mods:
         cam = vp.cam.name
-        sel[:] = [s for s in _held_strokes(vp, lay) if s.get("cam", cam) == cam]
+        sel[:] = [s for s in _held_strokes(vp, lay) if visible_in(s, cam)]
     elif k == QtCore.Qt.Key_A and mods & QtCore.Qt.AltModifier:
         sel[:] = []
     elif lay.get("lock") and k in (QtCore.Qt.Key_G, QtCore.Qt.Key_R, QtCore.Qt.Key_S, QtCore.Qt.Key_X,
@@ -948,13 +1328,14 @@ def delete_keyframe(scene, frame):
 
 
 def _resample(P, n):
-    P = np.asarray(P, float).reshape(-1, 2)
+    P = np.asarray(P, float)
+    P = P.reshape(len(P), -1)
     if len(P) == 1:
         return np.repeat(P, n, 0), np.zeros(n)
     seg = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
     t = seg / max(seg[-1], 1e-12)
     u = np.linspace(0, 1, n)
-    return np.c_[np.interp(u, t, P[:, 0]), np.interp(u, t, P[:, 1])], np.interp(u, t, np.arange(len(P)))
+    return np.stack([np.interp(u, t, P[:, c]) for c in range(P.shape[1])], 1), np.interp(u, t, np.arange(len(P)))
 
 
 def _ease(u, easing):
@@ -977,6 +1358,8 @@ def lerp_stroke(a, b, u):
     s["pts"] = np.round(pa * (1 - u) + pb * u, 4).tolist()
     s["p"] = np.round(ra * (1 - u) + rb * u, 3).tolist()
     s["width"] = float(a.get("width", 3.0)) * (1 - u) + float(b.get("width", 3.0)) * u
+    if a.get("ppu") and b.get("ppu"):
+        s["ppu"] = float(a["ppu"]) * (1 - u) + float(b["ppu"]) * u
     return s
 
 
@@ -999,12 +1382,12 @@ def interpolate_sequence(scene, frame, easing="linear", layers=None):
             continue
         b = nxt[0]
         A, B = lay["frames"][a], lay["frames"][b]
-        n = min(len(A), len(B))
-        if not n:
+        pairs = [(x, y) for x, y in zip(A, B) if is3d(x) == is3d(y)]
+        if not pairs:
             continue
         for fr in range(a + 1, b):
             u = _ease((fr - a) / float(b - a), easing)
-            lay["frames"][fr] = [lerp_stroke(A[i], B[i], u) for i in range(n)]
+            lay["frames"][fr] = [lerp_stroke(x, y, u) for x, y in pairs]
             made.append(fr)
     return sorted(set(made))
 
@@ -1029,8 +1412,13 @@ def export_data(scene):
                     continue
                 col, fill = stroke_style(g, s, lay)
                 w, _pr, _ko = stroke_widths(s)
-                strokes.append({"cam": s.get("cam", "persp"), "pts": s["pts"], "width": float(np.mean(w)) if len(w) else 1.0,
-                                "color": col, "fill": fill, "cyclic": bool(s.get("cyclic", False))})
+                e = {"pts": s["pts"], "width": float(np.mean(w)) if len(w) else 1.0,
+                     "color": col, "fill": fill, "cyclic": bool(s.get("cyclic", False))}
+                if is3d(s):                                # world units: the width it had where it was drawn
+                    e.update(space="3d", width=e["width"] / max(float(s.get("ppu") or 1.0), 1e-9))
+                else:
+                    e["cam"] = s.get("cam", "persp")
+                strokes.append(e)
                 n += 1
             L["frames"][str(k)] = strokes
         out["layers"].append(L)
@@ -1113,6 +1501,22 @@ class GreasePanel(QtWidgets.QWidget):
         self.additive.setToolTip("A new keyframe starts from the drawing held there")
         self.additive.toggled.connect(lambda v: self._set("additive", bool(v)))
         form.addRow(self.additive)
+        # --- placement (Blender: Stroke Placement / Drawing Plane)
+        form = section("Placement")
+        self.place_c = QtWidgets.QComboBox()
+        for key_, lab in (("origin", "Origin (3D)"), ("cursor", "3D Cursor: orbit pivot (3D)"),
+                          ("surface", "Surface (3D, on the meshes)"), ("view", "View (2D on the camera)")):
+            self.place_c.addItem(lab, key_)
+        self.place_c.setToolTip("Where new strokes go. 3D strokes are seen from every camera and hidden by geometry;\n"
+                                "View draws 2D notes on the camera's film, like before.")
+        self.place_c.currentIndexChanged.connect(lambda i: self._set("placement", self.place_c.itemData(i)))
+        form.addRow("Stroke Placement", self.place_c)
+        self.plane_c = QtWidgets.QComboBox()
+        for key_, lab in (("view", "View"), ("front", "Front (X-Y)"), ("side", "Side (Y-Z)"), ("top", "Top (X-Z)")):
+            self.plane_c.addItem(lab, key_)
+        self.plane_c.setToolTip("The plane 3D strokes are drawn on, through the placement point")
+        self.plane_c.currentIndexChanged.connect(lambda i: self._set("plane", self.plane_c.itemData(i)))
+        form.addRow("Drawing Plane", self.plane_c)
         # --- eraser / fill
         form = section("Eraser / Fill")
         self.erase_c = QtWidgets.QComboBox(); self.erase_c.addItems(["Point", "Soft", "Stroke"])
@@ -1159,7 +1563,10 @@ class GreasePanel(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout()
         self.lock_c = QtWidgets.QCheckBox("Lock"); self.lock_c.toggled.connect(lambda v: self._layer_set("lock", bool(v)))
         self.lonion_c = QtWidgets.QCheckBox("Onion"); self.lonion_c.toggled.connect(lambda v: self._layer_set("onion", bool(v)))
-        row.addWidget(self.lock_c); row.addWidget(self.lonion_c); row.addStretch(1)
+        self.front_c = QtWidgets.QCheckBox("In Front")
+        self.front_c.setToolTip("3D strokes of this layer draw over the geometry")
+        self.front_c.toggled.connect(lambda v: self._layer_set("in_front", bool(v)))
+        row.addWidget(self.lock_c); row.addWidget(self.lonion_c); row.addWidget(self.front_c); row.addStretch(1)
         form.addRow(row)
         self.lop_s = QtWidgets.QSlider(QtCore.Qt.Horizontal); self.lop_s.setRange(0, 100)
         self.lop_s.valueChanged.connect(lambda v: self._layer_set("opacity", v / 100.0))
@@ -1205,8 +1612,9 @@ class GreasePanel(QtWidgets.QWidget):
         self.inpb = QtWidgets.QCheckBox("Show in playblasts")
         self.inpb.toggled.connect(lambda v: self._set("playblast", bool(v)))
         form.addRow(self.inpb)
-        tip = QtWidgets.QLabel("Exported to Maya with the animation: Paint Effects strokes on curves that ride "
-                               "with the camera, fills as polygons, one group per drawing.")
+        tip = QtWidgets.QLabel("Exported to Maya with the animation: Paint Effects strokes on curves (3D strokes "
+                               "where they are, View strokes riding with their camera), fills as polygons, one "
+                               "group per drawing.")
         tip.setWordWrap(True); tip.setStyleSheet("color: #8a8a8a;")
         lay.addWidget(tip)
         lay.addStretch(1)
@@ -1267,7 +1675,9 @@ class GreasePanel(QtWidgets.QWidget):
                          (self.stab_s, int(g.get("stabilizer", 0.45) * 100)), (self.taper_s, int(g.get("taper", 0.35) * 100)),
                          (self.lop_s, int(lay.get("opacity", 1.0) * 100))):
             wdg.blockSignals(True); wdg.setValue(val); wdg.blockSignals(False)
-        for wdg, val in ((self.brush_c, max(0, self.brush_c.findData(g.get("brush", "pen")))),):
+        for wdg, val in ((self.brush_c, max(0, self.brush_c.findData(g.get("brush", "pen")))),
+                         (self.place_c, max(0, self.place_c.findData(g.get("placement", "origin")))),
+                         (self.plane_c, max(0, self.plane_c.findData(g.get("plane", "view"))))):
             wdg.blockSignals(True); wdg.setCurrentIndex(val); wdg.blockSignals(False)
         for wdg, val in ((self.erase_c, g.get("erase_mode", "point").capitalize()),
                          (self.onion_mode, on.get("mode", "keyframes").capitalize())):
@@ -1275,6 +1685,7 @@ class GreasePanel(QtWidgets.QWidget):
         for wdg, val in ((self.onion, on.get("on", True)), (self.additive, g.get("additive", False)),
                          (self.press_c, g.get("pressure", True)), (self.inpb, g.get("playblast", True)),
                          (self.lock_c, lay.get("lock", False)), (self.lonion_c, lay.get("onion", True)),
+                         (self.front_c, lay.get("in_front", False)),
                          (self.show_stroke, m.get("show_stroke", True)), (self.show_fill, m.get("show_fill", False))):
             wdg.blockSignals(True); wdg.setChecked(bool(val)); wdg.blockSignals(False)
         for b, k in ((self.bcol, "before_color"), (self.acol, "after_color")):

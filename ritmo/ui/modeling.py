@@ -8,6 +8,7 @@ import numpy as np
 from OpenGL import GL as gl
 
 from ..core import polymesh as pm
+from ..core import nurbsgeo as ng
 
 VS = """
 #version 330
@@ -55,6 +56,7 @@ void main(){
 SEL = (1.0, 0.55, 0.1, 1.0)        # Maya: selected components orange
 WIRE = (0.0, 0.016, 0.376, 1.0)    # Maya component wireframe (dark blue)
 OBJ_SEL = (0.26, 1.0, 0.64, 1.0)   # Maya: selected object wireframe green
+CURVE = (0.0, 0.016, 0.376, 1.0)   # Maya: NURBS curves dark blue
 
 
 class ModelTools:
@@ -62,6 +64,7 @@ class ModelTools:
         self.vp = vp
         self.prog = None
         self.gpu = {}              # model name -> {"key", "vao", "vbo", "ebo", "count", "tri_face"}
+        self.geo = {}              # NURBS model name -> (key, tessellation)
 
     def reset_gl(self):
         self.prog = None
@@ -87,6 +90,20 @@ class ModelTools:
         W = snaps[ri]["ctrl"].get(name)
         return np.identity(4) if W is None else np.asarray(W, float)
 
+    def nurbs_geo(self, m):
+        """Tessellation of a NURBS model, cached per revision: {"P", "N", "T", "iso"} or {"curve"}."""
+        key = (m.get("rev", 0), len(m["mesh"]["points"]), id(m["nurbs"]))
+        c = self.geo.get(m["name"])
+        if c is not None and c[0] == key:
+            return c[1]
+        if m["nurbs"]["type"] == "curve":
+            g = {"curve": ng.curve_points(m["nurbs"], m["mesh"]["points"])}
+        else:
+            P, N, T, iso = ng.tessellate(m)
+            g = {"P": P, "N": N, "T": T, "iso": iso}
+        self.geo[m["name"]] = (key, g)
+        return g
+
     def _entry(self, m):
         key = (m.get("rev", 0), m.get("smooth", 0), len(m["mesh"]["points"]), len(m["mesh"]["faces"]))
         e = self.gpu.get(m["name"])
@@ -94,8 +111,15 @@ class ModelTools:
             return e
         if e is not None:
             gl.glDeleteVertexArrays(1, [e["vao"]]); gl.glDeleteBuffers(2, [e["vbo"], e["ebo"]])
-        mesh = self.mesh(m)
-        P, N, T, O = mesh.triangles()
+        if m.get("nurbs"):
+            g = self.nurbs_geo(m)
+            if "curve" in g:
+                P, N, T = np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3), np.int64)
+            else:
+                P, N, T = g["P"], g["N"], g["T"]
+        else:
+            mesh = self.mesh(m)
+            P, N, T, O = mesh.triangles()
         data = np.ascontiguousarray(np.hstack([P, N]), np.float32)
         idx = np.ascontiguousarray(T.reshape(-1), np.uint32)
         vao = gl.glGenVertexArrays(1); vbo = gl.glGenBuffers(1); ebo = gl.glGenBuffers(1)
@@ -140,14 +164,53 @@ class ModelTools:
             gl.glUniform1i(u("flat_"), 0)
             c = m.get("color", [0.62, 0.62, 0.62])
             gl.glUniform4f(u("color"), c[0], c[1], c[2], 1.0)
-            gl.glEnable(gl.GL_POLYGON_OFFSET_FILL); gl.glPolygonOffset(1.0, 1.0)
-            gl.glDrawElements(gl.GL_TRIANGLES, e["count"], gl.GL_UNSIGNED_INT, None)
-            gl.glDisable(gl.GL_POLYGON_OFFSET_FILL)
+            if e["count"]:
+                gl.glEnable(gl.GL_POLYGON_OFFSET_FILL); gl.glPolygonOffset(1.0, 1.0)
+                gl.glDrawElements(gl.GL_TRIANGLES, e["count"], gl.GL_UNSIGNED_INT, None)
+                gl.glDisable(gl.GL_POLYGON_OFFSET_FILL)
             gl.glBindVertexArray(0)
             editing = comp is not None and comp.get("name") == m["name"] and app.model_mode != "object"
+            if m.get("nurbs"):
+                gl.glUseProgram(self.vp.line_prog)
+                self._draw_nurbs(m, M, m["name"] in sel_models, editing)
+                gl.glUseProgram(p)
+                continue
             if m["name"] in sel_models or editing:
+                # the wire / points go through the viewport's line program (its own uniforms): drawn with the
+                # shaded program they landed somewhere else than where clicks pick them
+                gl.glUseProgram(self.vp.line_prog)
                 self._draw_wire(m, M, vp_mat, editing)
+                gl.glUseProgram(p)
         gl.glUseProgram(0)
+
+    def _draw_nurbs(self, m, M, selected, editing):
+        """Maya: curves dark blue (white-green when selected); surfaces show their isoparms when selected; in
+        Control Vertex mode (F9) the hull and the CVs (purple, selected ones orange)."""
+        g = self.nurbs_geo(m)
+        vp = self.vp
+        to_w = lambda X: (np.c_[X, np.ones(len(X))] @ M)[:, :3] if len(X) else X
+        if "curve" in g:
+            C = to_w(g["curve"])
+            gl.glLineWidth(2.0 if selected else 1.5)
+            vp._draw_dyn(np.repeat(C, 2, axis=0)[1:-1], gl.GL_LINES, OBJ_SEL if selected else (CURVE if not editing else WIRE))
+            gl.glLineWidth(1.0)
+        elif selected or editing:
+            vp._draw_dyn(to_w(g["iso"]), gl.GL_LINES, WIRE if editing else OBJ_SEL)
+        if not editing:
+            return
+        W = to_w(np.asarray(m["mesh"]["points"], float))
+        hull = ng.hull_lines(m)
+        if hull:
+            vp._draw_dyn(np.array([W[a] for e in hull for a in e]), gl.GL_LINES, (0.75, 0.45, 0.75, 1.0))
+        gl.glDisable(gl.GL_DEPTH_TEST)
+        gl.glPointSize(6.0)
+        vp._draw_dyn(W, gl.GL_POINTS, (0.65, 0.1, 0.65, 1.0))
+        items = (vp.app.model_comp or {}).get("items", set())
+        if items:
+            gl.glPointSize(8.0)
+            vp._draw_dyn(W[[i for i in items if isinstance(i, int) and i < len(W)]], gl.GL_POINTS, SEL)
+        gl.glPointSize(1.0)
+        gl.glEnable(gl.GL_DEPTH_TEST)
 
     def _draw_wire(self, m, M, vp_mat, editing):
         """Maya: green wireframe on a selected object; in component mode the cage in dark blue, the selected
@@ -211,13 +274,32 @@ class ModelTools:
         return mesh, W, np.asarray(tris, np.int64).reshape(-1, 3), np.asarray(owner, np.int64)
 
     def ray_hit(self, x, y, only=None):
-        """(model name, face, distance) of the closest model surface under the cursor (Moller-Trumbore)."""
+        """(model name, face, distance) of the closest model surface under the cursor (Moller-Trumbore).
+        NURBS curves are hit within a few pixels of their line."""
         o, r = self.vp._mouse_ray(QtPoint(x, y))
         best = None
         for m in self.scene().models:
             if only is not None and m["name"] != only:
                 continue
-            mesh, W, T, O = self._world_tris(m)
+            if m.get("nurbs"):
+                g = self.nurbs_geo(m)
+                M = self.world(m["name"])
+                if "curve" in g:
+                    C = (np.c_[g["curve"], np.ones(len(g["curve"]))] @ M)[:, :3]
+                    sp, ok = self.vp.project(C)
+                    from .viewport import _seg_dist
+                    q = np.array([x, y])
+                    d = min((_seg_dist(q, sp[i], sp[i + 1]) for i in range(len(sp) - 1) if ok[i] and ok[i + 1]),
+                            default=np.inf)
+                    if d < 6.0:
+                        dist = float(np.linalg.norm(C.mean(0) - o))
+                        if best is None or dist < best[2]:
+                            best = (m["name"], -1, dist)
+                    continue
+                W = (np.c_[g["P"], np.ones(len(g["P"]))] @ M)[:, :3]
+                T = g["T"]; O = np.full(len(T), -1)
+            else:
+                mesh, W, T, O = self._world_tris(m)
             if not len(T):
                 continue
             a, b, c = W[T[:, 0]], W[T[:, 1]], W[T[:, 2]]
@@ -248,18 +330,45 @@ class ModelTools:
             h = self.ray_hit(x, y, only=name)
             return h[1] if h else None
         sp, ok = self.vp.project(W)
+        vis = ok & self._visible_points(W, T) if not getattr(self.vp, "xray", False) else ok
         if kind == "vertex":
-            d = np.linalg.norm(sp - q, axis=1); d[~ok] = np.inf
+            d = np.linalg.norm(sp - q, axis=1); d[~vis] = np.inf
             i = int(np.argmin(d))
             return i if d[i] < radius else None
         from .viewport import _seg_dist
         best, bd = None, radius
         for e in mesh.edges():
-            if ok[e[0]] and ok[e[1]]:
+            if ok[e[0]] and ok[e[1]] and (vis[e[0]] or vis[e[1]]):
                 d = _seg_dist(q, sp[e[0]], sp[e[1]])
                 if d < bd:
                     best, bd = e, d
         return best
+
+    def _visible_points(self, W, T):
+        """Maya picks the components you see: a point hidden behind the model's own surface is skipped."""
+        eye = np.asarray(self.vp.cam.eye(), float)
+        a, b, c = W[T[:, 0]], W[T[:, 1]], W[T[:, 2]]
+        e1, e2 = b - a, c - a
+        span = float(np.linalg.norm(W.max(0) - W.min(0))) or 1.0
+        out = np.ones(len(W), bool)
+        for i, P in enumerate(W):
+            r = P - eye
+            L = float(np.linalg.norm(r))
+            if L < 1e-9:
+                continue
+            r = r / L
+            pv = np.cross(r, e2)
+            det = (e1 * pv).sum(1)
+            okd = np.abs(det) > 1e-12
+            inv = np.where(okd, 1.0 / np.where(okd, det, 1.0), 0.0)
+            tv = eye - a
+            u_ = (tv * pv).sum(1) * inv
+            qv = np.cross(tv, e1)
+            v_ = (qv * r).sum(1) * inv
+            t = (qv * e2).sum(1) * inv
+            hit = okd & (u_ >= -1e-6) & (v_ >= -1e-6) & (u_ + v_ <= 1 + 1e-6) & (t > 0) & (t < L - span * 1e-3)
+            out[i] = not hit.any()
+        return out
 
     def components_in_rect(self, rect, name, kind):
         m = self.scene().model(name)

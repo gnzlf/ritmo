@@ -1292,9 +1292,13 @@ class Viewport(QOpenGLWidget):
         if self.show_mesh and getattr(self.app.scene, "models", None):
             if self.wire:
                 gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
-            self.model_tools.draw(vp)                   # polygon models made in toolanim
+            self.model_tools.draw(vp)                   # polygon / NURBS models made in toolanim
             if self.wire:
                 gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
+        if self.tool in ("cvcurve", "epcurve"):
+            from . import curvetool
+            gl.glUseProgram(self.line_prog)
+            curvetool.draw(self)
         if self.show_mesh and getattr(self.app.scene, "crowd", None):
             if self.wire:
                 gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
@@ -1319,6 +1323,9 @@ class Viewport(QOpenGLWidget):
                 skinpaint.state(self.app).draw(self)
         if dof:
             self._dof_composite()
+        if getattr(self.app.scene, "grease", None):
+            from . import grease
+            grease.draw_gl(self, vp)                 # 3D grease pencil strokes, hidden by the geometry in front
         if not self.silhouette:
             self.image_planes.draw("front")          # reference images over the geometry (opacity)
         if snaps:
@@ -1343,8 +1350,9 @@ class Viewport(QOpenGLWidget):
             return self._bounds[1]
         self._bounds_t = now
         lo = np.full(3, np.inf); hi = np.full(3, -np.inf)
+        rigs = self.app.scene.rigs
         for ri, sn in enumerate(snaps):
-            if not self.app.scene.rigs[ri].visible:
+            if ri >= len(rigs) or not rigs[ri].visible:        # snapshots of a scene just closed (File > New)
                 continue
             for pts in sn.get("mesh", []):
                 if pts is None or len(pts) == 0 or pts.ndim != 2:
@@ -2567,12 +2575,21 @@ void main() {
             if grease.wants_key(self, e):
                 e.accept()
                 return True
+        if e.type() == QtCore.QEvent.ShortcutOverride and self.tool in ("cvcurve", "epcurve"):
+            from . import curvetool
+            if curvetool.wants_key(self, e):          # Enter / Backspace / Esc / X belong to the curve tool
+                e.accept()
+                return True
         return super().event(e)
 
     def keyPressEvent(self, e):
         if self.tool == "pencil":
             from . import grease
             if grease.key(self, e):
+                return
+        if self.tool in ("cvcurve", "epcurve"):
+            from . import curvetool
+            if curvetool.key(self, e):
                 return
         if e.key() == QtCore.Qt.Key_Backslash and not e.isAutoRepeat():
             self._bslash = True
@@ -2607,6 +2624,10 @@ void main() {
         self.redraw()
 
     def keyReleaseEvent(self, e):
+        if self.tool in ("cvcurve", "epcurve"):
+            from . import curvetool
+            if curvetool.key_release(self, e):
+                return
         if e.key() == QtCore.Qt.Key_Backslash and not e.isAutoRepeat():
             self._bslash = False
             return
@@ -2629,6 +2650,10 @@ void main() {
         from . import grease
         if grease.press(self, e):            # grease pencil: draw / erase on the current frame
             return
+        if self.tool in ("cvcurve", "epcurve"):
+            from . import curvetool
+            if curvetool.press(self, e):     # CV / EP Curve Tool: place a point
+                return
         if self.tool == "crowd" and e.button() == QtCore.Qt.LeftButton and not (mods & QtCore.Qt.AltModifier):
             self._crowd_press(e)
             return
@@ -2653,6 +2678,11 @@ void main() {
             if e.button() == QtCore.Qt.MiddleButton and axis is None and self.gizmo_frame() is not None:
                 axis = 0 if self.tool in ("translate", "scale") else 1
             if axis is not None:
+                if e.button() == QtCore.Qt.LeftButton and self._component_mode():
+                    # Maya: a click (no drag) on the manipulator over another component selects it; the
+                    # manipulator only takes the mouse once it moves
+                    self._pending_drag = (axis, QtCore.QPointF(e.position()))
+                    return
                 self._begin_drag(axis, e.position())
                 return
             if e.button() == QtCore.Qt.LeftButton:
@@ -2714,6 +2744,12 @@ void main() {
             else:
                 self.update()
             return
+        pend = getattr(self, "_pending_drag", None)
+        if pend is not None:
+            if (pos - pend[1]).manhattanLength() < 4:
+                return
+            self._pending_drag = None
+            self._begin_drag(pend[0], pend[1])
         if self.drag:
             self._update_drag(pos)
             return
@@ -2751,6 +2787,10 @@ void main() {
             self.poseEdited.emit(True)
             self.update()
             return
+        pend = getattr(self, "_pending_drag", None)
+        if pend is not None:                          # clicked on the manipulator without dragging: select
+            self._pending_drag = None
+            self.marquee = [pend[1], pend[1]]
         if self.drag:
             self._end_drag()
             return
@@ -3004,6 +3044,9 @@ void main() {
         return out
 
     # ------------------------------------------------------------------ component selection (F9 / F10 / F11)
+    def _component_mode(self):
+        return bool(getattr(self.app, "model_comp", None)) and getattr(self.app, "model_mode", "object") != "object"
+
     def _select_components(self, a, b, mods):
         app = self.app
         comp = app.model_comp

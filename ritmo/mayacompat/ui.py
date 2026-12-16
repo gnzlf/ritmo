@@ -155,10 +155,38 @@ def workspace_control(name, **kw):
     return name
 
 
+HOSTS = {}         # control name -> widget it is placed in (toolanim: AnimKey's toolbar sits in a shelf tab)
+
+
+def _hosted_control(host, name, kw):
+    from PySide6 import QtWidgets
+    content = QtWidgets.QWidget()
+    content.setObjectName(name)
+    content.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+    h = _flag(kw, "initialHeight", "ih")
+    if h:
+        content.setFixedHeight(int(h))
+    lay = host.layout()
+    for i in reversed(range(lay.count())):          # the control takes the whole row
+        if lay.itemAt(i).spacerItem() is not None:
+            lay.takeAt(i)
+    lay.insertWidget(0, content, 1)
+    _UI[name] = ("workspaceControl", content)
+    content.show()
+    ui_script = _flag(kw, "uiScript", "ui")
+    if ui_script:
+        _safe(_run, ui_script)
+    return name
+
+
 def _toolbar_control(mw, name, area, kw):
     """A fixed-height control docked to the top / bottom of Maya's main window spans the whole window there
-    (AnimKey's toolbar sits right above the time slider): here it is a full-width toolbar row."""
+    (AnimKey's toolbar sits right above the time slider): here it is a full-width toolbar row, or the widget
+    toolanim keeps for it (HOSTS)."""
     from PySide6 import QtCore, QtWidgets
+    host = HOSTS.get(name)
+    if host is not None and _alive(host):
+        return _hosted_control(host, name, kw)
     tb = QtWidgets.QToolBar(str(_flag(kw, "label", "l", default=name)), mw)
     tb.setObjectName(name + "_toolbar")
     tb.setMovable(False); tb.setFloatable(False)

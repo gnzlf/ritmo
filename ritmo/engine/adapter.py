@@ -84,9 +84,9 @@ class EngineNode:
 class EngineRig:
     engine = True
 
-    def __init__(self, path):
+    def __init__(self, path, edits=None):
         self.path = path
-        self.prog = RigProgram(path)
+        self.prog = RigProgram(path, edits)
         c = self.prog.compiler
         self.name = self.prog.name
         self.warnings = list(self.prog.warnings)

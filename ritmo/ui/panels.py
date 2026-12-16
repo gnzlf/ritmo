@@ -38,12 +38,29 @@ class ChannelBox(QtWidgets.QTableWidget):
         self.itemChanged.connect(self._edited)
         self.drag = None
         self.viewport().installEventFilter(self)
+        self.name_mode = str(QtCore.QSettings("toolanim", "toolanim").value("channelBox/names", "nice") or "nice")
+
+    def contextMenuEvent(self, e):
+        """Maya's Channel Box right-click menu (Key / Mute / Copy / Break Connections / Lock / Hide...)."""
+        from . import channelbox_menu
+        it = self.itemAt(e.pos())
+        if it is not None and not self.item(it.row(), 0).isSelected():
+            self.selectRow(it.row())
+        channelbox_menu.build_menu(self).exec(e.globalPos())
+
+    def _label(self, attr, nice):
+        if self.name_mode == "long":
+            return attr
+        if self.name_mode == "short":
+            from .channelbox_menu import short_name
+            return short_name(attr)
+        return nice
 
     # Maya's channel box colours: (background, text)
     STATE_COLORS = {"locked": ((92, 104, 116), (200, 200, 200)), "blend": ((140, 190, 130), (20, 20, 20)),
                     "constraint": ((110, 160, 220), (20, 20, 20)), "connected": ((241, 241, 165), (20, 20, 20)),
                     "expression": ((204, 153, 255), (20, 20, 20)), "driven": ((90, 140, 200), (20, 20, 20)),
-                    "nonkeyable": ((60, 60, 60), (170, 170, 170))}
+                    "nonkeyable": ((60, 60, 60), (170, 170, 170)), "muted": ((203, 143, 72), (20, 20, 20))}
     STATE_TIPS = {"locked": "locked", "blend": "blended (pairBlend: keys + constraint, blendParent)",
                   "constraint": "driven by a constraint", "connected": "connected to another node",
                   "expression": "driven by an expression", "driven": "set driven key", "nonkeyable": "non-keyable"}
@@ -89,8 +106,11 @@ class ChannelBox(QtWidgets.QTableWidget):
             self._row_node = name
             rows = self._node_rows(inst, name)
             shot_cb = ((getattr(inst, "driven", None) or {}).get(name) or {}).get("cb") or {}
+            hidden = set(inst.attr_edits.get("hide", ())) if not getattr(self, "show_hidden", False) else set()
             if rows:
                 for info in rows:
+                    if "%s.%s" % (name, info[0]) in hidden:
+                        continue
                     if info[0] in shot_cb:            # driven by a constraint / blendParent made in the Maya shot
                         info = list(info); info[2], info[6] = shot_cb[info[0]]
                     cid = "%s.%s" % (name, info[0])
@@ -103,17 +123,28 @@ class ChannelBox(QtWidgets.QTableWidget):
             else:
                 for an in node.attrs:
                     cid = "%s.%s" % (name, an)
-                    if cid in inst.rig.channels:
+                    if cid in inst.rig.channels and cid not in hidden:
                         cids.append((ri, cid, an))
+            if getattr(inst, "is_model_rig", False) or getattr(inst.rig, "is_model_rig", False) or \
+                    (self.app.scene.model(name) is not None and inst is self.app.scene.model_rig()):
+                cids += self._input_rows(ri, name)
+        elif getattr(self.app, "model_comp", None) and getattr(self.app, "model_mode", "object") != "object":
+            mr = self.app.scene.model_rig()        # component mode: Maya keeps showing the object's INPUTS
+            if mr is not None:
+                cids += self._input_rows(self.app.scene.rigs.index(mr), self.app.model_comp["name"])
         from .theme import KEYED_ON, KEYED, CHANGED
-        if [r[:3] for r in self.rows] != [c[:3] for c in cids]:
+        if [r[:3] for r in self.rows] != [c[:3] for c in cids] or getattr(self, "_names_shown", None) != self.name_mode:
+            self._names_shown = self.name_mode
             self.setRowCount(len(cids))
             self.setHorizontalHeaderLabels([sel[-1][1] if sel else "", ""])
             for i, (ri, cid, an) in enumerate(cids):
+                if cid is None and an and an[0] in ("__header__", "__input__"):
+                    self._input_items(i, an)
+                    continue
                 if cid is None:
-                    label = an[1]
+                    label = self._label(an[0], an[1])
                 else:
-                    label = self.app.scene.rigs[ri].rig.channels[cid].nice
+                    label = self._label(cid.split(".", 1)[1], self.app.scene.rigs[ri].rig.channels[cid].nice)
                 it = QtWidgets.QTableWidgetItem(label)
                 it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)       # Maya: names right-aligned
                 it.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
@@ -135,6 +166,15 @@ class ChannelBox(QtWidgets.QTableWidget):
         s = self.app.scene
         for i, (ri, cid, an) in enumerate(self.rows):
             item = self.item(i, 1)
+            if cid is None and an and an[0] == "__header__":
+                continue
+            if cid is None and an and an[0] == "__input__":
+                m = s.model(an[1])
+                v = (m.get("params") or {}).get(an[2]) if m else None
+                txt = "" if v is None else (str(int(v)) if an[4] == "int" else "%.3f" % v)
+                if item.text() != txt:
+                    item.setText(txt)
+                continue
             if cid is None:                      # locked / driven / non-keyable: Maya's colours, not editable
                 typ, enum = an[5], an[9] if len(an) > 9 else None
                 v = self._live(ri, an)
@@ -150,7 +190,8 @@ class ChannelBox(QtWidgets.QTableWidget):
                 bg, fg = self.STATE_COLORS.get(st, ((43, 43, 43), (220, 220, 220)))
                 item.setBackground(QtGui.QColor(*bg)); item.setForeground(QtGui.QColor(*fg))
                 continue
-            ch = s.rigs[ri].rig.channels[cid]
+            inst_ = s.rigs[ri]
+            ch = inst_.rig.channels[cid]
             v = display_value(ch, s.current_value(ri, cid))
             if ch.kind == "enum" and ch.enum:
                 txt = ch.enum[int(round(v))] if 0 <= int(round(v)) < len(ch.enum) else str(v)
@@ -162,7 +203,11 @@ class ChannelBox(QtWidgets.QTableWidget):
                 item.setText(txt)
             c = s.rigs[ri].curves.get(cid)
             fg = _theme.qcolor("cb_text")
-            if (ri, cid) in s.pending:
+            if inst_.is_locked(cid):                     # locked here (Lock Selected) or a locked reference
+                bg, fg = (QtGui.QColor(*x) for x in self.STATE_COLORS["locked"])
+            elif cid in inst_.muted:
+                bg, fg = (QtGui.QColor(*x) for x in self.STATE_COLORS["muted"])
+            elif (ri, cid) in s.pending:
                 bg = QtGui.QColor(*CHANGED); fg = QtGui.QColor(20, 20, 20)
             elif c and c.key_at(s.frame):
                 bg = QtGui.QColor(*KEYED_ON); fg = QtGui.QColor(20, 20, 20)
@@ -172,9 +217,61 @@ class ChannelBox(QtWidgets.QTableWidget):
                 bg = QtGui.QColor(*self.STATE_COLORS["blend"][0]); fg = QtGui.QColor(20, 20, 20)
             else:
                 bg = _theme.qcolor("ui_field")           # Maya field grey (#2b2b2b), Color Settings
+            if cid in inst_.attr_edits.get("nonkeyable", ()) and not inst_.is_locked(cid):
+                fg = QtGui.QColor(160, 160, 160)
             item.setBackground(bg)
             item.setForeground(fg)
+            name_it = self.item(i, 0)
+            if name_it is not None:
+                name_it.setForeground(QtGui.QColor(150, 150, 150) if cid in inst_.attr_edits.get("nonkeyable", ())
+                                      else _theme.qcolor("cb_text"))
         self._updating = False
+
+    # ---- INPUTS (Maya: the construction history of a polygon primitive, polyCube1 width / subdivisions...)
+    def _input_rows(self, ri, name):
+        s = self.app.scene
+        m = s.model(name)
+        hist = s.model_history_name(name) if m is not None else None
+        if not hist:
+            return []
+        rows = [(ri, None, ("__header__", "INPUTS")), (ri, None, ("__header__", hist))]
+        for attr, key, dv in s.model_inputs(name)[1]:
+            rows.append((ri, None, ("__input__", name, key, attr, "int" if isinstance(dv, int) else "float")))
+        return rows
+
+    def _input_items(self, i, an):
+        if an[0] == "__header__":
+            it = QtWidgets.QTableWidgetItem(an[1])
+            f = it.font(); f.setBold(an[1] == "INPUTS"); it.setFont(f)
+            it.setFlags(QtCore.Qt.ItemIsEnabled)
+            it.setForeground(QtGui.QColor(200, 200, 200))
+            self.setItem(i, 0, it)
+            v = QtWidgets.QTableWidgetItem(""); v.setFlags(QtCore.Qt.ItemIsEnabled)
+            self.setItem(i, 1, v)
+            return
+        import re
+        nice = re.sub(r"(?<!^)(?=[A-Z])", " ", an[3]).title()
+        it = QtWidgets.QTableWidgetItem(self._label(an[3], nice))
+        it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        it.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+        self.setItem(i, 0, it)
+        v = QtWidgets.QTableWidgetItem("")
+        v.setBackground(_theme.qcolor("ui_field"))
+        self.setItem(i, 1, v)
+
+    def _input_edited(self, an, txt):
+        try:
+            val = float(txt.strip())
+        except ValueError:
+            self.refresh()
+            return
+        if self.app.scene.set_model_param(an[1], an[2], int(round(val)) if an[4] == "int" else val):
+            vp = self.app.viewport
+            for v in getattr(self.app, "all_viewports", None) or [vp]:
+                v.update()
+            if self.app.model_comp:                   # components no longer match the new topology
+                self.app.model_comp["items"] = set()
+        self.refresh()
 
     def selected_cids(self):
         rows = sorted({i.row() for i in self.selectedIndexes()})
@@ -184,7 +281,13 @@ class ChannelBox(QtWidgets.QTableWidget):
         if self._updating or item.column() != 1:
             return
         ri, cid, an = self.rows[item.row()]
+        if cid is None and an and an[0] == "__input__":
+            self._input_edited(an, item.text())
+            return
         if cid is None:                          # locked / driven attributes are not edited (Maya)
+            self.refresh()
+            return
+        if self.app.scene.rigs[ri].is_locked(cid):     # Maya: a locked attribute is not edited
             self.refresh()
             return
         ch = self.app.scene.rigs[ri].rig.channels[cid]

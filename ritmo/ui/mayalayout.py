@@ -309,36 +309,11 @@ def build_top(app):
     def dock_toggle(title):
         return lambda: app.toggle_dock(title)
 
-    # Tween slider (was on the status line; Maya keeps the status line for scene / selection tools)
-    tw = QtWidgets.QWidget(); twl = QtWidgets.QHBoxLayout(tw); twl.setContentsMargins(0, 0, 0, 0); twl.setSpacing(2)
-    twl.addWidget(QtWidgets.QLabel("Tween"))
-    app.tween = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-    app.tween.setRange(-25, 125); app.tween.setValue(50); app.tween.setFixedWidth(140)
-    app.tween.setToolTip("Breakdown between previous and next key for selected controls")
-    app.tween.sliderPressed.connect(app.scene.checkpoint)
-    app.tween.sliderMoved.connect(app._tween)
-    twl.addWidget(app.tween)
-    for v in (0, 25, 50, 75, 100):
-        twl.addWidget(_btn("%d" % v, "Tween %d%%" % v, lambda _=None, x=v: (app.scene.checkpoint(), app._tween(x)), 30))
+    # AnimKey (github.com/gnzlf/animkey) in place of the old Animation tab and its Tween slider: the same toolbar
+    # as in Maya, loaded from Maya's install, updated from its GitHub releases
     app.ghost_act = app.vpanel.acts["ghosts"]
-    shelf("Animation", [
-        (tw, "", None),
-        ("Key", "Set key on the selected controls (S)", lambda: app.key_selected()),
-        ("Key T", "Key translate (Shift+W)", lambda: app.key_selected("t")),
-        ("Key R", "Key rotate (Shift+E)", lambda: app.key_selected("r")),
-        ("Key S", "Key scale (Shift+R)", lambda: app.key_selected("s")),
-        ("Del key", "Delete keys at the current frame (Alt+Shift+S)", app.delete_key_selected),
-        ("|", "", None),
-        ("BD", "Breakdown 50% between neighbour keys", lambda: (app.scene.checkpoint(), app._tween(50))),
-        ("Mirror", "Mirror selection to the other side (Ctrl+M)", lambda: app.mirror_selected("mirror")),
-        ("Flip", "Flip pose (Ctrl+Shift+M)", lambda: app.mirror_selected("flip")),
-        ("Euler", "Euler filter on the selected controls", app.euler_filter_selected),
-        ("Space", "Space switch keeping the world position (Ctrl+Shift+W)", app.space_switch_dialog),
-        ("|", "", None),
-        ("Graph", "Graph Editor", dock_toggle("Graph Editor")),
-        ("Ghost", "Ghosts on / off (G)", lambda: app.ghost_act.toggle()),
-        ("Blast", "Playblast (Ctrl+Shift+B)", app.playblast_dialog),
-    ])
+    from . import animkey_host
+    tabs.addTab(animkey_host.build_tab(app), "AnimKey")
     shelf("toolanim", [
         ("Poses", "Pose library", dock_toggle("Pose Library")),
         ("Picker", "Picker", dock_toggle("Picker")),

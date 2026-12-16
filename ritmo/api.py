@@ -503,6 +503,32 @@ def export_obj(path, nodes=None, frame=None):
 
 
 @command("Tools")
+def create_nurbs(kind="sphere", size=1.0, position=None, **params):
+    """Maya Create > NURBS Primitives: "sphere", "cylinder", "cone", "plane", "torus", "circle" (Maya defaults
+    times size; params: sections / spans / r / hr / w / lr / pu / pv). Returns "models:NAME"."""
+    s = _scene()
+    name = s.add_nurbs(kind, size=size, t=position, **params)
+    a = _app()
+    if a is not None:
+        a._chan_cache = {}
+        a.viewport.rebuild(); a.outliner.rebuild()
+    return "models:" + name
+
+
+@command("Tools")
+def create_curve(points, degree=3, ep=False):
+    """Maya CV Curve Tool (points are the CVs) or EP Curve Tool (ep=True: the curve passes through them).
+    Returns "models:NAME"."""
+    s = _scene()
+    name = s.add_curve(points, degree=degree, ep=ep)
+    a = _app()
+    if a is not None:
+        a._chan_cache = {}
+        a.viewport.rebuild(); a.outliner.rebuild()
+    return "models:" + name
+
+
+@command("Tools")
 def create_polygon(kind="cube", size=1.0, position=None, **params):
     """Maya Create > Polygon Primitives: "cube", "sphere", "cylinder", "cone", "plane", "torus" (Maya default
     proportions times size; params such as sx / sa / sh subdivide). Returns "models:NAME"."""
@@ -1575,6 +1601,27 @@ def grease_mode(mode=None):
         else:
             grease.data(_scene())["mode"] = mode
     return grease.data(_scene())["mode"]
+
+
+@command("Viewport and UI")
+def grease_placement(placement=None, plane=None):
+    """Where new grease pencil strokes go, like Blender: placement "origin", "cursor" (the orbit pivot), "surface"
+    (on the meshes) or "view" (2D notes on the camera's film); plane "view", "front" (X-Y), "side" (Y-Z) or "top"
+    (X-Z). Returns (placement, plane)."""
+    from .ui import grease
+    g = grease.data(_scene())
+    if placement is not None:
+        if placement not in grease.PLACEMENTS:
+            raise ValueError("placement: %s" % ", ".join(grease.PLACEMENTS))
+        g["placement"] = placement
+    if plane is not None:
+        if plane not in grease.PLANES:
+            raise ValueError("plane: %s" % ", ".join(grease.PLANES))
+        g["plane"] = plane
+    a = _app()
+    if a is not None and hasattr(a, "grease_panel"):
+        a.grease_panel.refresh()
+    return g["placement"], g["plane"]
 
 
 @command("Viewport and UI")

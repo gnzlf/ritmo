@@ -46,6 +46,10 @@ class ReferenceEditor(QtWidgets.QWidget):
                              ("unload", "Unload Reference", lambda: self._set_loaded(False)),
                              ("reload", "Reload Reference", self.reload),
                              (None, None, None),
+                             ("lock", "Lock Reference", lambda: self.set_locked(True)),
+                             ("unlock", "Unlock Reference", lambda: self.set_locked(False)),
+                             ("edits", "List Edits…", self.list_edits),
+                             (None, None, None),
                              ("replace", "Replace Reference…", self.replace),
                              ("duplicate", "Duplicate Reference", self.duplicate),
                              ("remove", "Remove Reference", self.remove),
@@ -157,6 +161,9 @@ class ReferenceEditor(QtWidgets.QWidget):
         if not loaded:
             for c in (1, 2, 3):
                 it.setForeground(c, QtGui.QColor(125, 125, 125))
+        if key[0] == "rig" and getattr(self.app.scene.rigs[key[1]], "ref_locked", False):
+            it.setText(1, node + "  🔒")
+            it.setToolTip(1, "Locked reference: no edits on its attributes (Unlock Reference)")
         it.setData(0, QtCore.Qt.UserRole, key)
         self.tree.addTopLevelItem(it)
         return it
@@ -203,7 +210,7 @@ class ReferenceEditor(QtWidgets.QWidget):
 
     def _menu(self, pos):
         m = QtWidgets.QMenu(self)
-        for key in ("load", "unload", "reload", None, "replace", "duplicate", "remove", None, "select", "folder", None, "create"):
+        for key in ("load", "unload", "reload", None, "lock", "unlock", "edits", None, "replace", "duplicate", "remove", None, "select", "folder", None, "create"):
             if key is None:
                 m.addSeparator()
             else:
@@ -229,6 +236,36 @@ class ReferenceEditor(QtWidgets.QWidget):
             elif kind == "set":
                 self.app.scene.sets[i]["visible"] = on
         self._after()
+
+    def set_locked(self, on):
+        """Maya: Lock / Unlock Reference. A locked reference takes no attribute edits (values, keys, lock,
+        break connections...); it is sent to Maya too (file -lockReference)."""
+        s = self.app.scene
+        sel = [i for kind, i in self._selected() if kind == "rig"]
+        if not sel:
+            return
+        s.checkpoint()
+        for i in sel:
+            s.rigs[i].ref_locked = bool(on)
+        if hasattr(self.app, "channelbox"):
+            self.app.channelbox.rows = []
+            self.app.channelbox.refresh()
+        self._after()
+
+    def list_edits(self):
+        """Maya: List Edits: the reference edits made in toolanim on the selected rigs."""
+        s = self.app.scene
+        lines = []
+        names = {"lock": "lock", "unlock": "unlock", "hide": "hide", "nonkeyable": "make nonkeyable",
+                 "keyable": "make keyable", "break": "break connection"}
+        for kind, i in self._selected("rig") or [("rig", k) for k in range(len(s.rigs))]:
+            inst = s.rigs[i]
+            for k, cids in sorted(inst.attr_edits.items()):
+                for cid in cids:
+                    lines.append("%s:%s  %s" % (inst.namespace, cid, names.get(k, k)))
+            for cid in sorted(inst.muted):
+                lines.append("%s:%s  mute" % (inst.namespace, cid))
+        QtWidgets.QMessageBox.information(self, "Reference edits", "\n".join(lines) or "No reference edits.")
 
     def _after(self):
         self.app.outliner.rebuild()

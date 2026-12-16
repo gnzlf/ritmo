@@ -32,7 +32,7 @@ def _propagate(uptr, uidx, seeds, n):
     return dirty
 
 
-def _compile_key(path):
+def _compile_key(path, edits=None):
     """The rig file, its geometry sidecar and the engine's own code: any change compiles the rig again."""
     import hashlib
     h = hashlib.sha1(os.path.normcase(os.path.abspath(path)).encode())
@@ -42,6 +42,9 @@ def _compile_key(path):
             h.update(("%d|%d" % (st.st_size, st.st_mtime_ns)).encode())
         except OSError:
             h.update(b"-")
+    if edits:
+        import json as _json
+        h.update(_json.dumps({k: sorted(v) for k, v in edits.items() if v}, sort_keys=True).encode())
     here = os.path.dirname(os.path.abspath(__file__))
     for name in sorted(os.listdir(here)):
         if name.endswith(".py"):
@@ -50,7 +53,7 @@ def _compile_key(path):
     return h.hexdigest()[:16]
 
 
-def _compiled(path):
+def _compiled(path, edits=None):
     """(Compiler, program) of a rig. Compiling a production rig takes seconds: the result is kept on disk
     and read back the next time the same rig is opened."""
     import pickle
@@ -60,13 +63,13 @@ def _compiled(path):
             from ..app_paths import data_dir
             d = os.path.join(data_dir(), "maya_cache", "compiled")
             base = os.path.splitext(os.path.basename(path))[0][:40]
-            f = os.path.join(d, "%s_%s.pkl" % (base, _compile_key(path)))
+            f = os.path.join(d, "%s_%s.pkl" % (base, _compile_key(path, edits)))
             if os.path.exists(f):
                 with open(f, "rb") as fh:
                     return pickle.load(fh)
         except Exception:
             f = None if f is None else f
-    c = Compiler(path)
+    c = Compiler(path, edits)
     prog = c.compile()
     if f:
         try:
@@ -111,9 +114,10 @@ def _closest_triangle(pts, T, q):
 
 
 class RigProgram:
-    def __init__(self, path):
+    def __init__(self, path, edits=None):
         self.path = path
-        c, prog = _compiled(path)
+        self.edits = {k: sorted(v) for k, v in (edits or {}).items() if v}
+        c, prog = _compiled(path, self.edits or None)
         self.compiler = c
         self.warnings = c.warnings
         self.P = prog["P"]; self.V0 = prog["V"]; self.G0 = prog["G"]; self.D = prog["D"]; self.I = prog["I"]

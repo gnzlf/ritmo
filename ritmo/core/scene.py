@@ -12,6 +12,11 @@ from .graph import Rig
 from .animation import AnimCurve
 
 
+def _engine_part(edits):
+    """The reference edits that change the rig itself (it compiles with them)."""
+    return {k: sorted(v) for k, v in (edits or {}).items() if k in ("unlock", "keyable", "break") and v} or None
+
+
 class RigInstance:
     def __init__(self, rig, namespace):
         self.rig = rig
@@ -34,6 +39,11 @@ class RigInstance:
         self._topo = {}
         self._visible = True
         self.hidden_nodes = set()             # outliner eye: rig nodes hidden with everything under them
+        # Channel Box edits, like Maya's reference edits: {"lock", "hide", "nonkeyable"} made here, and
+        # {"unlock", "keyable", "break"} that change the rig (it is compiled again with them)
+        self.attr_edits = {}
+        self.muted = {}                        # Channel Box Mute: {cid: value held while muted}
+        self.ref_locked = False                # Reference Editor > Lock Reference: no edits at all
         self.root_parent = None                # the Maya shot group the rig sits in: {"tops": {node: {"start", "m"}}}
         self.layer_hidden = False              # hidden by a display layer (V off, or P off while playing)
         self.layer_locked = False              # display layer in template / reference mode: not selectable
@@ -329,7 +339,31 @@ class RigInstance:
             return evaluate_stepped(c, frame)
         return c.evaluate(frame)
 
+    # ---- Channel Box edits (Maya: lock / hide / keyable / mute / break connections)
+    def edit_set(self, kind):
+        return set(self.attr_edits.get(kind, ()))
+
+    def engine_edits(self):
+        return {k: sorted(self.attr_edits[k]) for k in ("unlock", "keyable", "break") if self.attr_edits.get(k)}
+
+    def set_edit(self, kind, cids, on=True):
+        cur = self.edit_set(kind)
+        cur = cur | set(cids) if on else cur - set(cids)
+        if cur:
+            self.attr_edits[kind] = sorted(cur)
+        else:
+            self.attr_edits.pop(kind, None)
+
+    def is_locked(self, cid):
+        return self.ref_locked or cid in self.attr_edits.get("lock", ())
+
+    def is_keyable(self, cid):
+        return not self.is_locked(cid) and cid not in self.attr_edits.get("nonkeyable", ())
+
     def base_value(self, cid, frame):
+        m = self.muted
+        if m and cid in m:
+            return m[cid]
         c = self.layer_curves[0].get(cid)
         if c is not None and c.keys:
             return self._ev(c, frame)
@@ -371,6 +405,8 @@ class RigInstance:
             for cid, c in self.layer_curves[li].items():
                 if c.keys:
                     vals[cid] = vals.get(cid, 0.0) + w * ev(c, frame)
+        if self.muted:
+            vals.update(self.muted)
         return vals
 
     def apply(self, frame, pending=None, settle=True):
@@ -456,12 +492,12 @@ class Scene:
         self.active_layer = 0      # 0 = base
 
     # ------------------------------------------------------------- rigs
-    def add_rig(self, path, namespace=None):
+    def add_rig(self, path, namespace=None, edits=None):
         with open(path, "r", encoding="utf-8") as f:
             head = f.read(400)
         if '"version": 2' in head or '"version":2' in head:
             from ..engine.adapter import EngineRig
-            rig = EngineRig(path)
+            rig = EngineRig(path, edits)
         else:
             rig = Rig(path)
         ns = namespace or rig.name
@@ -544,16 +580,18 @@ class Scene:
         return touched, nch, missing
 
     # ------------------------------------------------------------- references (Reference Editor)
-    def reload_rig(self, ri, path=None, source=None):
-        """Read a rig again (new version of the Maya file, or another file): the animation, statics, sculpt,
-        looks... stay on the controls that still exist."""
+    def reload_rig(self, ri, path=None, source=None, edits=None):
+        """Read a rig again (new version of the Maya file, or another file, or with other reference edits): the
+        animation, statics, sculpt, looks... stay on the controls that still exist."""
         old = self.rigs[ri]
         p = path or old.path
         with open(p, "r", encoding="utf-8") as f:
             head = f.read(400)
+        if edits is None:
+            edits = old.engine_edits()
         if '"version": 2' in head or '"version":2' in head:
             from ..engine.adapter import EngineRig
-            rig = EngineRig(p)
+            rig = EngineRig(p, edits)
         else:
             rig = Rig(p)
         inst = RigInstance(rig, old.namespace)
@@ -563,8 +601,14 @@ class Scene:
         inst.layer_curves = [{cid: c for cid, c in lc.items() if cid in rig.channels} for lc in old.layer_curves]
         inst.static.update({cid: v for cid, v in old.static.items() if cid in rig.channels})
         for k in ("rotate_orders", "mesh_vis", "driven", "look", "sculpt_on", "sculpt_weight", "visible", "active", "hidden_nodes",
-                  "root_parent"):
+                  "root_parent", "attr_edits", "muted", "ref_locked", "loaded", "layer_hidden", "layer_locked"):
             setattr(inst, k, getattr(old, k))
+        for cid, ch in rig.channels.items():        # channels the edits made keep the value they showed
+            if cid not in old.rig.channels and cid not in inst.static:
+                try:
+                    inst.static[cid] = float(ch.get())
+                except Exception:
+                    pass
         inst._import_state = old._import_state
         if old.skin_edits:
             inst.load_skin(old.serialize_skin())
@@ -845,15 +889,16 @@ class Scene:
         from . import polymesh as pm
         if kind not in pm.PRIMITIVES:
             raise ValueError("primitives: %s" % ", ".join(pm.PRIMITIVES))
+        params = pm.primitive_params(kind, float(size), **params)
         mesh = pm.PRIMITIVES[kind](**params)
-        mesh.points *= float(size)
         used = {m["name"] for m in self.models}
         base = name or "p%s" % kind.capitalize()
         k = 1
         while "%s%d" % (base, k) in used:
             k += 1
         m = {"name": "%s%d" % (base, k), "kind": kind, "mesh": mesh.to_dict(), "t": list(t or [0.0, 0.0, 0.0]),
-             "r": [0.0, 0.0, 0.0], "s": [1.0, 1.0, 1.0], "color": [0.62, 0.62, 0.62], "smooth": 0, "rev": 0}
+             "r": [0.0, 0.0, 0.0], "s": [1.0, 1.0, 1.0], "color": [0.62, 0.62, 0.62], "smooth": 0, "rev": 0,
+             "params": params}                # Maya construction history: polyCube1 width / subdivisions...
         self.checkpoint()
         self.models.append(m)
         self.rebuild_model_rig()
@@ -862,6 +907,38 @@ class Scene:
     def model(self, name):
         return next((m for m in self.models if m["name"] == name), None)
 
+    def _new_model(self, base, kind, mesh, nurbs, params, t):
+        used = {m["name"] for m in self.models}
+        k = 1
+        while "%s%d" % (base, k) in used:
+            k += 1
+        m = {"name": "%s%d" % (base, k), "kind": kind, "mesh": mesh, "nurbs": nurbs, "t": list(t or [0.0, 0.0, 0.0]),
+             "r": [0.0, 0.0, 0.0], "s": [1.0, 1.0, 1.0], "color": [0.62, 0.62, 0.62], "smooth": 0, "rev": 0}
+        if params:
+            m["params"] = params
+        self.checkpoint()
+        self.models.append(m)
+        self.rebuild_model_rig()
+        return m["name"]
+
+    def add_nurbs(self, kind, size=1.0, t=None, **params):
+        """Maya Create > NURBS Primitives: "sphere", "cylinder", "cone", "plane", "torus", "circle" (Maya's
+        defaults: Y axis, radius 1, 8 sections). Returns the model's name (nurbsSphere1...)."""
+        from . import nurbsgeo as ng
+        kind = kind if kind.startswith("nurbs") else "nurbs" + kind.capitalize()
+        if kind not in ng.INPUTS:
+            raise ValueError("NURBS primitives: %s" % ", ".join(ng.PRIMITIVES))
+        params = ng.primitive_params(kind, float(size), **params)
+        nb, cvs = ng.make_primitive(kind, **params)
+        return self._new_model(kind, kind, {"points": [list(map(float, c)) for c in cvs], "faces": []}, nb, params, t)
+
+    def add_curve(self, points, degree=3, ep=False, name=None):
+        """Maya CV Curve Tool (points are the CVs) / EP Curve Tool (the curve passes through the points)."""
+        from . import nurbsgeo as ng
+        nb, cvs = (ng.ep_curve if ep else ng.cv_curve)(points, degree)
+        return self._new_model(name or "curve", "epCurve" if ep else "cvCurve",
+                               {"points": [list(map(float, c)) for c in cvs], "faces": []}, nb, None, None)
+
     def set_model_mesh(self, name, mesh, checkpoint=True):
         """Replace a model's geometry (a modelling operation): undoable."""
         m = self.model(name)
@@ -869,6 +946,45 @@ class Scene:
             self.checkpoint()
         m["mesh"] = mesh.to_dict()
         m["rev"] = m.get("rev", 0) + 1
+        m.pop("params", None)                 # edited by hand: the creation inputs no longer rebuild it
+
+    def set_model_param(self, name, key, value, checkpoint=True):
+        """Channel Box INPUTS (Maya polyCube1.width, .subdivisionsWidth...): the primitive is built again."""
+        from . import polymesh as pm
+        m = self.model(name)
+        if m is None or not m.get("params") or key not in m["params"]:
+            return False
+        if checkpoint:
+            self.checkpoint()
+        params = dict(m["params"]); params[key] = value
+        if m.get("nurbs"):
+            from . import nurbsgeo as ng
+            params = ng.primitive_params(m["kind"], 1.0, **params)
+            nb, cvs = ng.make_primitive(m["kind"], **params)
+            m["nurbs"] = nb
+            m["mesh"] = {"points": [list(map(float, c)) for c in cvs], "faces": []}
+        else:
+            params = pm.primitive_params(m["kind"], 1.0, **params)
+            m["mesh"] = pm.PRIMITIVES[m["kind"]](**params).to_dict()
+        m["params"] = params
+        m["rev"] = m.get("rev", 0) + 1
+        return True
+
+    def model_history_name(self, name):
+        """Maya name of a model's creation node: pCube1 -> polyCube1."""
+        from . import polymesh as pm
+        m = self.model(name)
+        if m is None or not m.get("params"):
+            return None
+        digits = "".join(ch for ch in name if ch.isdigit()) or "1"
+        return "%s%s" % (self.model_inputs(name)[0], digits)
+
+    def model_inputs(self, name):
+        """(Maya creation node type, [(attribute, key, default)]) of a model with history."""
+        from . import polymesh as pm
+        from . import nurbsgeo as ng
+        m = self.model(name)
+        return (ng.INPUTS if m.get("nurbs") else pm.INPUTS)[m["kind"]]
 
     def delete_model(self, name):
         self.checkpoint()
@@ -882,6 +998,9 @@ class Scene:
         for m in self.models:
             e = {"name": m["name"], "points": m["mesh"]["points"], "faces": m["mesh"]["faces"],
                  "smooth": int(m.get("smooth", 0)), "curves": {}, "static": {}}
+            if m.get("nurbs"):                   # Maya: nurbsCurve / nurbsSurface (cmds.curve / cmds.surface)
+                from . import nurbsgeo as ng
+                e["nurbs"] = ng.maya_data(m["nurbs"], m["mesh"]["points"])
             for cid in (mr.rig.channels if mr is not None else []):
                 node, attr = cid.split(".", 1)
                 if node != m["name"]:
@@ -1273,7 +1392,8 @@ class Scene:
                            "agents": copy.deepcopy(self.crowd.get("agents", [])), "seed": self.crowd.get("seed", 1),
                            "visible": self.crowd.get("visible", True),
                            "graph": copy.deepcopy(self.crowd.get("graph"))} if self.crowd else {}),
-                "sets": copy.deepcopy(self.sets)}
+                "sets": copy.deepcopy(self.sets),
+                "attrEdits": [(copy.deepcopy(r.attr_edits), dict(r.muted), r.ref_locked) for r in self.rigs]}
 
     def checkpoint(self):
         state = self._state()
@@ -1334,6 +1454,16 @@ class Scene:
             r.layer_curves = [{k: c.copy() for k, c in lc.items()} for lc in lcs]   # stored states stay untouched
             r.static = dict(static)
             r._undo_copy = None
+        for ri, ae in enumerate(state.get("attrEdits", [])):
+            if ri >= len(self.rigs):
+                break
+            r = self.rigs[ri]
+            edits, muted, rl = ae
+            eng = {k: sorted(edits[k]) for k in ("unlock", "keyable", "break") if edits.get(k)}
+            r.attr_edits = copy.deepcopy(edits); r.muted = dict(muted); r.ref_locked = rl
+            prog = getattr(r.rig, "prog", None)
+            if prog is not None and eng != (prog.edits or {}):
+                self.reload_rig(ri, edits=eng)         # the rig as it was with those reference edits
         for r, sc in zip(self.rigs, state.get("sculpt", [])):
             r.sculpt = sc
         for r, sk in zip(self.rigs, state.get("skin", [])):
@@ -1430,6 +1560,12 @@ class Scene:
 
     def set_value(self, ri, cid, value, autokey=False):
         inst = self.rigs[ri]
+        if inst.is_locked(cid):                # Maya: a locked attribute (or a locked reference) keeps its value
+            return
+        if cid in inst.muted:
+            inst.muted[cid] = value
+            self.invalidate()
+            return
         ch = inst.rig.channels[cid]
         if ch.minv is not None:
             value = max(ch.minv, value)
@@ -1815,6 +1951,8 @@ class Scene:
         frame = self.frame if frame is None else frame
         inst = self.rigs[ri]
         for cid in cids:
+            if not inst.is_keyable(cid):       # Maya: locked / non-keyable attributes take no keys
+                continue
             v = self.current_value(ri, cid) if frame == self.frame else inst.channel_value(cid, frame)
             c = inst.curves.get(cid)
             if c is None:
@@ -1895,7 +2033,8 @@ class Scene:
                                  "meshVisibility": r.mesh_vis, "driven": r.driven, "look": r.look,
                                  "rootParent": getattr(r, "root_parent", None),
                                  "visible": bool(getattr(r, "_visible", True)),
-                                 "hiddenNodes": sorted(getattr(r, "hidden_nodes", ()) or ())})
+                                 "hiddenNodes": sorted(getattr(r, "hidden_nodes", ()) or ()),
+                                 "attrEdits": r.attr_edits, "muted": r.muted, "refLocked": r.ref_locked})
         data["layers"] = self.layers
         data["sets"] = self.sets
         data["selectionSets"] = self.selection_sets
@@ -1972,6 +2111,15 @@ class Scene:
                 p, _cached = mayashot.export_rig_cached(rd["source"])
         inst = self.add_rig(p, rd["namespace"])
         inst.source = rd.get("source")
+        return inst
+
+    def _load_attr_edits(self, ri, rd, reload=True):
+        inst = self.rigs[ri]
+        inst.attr_edits = {k: list(v) for k, v in (rd.get("attrEdits") or {}).items() if v}
+        inst.muted = {k: float(v) for k, v in (rd.get("muted") or {}).items()}
+        inst.ref_locked = bool(rd.get("refLocked", False))
+        if reload and inst.engine_edits():
+            inst = self.reload_rig(ri, edits=inst.engine_edits())
         return inst
 
     def _load_rig_extras(self, inst, rd):
@@ -2059,7 +2207,7 @@ class Scene:
             self.import_animation(ref_anim, reference=True)
         for k, rd in enumerate(data["rigs"]):
             if ref_anim:
-                inst = self.rigs[k]
+                inst = self._load_attr_edits(k, rd)
                 for cid, cd in rd.get("curves", {}).items():
                     if cid in inst.rig.channels:
                         inst.layer_curves[0][cid] = AnimCurve.from_dict(cd)
@@ -2076,8 +2224,9 @@ class Scene:
             p = rd["path"]
             if not os.path.exists(p):
                 p = os.path.join(base, os.path.basename(p))
-            inst = self.add_rig(p, rd["namespace"])
+            inst = self.add_rig(p, rd["namespace"], edits=_engine_part(rd.get("attrEdits")))
             inst.source = rd.get("source")
+            self._load_attr_edits(len(self.rigs) - 1, rd, reload=False)
             if rd.get("loaded") is False:
                 self._unload_after_load = getattr(self, "_unload_after_load", []) + [inst]
             if rd.get("sculpt"):
@@ -2189,7 +2338,11 @@ class Scene:
             for cid, v in r.static.items():
                 if cid not in curves and abs(v - r.rig.rest_values.get(cid, 0.0)) > 1e-9:
                     curves[cid] = {"keys": [[self.start, v, "auto", "auto", 0.0, 0.0]]}
-            data["rigs"].append({"namespace": r.namespace, "rigName": r.rig.name, "curves": curves, "channels": chans,
+            if r.attr_edits or r.muted or r.ref_locked:
+                extra_ = {"attrEdits": r.attr_edits, "muted": sorted(r.muted), "refLocked": r.ref_locked}
+            else:
+                extra_ = {}
+            data["rigs"].append({**extra_, "namespace": r.namespace, "rigName": r.rig.name, "curves": curves, "channels": chans,
                                  "rotateOrders": r.rotate_orders})
         with open(path, "w") as f:
             json.dump(data, f, indent=1)

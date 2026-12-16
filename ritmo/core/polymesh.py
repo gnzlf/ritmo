@@ -86,6 +86,34 @@ class PolyMesh:
 
 
 # ============================================================================ primitives (Maya defaults)
+# Maya's construction history (Channel Box INPUTS): node type and its attributes -> primitive parameters
+INPUTS = {
+    "cube": ("polyCube", [("width", "w", 1.0), ("height", "h", 1.0), ("depth", "d", 1.0),
+                          ("subdivisionsWidth", "sx", 1), ("subdivisionsHeight", "sy", 1), ("subdivisionsDepth", "sz", 1)]),
+    "plane": ("polyPlane", [("width", "w", 1.0), ("height", "h", 1.0),
+                            ("subdivisionsWidth", "sx", 10), ("subdivisionsHeight", "sy", 10)]),
+    "cylinder": ("polyCylinder", [("radius", "r", 1.0), ("height", "h", 2.0),
+                                  ("subdivisionsAxis", "sa", 20), ("subdivisionsHeight", "sh", 1)]),
+    "cone": ("polyCone", [("radius", "r", 1.0), ("height", "h", 2.0), ("subdivisionsAxis", "sa", 20)]),
+    "sphere": ("polySphere", [("radius", "r", 1.0), ("subdivisionsAxis", "sa", 20), ("subdivisionsHeight", "sh", 20)]),
+    "torus": ("polyTorus", [("radius", "R", 1.0), ("sectionRadius", "r", 0.5),
+                            ("subdivisionsAxis", "sa", 20), ("subdivisionsHeight", "sh", 20)]),
+}
+LENGTHS = {"w", "h", "d", "r", "R"}
+MIN_DIVS = {"sx": 1, "sy": 1, "sz": 1, "sa": 3, "sh": 1}
+
+
+def primitive_params(kind, size=1.0, **params):
+    """Full parameter set of a primitive (Maya defaults, lengths times size, overrides)."""
+    out = {}
+    for _attr, key, dv in INPUTS[kind][1]:
+        v = params.get(key, dv * size if key in LENGTHS else dv)
+        out[key] = int(max(MIN_DIVS.get(key, 1), round(v))) if isinstance(dv, int) else float(v)
+    if kind == "sphere":
+        out["sh"] = max(2, out["sh"])
+    return out
+
+
 def cube(w=1.0, h=1.0, d=1.0, sx=1, sy=1, sz=1):
     sx, sy, sz = max(1, int(sx)), max(1, int(sy)), max(1, int(sz))
     pts, idx, faces = [], {}, []
