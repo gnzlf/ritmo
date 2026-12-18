@@ -421,7 +421,8 @@ class RigInstance:
                 ch = rig.channels
                 pairs = [(ch[c].slot, v) for c, v in vals.items() if c in ch]
                 memo = self._vals_memo = (frame, np.fromiter((p_[0] for p_ in pairs), np.int64, len(pairs)),
-                                          np.fromiter((p_[1] for p_ in pairs), np.float64, len(pairs)), sig)
+                                          np.fromiter((p_[1] for p_ in pairs), np.float64, len(pairs)), sig,
+                                          {c: i for i, c in enumerate(c for c in vals if c in ch)})
             rig.prog.V[memo[1]] = memo[2]
             if pending:
                 rig.apply_values(pending)
@@ -1582,8 +1583,15 @@ class Scene:
             else:
                 self.pending[(ri, cid)] = value
         elif inst.active == 0:
+            # dragging an unkeyed control: the rig's other values at this frame stay valid, only this one changes
+            memo = getattr(inst, "_vals_memo", None)
+            keep = memo is not None and len(memo) > 4 and memo[0] == self.frame and cid in memo[4] \
+                and memo[3] == inst._anim_sig()
             inst.static[cid] = value - inst.layer_offset(cid, self.frame)
             self.invalidate()
+            if keep:
+                vals = memo[2].copy(); vals[memo[4][cid]] = value
+                inst._vals_memo = (memo[0], memo[1], vals, inst._anim_sig(), memo[4])
         elif autokey:
             inst.curves[cid] = AnimCurve()
             inst.curves[cid].set_key(self.frame, inst.to_layer_value(cid, self.frame, value))

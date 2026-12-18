@@ -109,6 +109,19 @@ def body():
     # Maya layout: the current frame block starts at the frame's tick
     w.goto(20); app.processEvents()
     check("frame f maps to the start of its cell", tl._rf(tl._x(20) + 1) == 20 and tl._rf(tl._x(20) - 1) == 19)
+    # every pixel of a drawn key's cell picks that frame, at any slider width (no key drawn off its cell)
+    bad = []
+    s0, e0 = s.start, s.end
+    for width, (a, b) in ((1373, (1, 60)), (911, (1, 120)), (600, (1, 37)), (1500, (101, 248))):
+        tl.resize(width, tl.height()); s.start, s.end = a, b
+        for f in range(a, b + 1):
+            x0, x1 = tl._cell(f)
+            if any(tl._rf(px + 0.5) != f for px in range(x0, x1)):
+                bad.append((width, f))
+    s.start, s.end = s0, e0
+    w.resize(1499, 950); w.resize(1500, 950)
+    app.processEvents()
+    check("each frame's cell (keys, ticks, clicks) is exact", not bad, str(bad[:5]))
     w.grab().save(os.path.join(OUT, "timeline.png"))
 
 

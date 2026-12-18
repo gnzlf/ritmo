@@ -35,6 +35,15 @@ def maya_name(ri, node):
 def long_name(ri, node):
     s = scene()
     inst = s.rigs[ri]
+    memo = inst.rig.__dict__.setdefault("_maya_long_names", {})   # the hierarchy of a loaded rig does not change
+    key = (inst.namespace, node)
+    hit = memo.get(key)
+    if hit is None:
+        hit = memo[key] = _long_name(inst, node)
+    return hit
+
+
+def _long_name(inst, node):
     nodes = getattr(inst.rig, "nodes", {})
     path = []
     n = nodes.get(node)

@@ -50,9 +50,20 @@ class Timeline(QtWidgets.QWidget):
         s = self.app.scene
         return (self.width() - 20) / max(1, s.end + 1 - s.start)
 
+    def _cell(self, f):
+        """Whole-pixel cell of frame f: [x0, x1). Ticks, keys, the current frame and clicks all use the same
+        rounded edges, so a key always sits exactly in its frame's cell."""
+        return int(round(self._x(f))), int(round(self._x(f + 1)))
+
     def _rf(self, x):
         s = self.app.scene
-        return int(max(s.start, min(s.end, math.floor(self._f(x)))))
+        f = math.floor(self._f(x))
+        x0, x1 = self._cell(f)
+        if x < x0:
+            f -= 1
+        elif x >= x1:
+            f += 1
+        return int(max(s.start, min(s.end, f)))
 
     # ------------------------------------------------------------------ targets
     def targets(self):
@@ -111,7 +122,7 @@ class Timeline(QtWidgets.QWidget):
                 break
         p.setPen(TICK)
         for f in range(s.start, s.end + 1):
-            x = self._x(f)
+            x = self._cell(f)[0] + 0.5
             if (f - s.start) % step == 0 or f == s.end:
                 p.drawLine(QtCore.QPointF(x, h - 14), QtCore.QPointF(x, h - 3))
                 p.setPen(NUM)
@@ -140,20 +151,23 @@ class Timeline(QtWidgets.QWidget):
         fpx = self._frame_px()
         if self.range:                                              # selected range (red band, Maya)
             a, b = self.range
-            x0 = self._x(a); x1 = self._x(b + 1)
+            x0 = self._cell(a)[0]; x1 = self._cell(b)[1]
             p.fillRect(QtCore.QRectF(x0, 0, x1 - x0, h), RANGE)
             p.setPen(QtGui.QPen(RANGE_EDGE, 1))
             p.drawRect(QtCore.QRectF(x0, 0, x1 - x0, h - 1))
             self._draw_handles(p, x0, x1, h, RANGE_EDGE)
-        # key ticks: a frame wide when zoomed in, never thinner than 2 px (Maya)
-        kw = max(2.0, min(fpx * 0.5, 8.0))
+        # key ticks (Maya): they fill their frame's cell when zoomed in, a 2 px line when zoomed out; whole pixels
         cur = s.frame
         for t in self.key_times():
-            x = self._x(t)
-            p.fillRect(QtCore.QRectF(x, 2, kw, h - 6), KEY_CUR if abs(t - cur) < 1e-6 else KEY)
-        x = self._x(cur)                                            # current frame block + number
-        bw = max(3.0, fpx)
-        p.fillRect(QtCore.QRectF(x, 0, bw, h), theme.qcolor("tl_cursor", 120))
+            if abs(t - round(t)) < 1e-6:
+                x0, x1 = self._cell(int(round(t)))
+                kw = x1 - x0 - 1 if x1 - x0 >= 4 else 2
+            else:                                                   # a key between frames: a thin line there
+                x0, kw = int(round(self._x(t))), 2
+            p.fillRect(QtCore.QRect(x0, 2, max(2, kw), h - 6), KEY_CUR if abs(t - cur) < 1e-6 else KEY)
+        x0, x1 = self._cell(int(cur))                               # current frame block + number
+        x, bw = x0, max(3, x1 - x0)
+        p.fillRect(QtCore.QRect(x, 0, bw, h), theme.qcolor("tl_cursor", 120))
         p.setPen(QtGui.QColor(240, 240, 240) if theme.qcolor("tl_cursor").lightness() < 100 else QtGui.QColor(20, 20, 20))
         f_ = p.font(); f_.setBold(True); p.setFont(f_)
         p.drawText(QtCore.QPointF(x + bw + 3, 13), str(int(cur)))
@@ -201,7 +215,7 @@ class Timeline(QtWidgets.QWidget):
     def _zone(self, x):
         if not self.range:
             return None
-        x0 = self._x(self.range[0]); x1 = self._x(self.range[1] + 1)
+        x0 = self._cell(self.range[0])[0]; x1 = self._cell(self.range[1])[1]
         tol = 6
         if abs(x - x0) <= tol and x1 - x0 > 2 * tol:
             return "scale-l"
@@ -235,6 +249,7 @@ class Timeline(QtWidgets.QWidget):
             return
         self.range = None
         self._op = {"kind": "scrub"}
+        self._last_scrub = None
         self._scrub(x)
 
     def mouseDoubleClickEvent(self, e):
@@ -280,7 +295,11 @@ class Timeline(QtWidgets.QWidget):
         self.update()
 
     def _scrub(self, x):
-        self.frameChanged.emit(self._rf(x))
+        f = self._rf(x)
+        if f == int(self.app.scene.frame) and getattr(self, "_last_scrub", None) == f:
+            return                                    # same frame: nothing to evaluate again (steadier scrub)
+        self._last_scrub = f
+        self.frameChanged.emit(f)
 
     # ------------------------------------------------------------------ MMB: carry the pose
     def _begin_hold(self):

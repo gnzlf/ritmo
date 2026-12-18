@@ -335,7 +335,7 @@ def ls(*args, **kw):
         return B.long_name(ri, n) if long_ else B.maya_name(ri, n)
     if typ and types & {"animLayer", "camera", "mesh", "nurbsCurve", "reference", "objectSet", "container",
                         "locator", "parentConstraint", "constraint", "animBlendNodeBase", "displayLayer",
-                        "shadingEngine", "skinCluster", "ikHandle"}:
+                        "shadingEngine", "skinCluster", "ikHandle", "dagContainer"}:
         return []
     if typ and types & {"animCurve", "animCurveTL", "animCurveTA", "animCurveTU"}:
         s = B.scene()
@@ -358,7 +358,11 @@ def ls(*args, **kw):
             out = [o for o in out if nodeType(o) in types]
         return out
     if not args:
-        out = [name(ri, n) for ri, n in _all_nodes()]
+        nodes = _all_nodes()
+        if types:                                   # filter on the nodes themselves, not their names (faster)
+            nodes = [(ri, n) for ri, n in nodes if _node_type(ri, n) in types]
+            types = set()
+        out = [name(ri, n) for ri, n in nodes]
     else:
         for a in _list(args):
             a = str(a)
