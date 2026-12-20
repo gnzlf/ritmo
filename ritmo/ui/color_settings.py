@@ -6,6 +6,7 @@ Maya Classic, High Contrast), Import / Export of the palette as JSON. Every chan
 """
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import DragInt
 from . import theme
 
 
@@ -159,7 +160,7 @@ class ColorSettings(QtWidgets.QDialog):
         for text, fn in (("Import…", self._import), ("Export…", self._export), ("Reset to Preset", self._reset_all)):
             b = QtWidgets.QPushButton(text); b.clicked.connect(fn); bot.addWidget(b)
         bot.addStretch(1)
-        close = QtWidgets.QPushButton("Close"); close.clicked.connect(self.close); bot.addWidget(close)
+        close = self.close_btn = QtWidgets.QPushButton("Close"); close.clicked.connect(self.close); bot.addWidget(close)
         outer.addLayout(bot)
 
         theme.notifier.changed.connect(self.sync)
@@ -169,7 +170,7 @@ class ColorSettings(QtWidgets.QDialog):
         h = QtWidgets.QHBoxLayout()
         lab = QtWidgets.QLabel("Interface font size")
         lab.setMinimumWidth(190); lab.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-        self.font_size = QtWidgets.QSpinBox()
+        self.font_size = DragInt()
         self.font_size.setRange(9, 18)
         self.font_size.setSuffix(" px")
         self.font_size.valueChanged.connect(lambda v: theme.set_option("ui_font_size", v))

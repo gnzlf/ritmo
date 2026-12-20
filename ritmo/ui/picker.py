@@ -3,6 +3,7 @@
 Body / Face pages, colors by side (L blue, R red, center yellow), click / Shift / Ctrl / box selection,
 edit mode to move buttons; the layout is saved next to the rig as <rig>.picker.json.
 """
+import copy
 import json
 import os
 
@@ -193,7 +194,11 @@ class PickerPanel(QtWidgets.QWidget):
                     return json.load(f)
             except Exception:
                 pass
-        return self._auto_layout(ri)
+        inst = self.app.scene.rigs[ri]               # same rig, same controls: the layout made before
+        key = (getattr(inst, "path", None), inst.namespace, tuple(n.name for n in inst.rig.controls))
+        if getattr(self, "_auto_memo", (None,))[0] != key:
+            self._auto_memo = (key, self._auto_layout(ri))
+        return copy.deepcopy(self._auto_memo[1])
 
     def rebuild(self):
         s = self.app.scene

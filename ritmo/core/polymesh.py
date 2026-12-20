@@ -15,19 +15,39 @@ import numpy as np
 
 
 class PolyMesh:
-    def __init__(self, points, faces):
+    def __init__(self, points, faces, uvs=None, fuv=None):
         self.points = np.asarray(points, float).reshape(-1, 3)
         self.faces = [list(map(int, f)) for f in faces]
+        self.uvs = None if uvs is None else np.asarray(uvs, float).reshape(-1, 2)   # Maya map1
+        self.fuv = None if fuv is None else [list(map(int, f)) for f in fuv]
+
+    def has_uvs(self):
+        return (self.uvs is not None and self.fuv is not None and len(self.uvs) and len(self.fuv) == len(self.faces)
+                and all(len(a) == len(b) for a, b in zip(self.fuv, self.faces)))
 
     def copy(self):
+        # operations change the faces: UVs are carried over by the scene (ritmo.core.uvs.carry)
         return PolyMesh(self.points.copy(), [list(f) for f in self.faces])
 
     def to_dict(self):
-        return {"points": np.round(self.points, 6).tolist(), "faces": self.faces}
+        d = {"points": np.round(self.points, 6).tolist(), "faces": self.faces}
+        if self.has_uvs():
+            d["uvs"] = np.round(self.uvs, 6).tolist()
+            d["fuv"] = self.fuv
+        return d
 
     @classmethod
     def from_dict(cls, d):
+        from .uvs import valid
+        if valid(d):
+            return cls(d["points"], d["faces"], d["uvs"], d["fuv"])
         return cls(d["points"], d["faces"])
+
+    def corner_uvs(self):
+        """UV of every face corner in face order (what triangles() emits), or None."""
+        if not self.has_uvs():
+            return None
+        return self.uvs[[i for f in self.fuv for i in f]].astype(np.float32).reshape(-1, 2)
 
     # ------------------------------------------------------------------ topology helpers
     def edges(self):
@@ -218,7 +238,13 @@ def torus(R=1.0, r=0.5, sa=20, sh=20):
             a = i * sh + j; b = i * sh + (j + 1) % sh
             c = ((i + 1) % sa) * sh + (j + 1) % sh; d = ((i + 1) % sa) * sh + j
             faces.append([a, d, c, b])
-    return _outward(PolyMesh(pts, faces))
+    m = PolyMesh(pts, faces)
+    for fi, f in enumerate(m.faces):                   # outward from the tube, not the torus centre
+        fc = m.face_center(fi)
+        t = math.atan2(-fc[2], fc[0])
+        if np.dot(m.face_normal(fi), fc - np.array([R * math.cos(t), 0.0, -R * math.sin(t)])) < 0:
+            m.faces[fi] = f[::-1]
+    return m
 
 
 PRIMITIVES = {"cube": cube, "plane": plane, "cylinder": cylinder, "cone": cone, "sphere": sphere, "torus": torus}
@@ -511,5 +537,16 @@ def smooth(m, levels=1):
                 e_next = eidx[(min(v, f[(i + 1) % k]), max(v, f[(i + 1) % k]))]
                 e_prev = eidx[(min(v, f[i - 1]), max(v, f[i - 1]))]
                 faces.append([v, base_e + e_next, base_f + fi, base_e + e_prev])
-        m = PolyMesh(pts, faces)
+        uvs = fuv = None
+        if m.has_uvs():                                 # UVs subdivided linearly (Maya: smooth UVs off)
+            uvs, fuv = [], []
+            for fi, f in enumerate(F):
+                q = m.uvs[m.fuv[fi]]
+                c = q.mean(0)
+                k = len(f)
+                for i in range(k):
+                    b = len(uvs)
+                    uvs += [q[i], (q[i] + q[(i + 1) % k]) / 2, c, (q[i] + q[i - 1]) / 2]
+                    fuv.append([b, b + 1, b + 2, b + 3])
+        m = PolyMesh(pts, faces, uvs, fuv)
     return m

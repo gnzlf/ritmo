@@ -139,7 +139,7 @@ def load(path, time=None):
         meshes.append({"name": xf.GetName(), "path": str(xf.GetPath()), "points": pts.astype(np.float32), "tris": tri,
                        "normals": None if N is None else N.astype(np.float32),
                        "uv": None if uv is None else np.asarray(uv, np.float32).reshape(-1, 2),
-                       "tri_mat": face_mat[poly_rep], "materials": mats})
+                       "tri_mat": face_mat[poly_rep], "tri_face": poly_rep, "materials": mats})
     return meshes, cameras(stage, C)
 
 

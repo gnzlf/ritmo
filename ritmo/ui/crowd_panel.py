@@ -5,6 +5,7 @@ import math
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import DragInt, DragSpin
 from ..core import crowd as cr
 
 
@@ -52,35 +53,35 @@ class CrowdPanel(QtWidgets.QWidget):
         self.place = QtWidgets.QComboBox(); self.place.addItems(["Pivot", "Bottom", "Top"])
         self.place.setToolTip("Where on each object: its pivot (a seat), the bottom (standing next to it) or the top")
         f.addRow("Place at", self.place)
-        self.count = QtWidgets.QSpinBox(); self.count.setRange(1, 20000); self.count.setValue(50)
+        self.count = DragInt(); self.count.setRange(1, 20000); self.count.setValue(50)
         f.addRow("Count (area)", self.count)
-        self.size_w = QtWidgets.QDoubleSpinBox(); self.size_w.setRange(1, 1e6); self.size_w.setValue(2000)
-        self.size_d = QtWidgets.QDoubleSpinBox(); self.size_d.setRange(1, 1e6); self.size_d.setValue(1000)
+        self.size_w = DragSpin(); self.size_w.setRange(1, 1e6); self.size_w.setValue(2000)
+        self.size_d = DragSpin(); self.size_d.setRange(1, 1e6); self.size_d.setValue(1000)
         hw = QtWidgets.QHBoxLayout(); hw.addWidget(self.size_w); hw.addWidget(self.size_d)
         f.addRow("Area width / depth", hw)
-        self.min_d = QtWidgets.QDoubleSpinBox(); self.min_d.setRange(0, 1e5); self.min_d.setValue(60)
+        self.min_d = DragSpin(); self.min_d.setRange(0, 1e5); self.min_d.setValue(60)
         f.addRow("Min distance", self.min_d)
         self.face = QtWidgets.QComboBox(); self.face.addItems(["Face a point", "Random direction", "Object's own direction"])
         f.addRow("Facing", self.face)
-        self.fx = QtWidgets.QDoubleSpinBox(); self.fz = QtWidgets.QDoubleSpinBox()
+        self.fx = DragSpin(); self.fz = DragSpin()
         for w in (self.fx, self.fz):
             w.setRange(-1e6, 1e6)
         hf = QtWidgets.QHBoxLayout(); hf.addWidget(self.fx); hf.addWidget(self.fz)
         f.addRow("Point x / z", hf)
-        self.yoff = QtWidgets.QDoubleSpinBox(); self.yoff.setRange(-1e5, 1e5)
+        self.yoff = DragSpin(); self.yoff.setRange(-1e5, 1e5)
         f.addRow("Height offset", self.yoff)
-        self.yaw_j = QtWidgets.QDoubleSpinBox(); self.yaw_j.setRange(0, 180); self.yaw_j.setValue(15); self.yaw_j.setSuffix("°")
+        self.yaw_j = DragSpin(); self.yaw_j.setRange(0, 180); self.yaw_j.setValue(15); self.yaw_j.setSuffix("°")
         f.addRow("Turn variation", self.yaw_j)
-        self.pos_j = QtWidgets.QDoubleSpinBox(); self.pos_j.setRange(0, 1e4); self.pos_j.setValue(0)
+        self.pos_j = DragSpin(); self.pos_j.setRange(0, 1e4); self.pos_j.setValue(0)
         f.addRow("Position jitter", self.pos_j)
-        self.sc0 = QtWidgets.QDoubleSpinBox(); self.sc1 = QtWidgets.QDoubleSpinBox()
+        self.sc0 = DragSpin(); self.sc1 = DragSpin()
         for w, v in ((self.sc0, 0.95), (self.sc1, 1.05)):
             w.setRange(0.1, 10); w.setSingleStep(0.01); w.setValue(v)
         hs = QtWidgets.QHBoxLayout(); hs.addWidget(self.sc0); hs.addWidget(self.sc1)
         f.addRow("Scale min / max", hs)
-        self.off_max = QtWidgets.QSpinBox(); self.off_max.setRange(0, 10000); self.off_max.setValue(40)
+        self.off_max = DragInt(); self.off_max.setRange(0, 10000); self.off_max.setValue(40)
         f.addRow("Time offset up to", self.off_max)
-        self.seed = QtWidgets.QSpinBox(); self.seed.setRange(1, 2 ** 31 - 1); self.seed.setValue(1)
+        self.seed = DragInt(); self.seed.setRange(1, 2 ** 31 - 1); self.seed.setValue(1)
         f.addRow("Seed", self.seed)
         lay.addLayout(f)
         tip = QtWidgets.QLabel("Variants and clips used: the ones selected in the lists (none selected = all).")
@@ -145,7 +146,7 @@ class CrowdPanel(QtWidgets.QWidget):
             inst = s.rigs[ri]
             path = getattr(inst.rig, "path", None)
             if not path or getattr(inst.rig, "is_deformer_rig", False) or getattr(inst.rig, "is_constraint_rig", False) or \
-                    getattr(inst.rig, "is_light_rig", False) or getattr(inst.rig, "is_model_rig", False):
+                    getattr(inst.rig, "is_light_rig", False) or getattr(inst.rig, "is_cam_rig", False) or getattr(inst.rig, "is_warp_rig", False) or getattr(inst.rig, "is_model_rig", False):
                 continue
             s.checkpoint()
             cr.add_source(s, path, inst.namespace.split(":")[-1], getattr(inst, "source", None))

@@ -95,7 +95,9 @@ def main():
     datas = [(os.path.join(ROOT, "maya_plugin"), "maya_plugin"),
              (os.path.join(ROOT, "prism_plugin"), "prism_plugin"), (icon.replace(".ico", ".png"), "."),
              (os.path.join(ROOT, "examples"), "examples"), (os.path.join(ROOT, "docs"), "docs"),
-             (os.path.join(ROOT, "ritmo", "engine", "data"), os.path.join("ritmo", "engine", "data"))]   # deformer tables
+             (os.path.join(ROOT, "ritmo", "engine", "data"), os.path.join("ritmo", "engine", "data")),   # deformer tables
+             (os.path.join(ROOT, "ritmo", "core", "shading_nodes.json"), os.path.join("ritmo", "core")),
+             (os.path.join(ROOT, "ritmo", "core", "camera_attrs.json"), os.path.join("ritmo", "core"))]
     if os.path.isdir(os.path.join(ROOT, "samples")):
         datas.append((os.path.join(ROOT, "samples"), "samples"))
     spec = os.path.join(BUILD, "toolanim.spec")

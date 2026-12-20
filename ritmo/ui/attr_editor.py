@@ -4,6 +4,7 @@ import os
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import DragSpin, dragging
 from .panels import display_value, internal_value
 
 ORDER_NAMES = ["xyz", "yzx", "zxy", "xzy", "yxz", "zyx"]
@@ -25,7 +26,7 @@ class Section(QtWidgets.QWidget):
         self.head.setArrowType(QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow)
         self.head.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.head.setObjectName("aeSection")
-        self.body = QtWidgets.QWidget()
+        self.body = QtWidgets.QWidget(self)           # a child from the start: shown alone it would flash as a window
         self.form = QtWidgets.QGridLayout(self.body)
         self.form.setContentsMargins(8, 4, 6, 4)
         self.form.setHorizontalSpacing(6)
@@ -103,24 +104,64 @@ class AttributeEditor(QtWidgets.QWidget):
         if not self.isVisible():                 # behind another tab: catch up when shown
             self._dirty = True
             return
+        if getattr(self.app, "_ae_camera", None) is not None:
+            key = ("camera", self.app._ae_camera)
+            if force or key != self._key:
+                self._key = key
+                self.rebuild(force=True)
+            else:
+                self.app.camera_panel.refresh()
+            return
         sel = self.app.selection
         geo = list(getattr(self.app, "geo_selection", []) or [])
         ins = getattr(self.app, "_inspected", None)
         if ins is not None and ins[0] < len(self.app.scene.rigs):
             key = ("node",) + tuple(ins)
         else:
-            key = ("geo", tuple(geo[-1])) if geo and getattr(self.app, "_last_sel_kind", "") == "geo" else \
-                (tuple(sel[-1]) if sel else None)
+            ss = getattr(self.app.viewport, "set_sel", None)
+            key = ("set", tuple(ss)) if ss is not None and not sel else ("geo", tuple(geo[-1])) if geo and getattr(self.app, "_last_sel_kind", "") == "geo" else \
+                (tuple(sel[-1]) + (getattr(self.app, "geo_clicked", None),) if sel else None)
         if force or key != self._key:
             self._key = key
             self.rebuild(force=True)
         else:
             self.refresh_values()
 
+    def _cam_sel(self):
+        """The selected camera made in toolanim, or None."""
+        sel = self.app.selection
+        if not sel or sel[-1][0] >= len(self.app.scene.rigs):
+            return None
+        inst = self.app.scene.rigs[sel[-1][0]]
+        return sel[-1][1] if getattr(inst.rig, "is_cam_rig", False) and self.app.scene.cam(sel[-1][1]) else None
+
+    def _take_camera_panel(self):
+        """The camera panel is one widget kept by the app: never deleted with the scroll area's contents."""
+        cp = getattr(self.app, "camera_panel", None)
+        if cp is not None and self.scroll.widget() is cp:
+            self.scroll.takeWidget()
+            cp.setParent(None)
+            cp.hide()
+
     def rebuild(self, force=False):
+        self._take_camera_panel()
         self._updating = True
         self.fields = {}
         sel = self.app.selection
+        if isinstance(self._key, tuple) and self._key and self._key[0] == "camera":
+            cp = self.app.camera_panel
+            name = cp.cam().name
+            self.name.setText(name)
+            self.tabs.blockSignals(True)
+            while self.tabs.count():
+                self.tabs.removeTab(0)
+            self.tabs.addTab(name + "Shape")               # Maya: the camera's attributes live on its shape
+            self.tabs.blockSignals(False)
+            self.scroll.setWidget(cp)
+            cp.show()
+            cp.refresh()
+            self._updating = False
+            return
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -131,6 +172,12 @@ class AttributeEditor(QtWidgets.QWidget):
             while self.tabs.count():
                 self.tabs.removeTab(0)
             self._node_view(lay, ri, nm)
+            lay.addStretch(1)
+            self.scroll.setWidget(w)
+            self._updating = False
+            return
+        if isinstance(self._key, tuple) and self._key and self._key[0] == "set":
+            self._set_view(lay, *self._key[1])
             lay.addStretch(1)
             self.scroll.setWidget(w)
             self._updating = False
@@ -157,6 +204,9 @@ class AttributeEditor(QtWidgets.QWidget):
         node = inst.rig.nodes[name]
         self.name.setText(name)
         names = [name, name + "Shape", "materials", "all attributes"]
+        cam = self._cam_sel()
+        if getattr(inst.rig, "is_cam_rig", False):
+            names = [name, name + "Shape"] if cam else [name]
         self.tabs.blockSignals(True)
         if [self.tabs.tabText(i) for i in range(self.tabs.count())] != names:
             cur = self.tabs.currentIndex()
@@ -164,9 +214,17 @@ class AttributeEditor(QtWidgets.QWidget):
                 self.tabs.removeTab(0)
             for n in names:
                 self.tabs.addTab(n)
-            self.tabs.setCurrentIndex(max(0, min(cur, 3)))
+            self.tabs.setCurrentIndex(1 if cam else max(0, min(cur, len(names) - 1)))      # Maya: a camera opens on its shape
         self.tabs.blockSignals(False)
         tab = self.tabs.currentIndex()
+        if cam and tab == 1:
+            w.deleteLater()
+            cp = self.app.camera_panel
+            self.scroll.setWidget(cp)
+            cp.show()
+            cp.refresh()
+            self._updating = False
+            return
         if tab == 0:
             self._transform_tab(lay, ri, inst, node)
         elif tab == 1:
@@ -227,7 +285,7 @@ class AttributeEditor(QtWidgets.QWidget):
             f = QtWidgets.QComboBox(); f.addItems(list(ch.enum))
             f.currentIndexChanged.connect(lambda i, r=ri, c=cid: self._set(r, c, float(i)))
         else:
-            f = QtWidgets.QDoubleSpinBox()
+            f = DragSpin()
             f.setDecimals(3); f.setRange(-1e7, 1e7); f.setKeyboardTracking(False)
             f.setObjectName("noArrows")
             f.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
@@ -239,6 +297,7 @@ class AttributeEditor(QtWidgets.QWidget):
             if ch.maxv is not None:
                 f.setMaximum(display_value(ch, ch.maxv))
             f.valueChanged.connect(lambda v, r=ri, c=cid, h=ch: self._set(r, c, internal_value(h, v)))
+            f.dragFinished.connect(lambda: self.app.pose_changed(True))
         self.fields[(ri, cid)] = (f, ch)
         return f
 
@@ -266,13 +325,14 @@ class AttributeEditor(QtWidgets.QWidget):
         sec.add("Rotate Order", ro)
         lay.addWidget(sec)
         extra = [(cid, ch) for cid, ch in inst.rig.channels.items()
-                 if cid.startswith(name + ".") and not any(cid.endswith("." + a + x) for a in ("translate", "rotate", "scale") for x in "XYZ")]
+                 if cid.startswith(name + ".") and cid not in getattr(inst.rig, "ae_only", ()) and not any(cid.endswith("." + a + x) for a in ("translate", "rotate", "scale") for x in "XYZ")]
         if extra:
             sec = Section("Extra Attributes")
             for cid, ch in extra:
                 sec.add(ch.nice, self._field(ri, cid, ch))
             lay.addWidget(sec)
-        lim = [(cid, ch) for cid, ch in inst.rig.channels.items() if cid.startswith(name + ".") and (ch.minv is not None or ch.maxv is not None)]
+        lim = [(cid, ch) for cid, ch in inst.rig.channels.items() if cid.startswith(name + ".")
+               and cid not in getattr(inst.rig, "ae_only", ()) and (ch.minv is not None or ch.maxv is not None)]
         sec = Section("Limit Information", expanded=False)
         if not lim:
             sec.add("", QtWidgets.QLabel("no limits"))
@@ -328,16 +388,52 @@ class AttributeEditor(QtWidgets.QWidget):
         vis.toggled.connect(set_vis)
         sec.add("Visibility", vis)
         lay.addWidget(sec)
-        sh = m.get("shading") or (m.get("src") or {}).get("shading")
-        mats = (sh or {}).get("materials", []) if isinstance(sh, dict) else []
-        sec = Section("Materials")
-        if not mats:
-            sec.add("", QtWidgets.QLabel("no material information"))
-        for md in mats:
-            b = _swatch(md.get("color"))
-            b.clicked.connect(lambda _=False, r=ri, n=md.get("name", "material"), bb=b: self._pick_mat_color(r, n, bb))
-            sec.add(md.get("name", "material"), b)
+        self._shaders(lay)
+
+    def _set_view(self, lay, si, path):
+        """An object of a referenced set: where it comes from and its materials."""
+        st = self.app.scene.sets[si] if si < len(self.app.scene.sets) else {}
+        short = path.split("/")[-1] or str(st.get("name", "set"))
+        self.name.setText(short)
+        self.tabs.blockSignals(True)
+        while self.tabs.count():
+            self.tabs.removeTab(0)
+        self.tabs.addTab(short)
+        self.tabs.blockSignals(False)
+        sec = Section("Mesh" if self.app.viewport._set_mesh(si, path) is not None else "Group")
+        sec.add("Set", QtWidgets.QLabel(str(st.get("name", ""))))
+        lab = QtWidgets.QLabel(path); lab.setWordWrap(True)
+        sec.add("Path", lab)
         lay.addWidget(sec)
+        self._shaders(lay)
+
+    def _shaders(self, lay, expanded=3):
+        """The materials of what is selected with all their attributes (Maya: the shader tabs next to the shape)."""
+        from . import hypershade as hy
+        mats = hy.selected_shaders(self.app)
+        if not mats:
+            sec = Section("Materials")
+            sec.add("", QtWidgets.QLabel("This object has no material: assign one in the Hypershade"))
+            lay.addWidget(sec)
+        for k, (nm, md) in enumerate(mats):
+            lay.addWidget(self._shader_section(nm, md, k < expanded))
+        b = QtWidgets.QPushButton("Show in Hypershade")
+        b.clicked.connect(lambda: hy.open_hypershade(self.app))
+        lay.addWidget(b)
+
+    def _shader_section(self, nm, md, expanded):
+        """One material; its editor is built when the section is opened (characters can have dozens)."""
+        from . import hypershade as hy
+        sec = Section(nm, expanded=expanded)
+
+        def fill(on=True, sec=sec):
+            if on and not sec.row:
+                ed = hy.MaterialAttrs(self.app, nm, md)
+                sec.form.addWidget(ed, 0, 0, 1, 2); sec.row = 1
+        sec.head.toggled.connect(fill)
+        if expanded:
+            fill()
+        return sec
 
     def _materials(self, inst):
         """name -> (material dicts sharing that name across the character's meshes, mesh names)."""
@@ -351,37 +447,29 @@ class AttributeEditor(QtWidgets.QWidget):
         return out
 
     def _materials_tab(self, lay, ri, inst):
+        from . import hypershade as hy
+        first = hy.selected_shaders(self.app)            # the mesh that was clicked goes first, open
+        for nm, md in first:
+            lay.addWidget(self._shader_section(nm, md, len(first) <= 3))
         mats = self._materials(inst)
-        if not mats:
+        seen = {nm for nm, _md in first}
+        for mname in sorted(mats):
+            if mname in seen:
+                continue
+            mds, meshes = mats[mname]
+            sec = self._shader_section(mname, mds[0], False)
+            sec.head.setToolTip(", ".join(sorted(set(meshes)))[:300])
+            lay.addWidget(sec)
+        if not mats and not first:
             lab = QtWidgets.QLabel("This character has no material information (re-open the Maya scene to export it).")
             lab.setWordWrap(True); lab.setStyleSheet("color: #9a9a9a; padding: 8px;")
             lay.addWidget(lab)
-            return
-        for mname in sorted(mats):
-            mds, meshes = mats[mname]
-            md = mds[0]
-            sec = Section(mname, expanded=len(mats) <= 6)
-            b = _swatch(md.get("color"))
-            b.clicked.connect(lambda _=False, r=ri, n=mname, bb=b: self._pick_mat_color(r, n, bb))
-            sec.add("Color", b)
-            row = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(row); h.setContentsMargins(0, 0, 0, 0)
-            t = QtWidgets.QLineEdit(md.get("texture") or ""); t.setPlaceholderText("(no texture)")
-            t.editingFinished.connect(lambda r=ri, n=mname, tt=t: self._set_mat(r, n, "texture", tt.text().strip() or None))
-            br = QtWidgets.QPushButton("…"); br.setFixedWidth(26)
-            br.clicked.connect(lambda _=False, r=ri, n=mname, tt=t: self._browse_tex(r, n, tt))
-            h.addWidget(t, 1); h.addWidget(br)
-            sec.add("Texture", row)
-            wsp = QtWidgets.QDoubleSpinBox(); wsp.setRange(0, 4); wsp.setDecimals(3); wsp.setSingleStep(0.05)
-            wsp.setValue(float(md.get("weight", 1.0) or 1.0)); wsp.setKeyboardTracking(False)
-            wsp.valueChanged.connect(lambda v, r=ri, n=mname: self._set_mat(r, n, "weight", float(v)))
-            sec.add("Diffuse weight", wsp)
-            lab = QtWidgets.QLabel(", ".join(sorted(set(meshes)))[:200]); lab.setWordWrap(True)
-            lab.setStyleSheet("color: #9a9a9a;")
-            sec.add("Meshes", lab)
-            lay.addWidget(sec)
 
     # ------------------------------------------------------------------ values
     def refresh_values(self):
+        if self.scroll.widget() is getattr(self.app, "camera_panel", None) and self.scroll.widget() is not None:
+            self.app.camera_panel.refresh()
+            return
         if not self.fields:
             return
         self._updating = True
@@ -419,7 +507,7 @@ class AttributeEditor(QtWidgets.QWidget):
         s = self.app.scene
         s.checkpoint()
         s.set_value(ri, cid, v, autokey=self.app.autokey)
-        self.app.pose_changed(True)
+        self.app.pose_changed(not dragging())
 
     def _rotate_order(self, ri, name, ro):
         if self._updating:
@@ -441,31 +529,4 @@ class AttributeEditor(QtWidgets.QWidget):
         inst.apply_look()
         _paint_swatch(b, col)
         self.app.viewport.rebuild()
-        self.app.viewport.update()
-
-    def _pick_mat_color(self, ri, mname, b):
-        inst = self.app.scene.rigs[ri]
-        md = self._materials(inst)[mname][0][0]
-        c = md.get("color") or [0.5, 0.5, 0.5]
-        q = QtWidgets.QColorDialog.getColor(QtGui.QColor.fromRgbF(*[min(1.0, max(0.0, x)) for x in c[:3]]), self, mname)
-        if not q.isValid():
-            return
-        self._set_mat(ri, mname, "color", [q.redF(), q.greenF(), q.blueF()])
-        _paint_swatch(b, [q.redF(), q.greenF(), q.blueF()])
-
-    def _browse_tex(self, ri, mname, field):
-        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Texture", os.path.dirname(field.text() or ""),
-                                                     "Images (*.png *.jpg *.jpeg *.tif *.tiff *.tga *.exr *.bmp)")
-        if p:
-            field.setText(p)
-            self._set_mat(ri, mname, "texture", p)
-
-    def _set_mat(self, ri, mname, key, value):
-        if self._updating:
-            return
-        inst = self.app.scene.rigs[ri]
-        inst.look.setdefault("materials", {}).setdefault(mname, {})[key] = value
-        inst.apply_look()
-        for g in self.app.viewport.mesh_gpu:          # draw lists are rebuilt with the new material
-            g.pop("_dl", None)
         self.app.viewport.update()

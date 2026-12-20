@@ -13,8 +13,10 @@ from .animation import AnimCurve
 
 
 def _engine_part(edits):
-    """The reference edits that change the rig itself (it compiles with them)."""
-    return {k: sorted(v) for k, v in (edits or {}).items() if k in ("unlock", "keyable", "break") and v} or None
+    """The reference edits that change the rig itself (it compiles with them): Channel Box unlock / keyable /
+    break, and "graph" (Maya nodes added on the referenced rig)."""
+    from ..engine.compiler import norm_edits
+    return norm_edits(edits)
 
 
 class RigInstance:
@@ -160,7 +162,7 @@ class RigInstance:
             return snap
         from .sculpt import interp, to_world
         for mi, keys in self.sculpt.items():
-            d = interp(keys, frame)
+            d = interp(keys, self.wt(frame))
             if d is None or mi >= len(snap["mesh"]):
                 continue
             P = np.asarray(snap["mesh"][mi], float)
@@ -319,6 +321,28 @@ class RigInstance:
             return 0.0
         return float(m.get("weight", 1.0))
 
+    warp = None                              # time warps on this rig (ritmo.core.timewarp.bind)
+
+    def wt(self, frame, cid=None):
+        """Curve time read at a scene frame (time warps); without cid: what moves with the whole character."""
+        if self.warp is None:
+            return frame
+        from .timewarp import to_curve_time
+        return to_curve_time(self.warp, frame, cid)
+
+    def unwt(self, t, cid=None):
+        """Scene frame at which curve time t plays: where a key shows on the time slider."""
+        if self.warp is None:
+            return t
+        from .timewarp import to_scene_time
+        return to_scene_time(self.warp, t, cid)
+
+    def _warp_sig(self):
+        if self.warp is None:
+            return 0
+        from .timewarp import sig
+        return sig(self.warp)
+
     stepped = False                          # blocking preview: keys held (Animation > Stepped Preview)
 
     def _anim_sig(self):
@@ -330,7 +354,7 @@ class RigInstance:
             for c in lc.values():
                 r += c.rev
         metas = self.layers_meta or []
-        return (r, n, id(self.static), len(self.static), math.fsum(self.static.values()), self.stepped, self.active,
+        return (r, n, self._warp_sig(), id(self.static), len(self.static), math.fsum(self.static.values()), self.stepped, self.active,
                 tuple((m.get("weight", 1.0), m.get("mute", False), m.get("solo", False)) for m in metas))
 
     def _ev(self, c, frame):
@@ -344,7 +368,16 @@ class RigInstance:
         return set(self.attr_edits.get(kind, ()))
 
     def engine_edits(self):
-        return {k: sorted(self.attr_edits[k]) for k in ("unlock", "keyable", "break") if self.attr_edits.get(k)}
+        return _engine_part(self.attr_edits) or {}
+
+    # ---- Maya nodes added on the referenced rig (deformers, controls, utility nodes...)
+    def graph_edits(self):
+        g = self.attr_edits.get("graph") or {}
+        return {"nodes": list(g.get("nodes") or ()), "connect": list(g.get("connect") or ()),
+                "disconnect": list(g.get("disconnect") or ()), "attrs": copy.deepcopy(g.get("attrs") or {})}
+
+    def edit_node_names(self):
+        return [n["name"] for n in self.graph_edits()["nodes"]]
 
     def set_edit(self, kind, cids, on=True):
         cur = self.edit_set(kind)
@@ -360,17 +393,20 @@ class RigInstance:
     def is_keyable(self, cid):
         return not self.is_locked(cid) and cid not in self.attr_edits.get("nonkeyable", ())
 
-    def base_value(self, cid, frame):
+    def base_value(self, cid, frame, raw=False):
+        """raw: frame is already curve time (no time warp)."""
         m = self.muted
         if m and cid in m:
             return m[cid]
         c = self.layer_curves[0].get(cid)
         if c is not None and c.keys:
-            return self._ev(c, frame)
+            return self._ev(c, frame if raw else self.wt(frame, cid))
         return self.static.get(cid, 0.0)
 
-    def layer_offset(self, cid, frame, skip=-1):
+    def layer_offset(self, cid, frame, skip=-1, raw=False):
         off = 0.0
+        if len(self.layer_curves) > 1 and not raw:
+            frame = self.wt(frame, cid)
         for li in range(1, len(self.layer_curves)):
             if li == skip:
                 continue
@@ -381,8 +417,8 @@ class RigInstance:
                     off += w * self._ev(c, frame)
         return off
 
-    def channel_value(self, cid, frame):
-        return self.base_value(cid, frame) + self.layer_offset(cid, frame)
+    def channel_value(self, cid, frame, raw=False):
+        return self.base_value(cid, frame, raw) + self.layer_offset(cid, frame, raw=raw)
 
     def to_layer_value(self, cid, frame, value, li=None):
         """Absolute channel value -> key value on layer li (offset for additive layers)."""
@@ -395,16 +431,20 @@ class RigInstance:
     def all_values(self, frame):
         vals = dict(self.static)
         ev = self._ev
+        own = {}                                   # channels with their own time warp: their curve time
+        if self.warp is not None:
+            own = {cid: self.wt(frame, cid) for cid in self.warp[2]}
+            frame = self.wt(frame)
         for cid, c in self.layer_curves[0].items():
             if c.keys:
-                vals[cid] = ev(c, frame)
+                vals[cid] = ev(c, own.get(cid, frame) if own else frame)
         for li in range(1, len(self.layer_curves)):
             w = self._layer_on(li)
             if not w:
                 continue
             for cid, c in self.layer_curves[li].items():
                 if c.keys:
-                    vals[cid] = vals.get(cid, 0.0) + w * ev(c, frame)
+                    vals[cid] = vals.get(cid, 0.0) + w * ev(c, own.get(cid, frame) if own else frame)
         if self.muted:
             vals.update(self.muted)
         return vals
@@ -427,9 +467,9 @@ class RigInstance:
             if pending:
                 rig.apply_values(pending)
             if self.driven:
-                self._apply_driven(frame)
+                self._apply_driven(self.wt(frame))
             if self.root_parent:
-                self._apply_root_parent(frame)
+                self._apply_root_parent(self.wt(frame))
             rig.evaluate(settle)
             return
         vals = self.all_values(frame)
@@ -447,6 +487,7 @@ class Scene:
         self.fps = 24.0
         self.start = 1
         self.end = 120
+        self.anim_range = None     # (start, end) of the whole animation (Maya's outer range); None = the playback range
         self.frame = 1
         self.pending = {}          # (rig index, cid) -> value (unkeyed edits at current frame)
         self.cache = {}            # frame -> [snapshot per rig]
@@ -454,6 +495,7 @@ class Scene:
         self.redo_stack = []
         self.path = None
         self.listeners = []
+        self.timewarps = []        # ritmo.core.timewarp: time warps of the scene, characters or controls
         self.layers = []           # additive animation layers: {name, weight, mute, solo}
         self.sets = []             # referenced environments / props: {path, name, visible}
         self.snapshot_hooks = []   # fn(rig index, snapshot) called when a frame enters the cache
@@ -470,6 +512,7 @@ class Scene:
         # "targets": [[ns, node]], "offset", "frame", "mo"}
         self.constraints = []
         self.crowd = {}                # crowds (ritmo.core.crowd): sources, clips, agents
+        self.cams = []                 # cameras made in toolanim (ritmo.core.cams)
         self.lights = []               # lights made in toolanim (ritmo.core.lights)
         self.prism_states = None       # Prism State Manager states (saved with the scene, like in Maya)
         self.prism_imports = []
@@ -477,6 +520,11 @@ class Scene:
         # polygon models made in toolanim (ritmo.core.polymesh): {"name", "mesh": {points, faces}, "t", "r", "s",
         # "color", "smooth"}; their transforms are nodes of the "models" helper rig (keyable)
         self.models = []
+        self.materials = []                   # Hypershade (ritmo.core.materials): lambert / aiStandardSurface
+        self.mat_assign = []
+        self.mat_rev = 0
+        self.shade_nodes = {}                 # textures / utilities made or edited here (ritmo.core.shadenet)
+        self.shade_base = {}                  # the networks read from Maya
         # Maya evaluation settings: "parallel" (characters in parallel threads + incremental evaluation) or "dg"
         # (one after the other, every node every time); cached playback keeps evaluated frames (filled in the
         # background, played from memory)
@@ -517,6 +565,10 @@ class Scene:
         if getattr(inst.rig, "prog", None) is not None:
             inst.rig.prog.incremental = (getattr(self, "eval_mode", "parallel") == "parallel")
         self.rigs.append(inst)
+        data_ = getattr(getattr(getattr(rig, "prog", None), "compiler", None), "data", None) or {}
+        if data_.get("shading") and not any(n.startswith(ns + ":") for n in self.shade_base):
+            from . import shadenet
+            shadenet.merge_base(self, data_["shading"], ns)      # the Hypershade shows its material networks
         anim_end = [k.t for c in inst.curves.values() for k in c.keys]
         if anim_end and len(self.rigs) == 1:
             self.end = max(self.end, int(max(anim_end)))
@@ -537,6 +589,7 @@ class Scene:
             data = json.load(f)
         touched = 0; nch = 0; missing = []
         seen = []
+        shot_warps = data.get("timewarps")
         for rd in data.get("rigs", []):
             if ri is not None:
                 targets = [ri]
@@ -548,6 +601,14 @@ class Scene:
                 targets = [0]
             for ti in targets:
                 inst = self.rigs[ti]
+                g = (rd.get("attrEdits") or {}).get("graph")
+                if g is not None and g != inst.attr_edits.get("graph"):
+                    # nodes made in the Maya shot on this rig (fix clusters, softMods and their controls)
+                    if g.get("nodes") or g.get("connect") or g.get("disconnect"):
+                        inst.attr_edits["graph"] = copy.deepcopy(g)
+                    else:
+                        inst.attr_edits.pop("graph", None)
+                    inst = self.reload_rig(ti, edits=inst.engine_edits())
                 touched += 1
                 if reference:
                     seen.append(inst)
@@ -572,11 +633,16 @@ class Scene:
                         inst.rig.set_rotate_order(node, int(ro)); inst.rotate_orders[node] = int(ro)
         if "start" in data:
             self.start, self.end = int(data["start"]), int(data["end"])
+            self.anim_range = (min(self.start, int(data.get("animStart", self.start))),
+                               max(self.end, int(data.get("animEnd", self.end))))
         if "fps" in data:
             self.fps = float(data["fps"])
         for inst in seen:      # the animation as Maya has it: saving keeps only what changes in toolanim
             inst._import_state = ({cid: (id(c), c.rev) for cid, c in inst.layer_curves[0].items()}, dict(inst.static))
         self.pending.clear()
+        if shot_warps is not None and ri is None:
+            from . import timewarp
+            timewarp.load(self, shot_warps)
         self.invalidate()
         return touched, nch, missing
 
@@ -620,6 +686,54 @@ class Scene:
             inst.apply_look()
         self.rigs[ri] = inst
         self.invalidate()
+        return inst
+
+    def edit_graph(self, ri, nodes=(), connect=(), disconnect=(), remove=(), set_values=None, reload=True):
+        """Add Maya nodes to a referenced rig, like Maya does in a shot (createNode / connectAttr / disconnectAttr
+        kept as reference edits): the rig compiles again with them and they go back to Maya as the same nodes.
+        nodes: node dicts in the rig format (name, type, values, data, parent; isControl / attrs / channelBox /
+        shapes for animatable controls). connect: [src, srcPlug, srcComp, dst, dstPlug, dstComp]. disconnect:
+        [dst, dstPlug]. remove: names of added nodes to delete (with their connections). set_values:
+        {node: {plug: value}} on added nodes. Returns the rig instance (a new one when it compiled again)."""
+        inst = self.rigs[ri]
+        g = inst.graph_edits()
+        gone = set(remove)
+        if gone:
+            fed = {(c[3], c[4]) for c in g["connect"] if c[0] in gone and c[3] not in gone}
+            g["nodes"] = [n for n in g["nodes"] if n["name"] not in gone]
+            g["connect"] = [c for c in g["connect"] if c[0] not in gone and c[3] not in gone]
+            still = {(c[3], c[4]) for c in g["connect"]}
+            # a rig plug a removed node was feeding gets its own connection back (Maya: deleting an inserted
+            # deformer reconnects the mesh to the rest of its history)
+            g["disconnect"] = [d for d in g["disconnect"] if d[0] not in gone
+                               and not ((d[0], d[1]) in fed and (d[0], d[1]) not in still)]
+        names = {n["name"] for n in g["nodes"]}
+        for nd in nodes:
+            if nd["name"] in names:
+                raise ValueError("node %s already added" % nd["name"])
+            g["nodes"].append(copy.deepcopy(nd))
+            names.add(nd["name"])
+        for node, vals in (set_values or {}).items():
+            for nd in g["nodes"]:
+                if nd["name"] == node:
+                    nd.setdefault("values", {}).update(copy.deepcopy(vals))
+        for d in disconnect:                          # [dst, plug] (+ [src, srcPlug] that fed it, for Maya)
+            d = list(d)
+            if not any(x[0] == d[0] and x[1] == d[1] for x in g["disconnect"]):
+                g["disconnect"].append(d)
+            g["connect"] = [c for c in g["connect"] if not (c[3] == d[0] and c[4] == d[1])]
+        for c in connect:
+            c = [c[0], c[1], int(c[2]), c[3], c[4], int(c[5])] + list(c[6:7])     # (+ value of a folded rig node)
+            g["connect"] = [x for x in g["connect"] if not (x[3] == c[3] and x[4] == c[4] and x[5] == c[5])]
+            g["connect"].append(c)
+        if not g.get("attrs"):
+            g.pop("attrs", None)
+        if g["nodes"] or g["connect"] or g["disconnect"] or g.get("attrs"):
+            inst.attr_edits["graph"] = g
+        else:
+            inst.attr_edits.pop("graph", None)
+        if reload:
+            inst = self.reload_rig(ri, edits=inst.engine_edits())
         return inst
 
     def set_rig_loaded(self, ri, loaded):
@@ -858,9 +972,13 @@ class Scene:
                 for j, ax in enumerate("XYZ"):
                     attrs[a + ax] = {"plug": a, "comp": j, "nice": "%s %s" % (a.capitalize(), ax),
                                      "type": "angle" if a == "rotate" else "double"}
+            vals = _xform_values(m["t"], m["r"], m["s"])
+            if m.get("pivot"):                     # Maya: rotate / scale pivot, rotatePivotTranslate keeps it in place
+                vals["rotatePivot"] = list(map(float, m["pivot"]))
+                vals["scalePivot"] = list(map(float, m["pivot"]))
+                vals["rotatePivotTranslate"] = list(map(float, m.get("pivotT") or [0.0, 0.0, 0.0]))
             nodes.append({"name": m["name"], "type": "transform", "parent": "toolanim_models",
-                          "values": _xform_values(m["t"], m["r"], m["s"]), "attrs": attrs, "isControl": True,
-                          "shapes": []})
+                          "values": vals, "attrs": attrs, "isControl": True, "shapes": []})
 
         class ModelRig(Rig):
             is_model_rig = True
@@ -892,12 +1010,15 @@ class Scene:
             raise ValueError("primitives: %s" % ", ".join(pm.PRIMITIVES))
         params = pm.primitive_params(kind, float(size), **params)
         mesh = pm.PRIMITIVES[kind](**params)
+        from . import uvs as _uv
+        md = mesh.to_dict()
+        _uv.default_for(kind, md)                # Maya primitives come with UVs (map1)
         used = {m["name"] for m in self.models}
         base = name or "p%s" % kind.capitalize()
         k = 1
         while "%s%d" % (base, k) in used:
             k += 1
-        m = {"name": "%s%d" % (base, k), "kind": kind, "mesh": mesh.to_dict(), "t": list(t or [0.0, 0.0, 0.0]),
+        m = {"name": "%s%d" % (base, k), "kind": kind, "mesh": md, "t": list(t or [0.0, 0.0, 0.0]),
              "r": [0.0, 0.0, 0.0], "s": [1.0, 1.0, 1.0], "color": [0.62, 0.62, 0.62], "smooth": 0, "rev": 0,
              "params": params}                # Maya construction history: polyCube1 width / subdivisions...
         self.checkpoint()
@@ -907,6 +1028,29 @@ class Scene:
 
     def model(self, name):
         return next((m for m in self.models if m["name"] == name), None)
+
+    def set_model_pivot(self, name, pivot):
+        """Maya D / Insert: move a model's rotate + scale pivot (object space) without moving the object:
+        rotatePivotTranslate takes the difference, as Maya does."""
+        from . import mathutil as mu
+        m = self.model(name)
+        if m is None:
+            return
+        old = np.asarray(m.get("pivot") or [0.0, 0.0, 0.0], float)
+        new = np.asarray(pivot, float)
+        mr = self.model_rig()
+        ri = self.rigs.index(mr) if mr is not None else None
+
+        def cur(a, i, dflt):
+            cid = "%s.%s%s" % (name, a, "XYZ"[i])
+            return self.current_value(ri, cid) if ri is not None and cid in mr.rig.channels else dflt
+        R = mu.euler_to_mat([cur("rotate", i, 0.0) for i in range(3)], 0)[:3, :3]
+        S = np.diag([cur("scale", i, 1.0) for i in range(3)])
+        dl = new - old
+        m["pivot"] = new.tolist()
+        m["pivotT"] = (np.asarray(m.get("pivotT") or [0.0, 0.0, 0.0], float) + dl @ S @ R - dl).tolist()
+        self.rebuild_model_rig()
+        self.invalidate()
 
     def _new_model(self, base, kind, mesh, nurbs, params, t):
         used = {m["name"] for m in self.models}
@@ -945,7 +1089,10 @@ class Scene:
         m = self.model(name)
         if checkpoint:
             self.checkpoint()
-        m["mesh"] = mesh.to_dict()
+        from . import uvs as _uv
+        new = mesh.to_dict()
+        _uv.carry(m["mesh"], new)                # faces that are still there keep their UVs
+        m["mesh"] = new
         m["rev"] = m.get("rev", 0) + 1
         m.pop("params", None)                 # edited by hand: the creation inputs no longer rebuild it
 
@@ -967,6 +1114,8 @@ class Scene:
         else:
             params = pm.primitive_params(m["kind"], 1.0, **params)
             m["mesh"] = pm.PRIMITIVES[m["kind"]](**params).to_dict()
+            from . import uvs as _uv
+            _uv.default_for(m["kind"], m["mesh"])
         m["params"] = params
         m["rev"] = m.get("rev", 0) + 1
         return True
@@ -999,9 +1148,14 @@ class Scene:
         for m in self.models:
             e = {"name": m["name"], "points": m["mesh"]["points"], "faces": m["mesh"]["faces"],
                  "smooth": int(m.get("smooth", 0)), "curves": {}, "static": {}}
+            from . import uvs as _uv
+            if _uv.valid(m["mesh"]):              # Maya map1
+                e["uvs"], e["fuv"] = m["mesh"]["uvs"], m["mesh"]["fuv"]
             if m.get("nurbs"):                   # Maya: nurbsCurve / nurbsSurface (cmds.curve / cmds.surface)
                 from . import nurbsgeo as ng
                 e["nurbs"] = ng.maya_data(m["nurbs"], m["mesh"]["points"])
+            if m.get("pivot"):
+                e["pivot"], e["pivotT"] = list(m["pivot"]), list(m.get("pivotT") or [0.0, 0.0, 0.0])
             for cid in (mr.rig.channels if mr is not None else []):
                 node, attr = cid.split(".", 1)
                 if node != m["name"]:
@@ -1013,6 +1167,178 @@ class Scene:
                 else:
                     e["static"][attr] = conv(mr.channel_value(cid, self.frame))
             out.append(e)
+        return out
+
+    # ------------------------------------------------------------- cameras made here (Create > Cameras)
+    def cam_rig(self):
+        for r in self.rigs:
+            if getattr(r.rig, "is_cam_rig", False):
+                return r
+        return None
+
+    def cam(self, name):
+        return next((c for c in self.cams if c["name"] == name), None)
+
+    def camera_names(self):
+        """Every camera one can look through: the ones read from files, then the ones made here."""
+        return [c["name"] for c in self.cameras] + [c["name"] for c in self.cams]
+
+    def rebuild_cam_rig(self):
+        from . import cams as cs
+        old = self.cam_rig()
+        if not self.cams:
+            if old is not None:
+                self.rigs.remove(old)
+                self.invalidate()
+            return None
+        rig = cs.make_rig(self.cams)
+        inst = RigInstance(rig, "cameras")
+        inst.path = None
+        inst.layers_meta = self.layers
+        inst.layer_curves = [{} for _ in range(len(self.layers) + 1)]
+        if old is not None:
+            inst.layer_curves = [{cid: c for cid, c in lc.items() if cid in rig.channels} for lc in old.layer_curves]
+            inst.static.update({cid: v for cid, v in old.static.items() if cid in rig.channels})
+            inst.attr_edits = old.attr_edits; inst.muted = old.muted
+            inst.hidden_nodes = old.hidden_nodes; inst._visible = old._visible
+            self.rigs[self.rigs.index(old)] = inst
+        else:
+            self.rigs.append(inst)
+        while len(inst.layer_curves) < len(self.layers) + 1:
+            inst.layer_curves.append({})
+        inst.active = self.active_layer
+        self._cdeps_key = None
+        self.invalidate()
+        return inst
+
+    def _cam_name(self, name):
+        used = set(self.camera_names()) | {"persp", "top", "front", "side"}
+        for c in self.cams:
+            used.update(c["name"] + x for x in ("_group", "_aim", "_up"))
+        if name and name not in used:
+            return name
+        base = (name or "camera").rstrip("0123456789") or "camera"
+        k = 1
+        while "%s%d" % (base, k) in used:
+            k += 1
+        return "%s%d" % (base, k)
+
+    def add_camera(self, typ="camera", t=None, r=None, name=None, params=None, icon=1.0, aim=None):
+        """Maya Create > Cameras: "camera", "aim" (camera and aim) or "up" (camera, aim and up). r in degrees.
+        Returns its name (a node of the cameras rig: every attribute of Maya's camera is a channel of it)."""
+        from . import cams as cs
+        from . import mathutil as mu
+        if typ not in cs.TYPES:
+            raise ValueError("camera types: %s" % ", ".join(cs.TYPES))
+        t = [float(x) for x in (t if t is not None else (0.0, 0.0, 0.0))]
+        r = [float(x) for x in (r if r is not None else (0.0, 0.0, 0.0))]
+        params = dict(params or {})
+        R = mu.euler_to_mat([math.radians(x) for x in r], 0)[:3, :3]
+        coi = float(params.get("centerOfInterest", 5.0))
+        c = {"name": self._cam_name(name), "type": typ, "t": t, "r": r, "s": [1.0, 1.0, 1.0], "params": params,
+             "strings": {}, "icon": float(icon)}
+        c["aim"] = [float(x) for x in (aim if aim is not None else np.asarray(t) - R[2] * coi)]
+        c["up"] = [float(x) for x in np.asarray(t) + R[1] * 2.0 * icon]
+        self.checkpoint()
+        self.cams.append(c)
+        self.rebuild_cam_rig()
+        return c["name"]
+
+    def delete_camera(self, name):
+        self.checkpoint()
+        self.cams = [c for c in self.cams if c["name"] != name]
+        self.camera_overrides.pop(name, None)
+        self.rebuild_cam_rig()
+
+    def rename_camera(self, name, new):
+        """Rename a camera made here; its keys, image planes and drawings follow. Returns the name it got."""
+        import re
+        from . import cams as cs
+        c = self.cam(name)
+        new = re.sub(r"[^A-Za-z0-9_]", "_", new.strip())
+        if c is None or not new or new[0].isdigit() or new == name:
+            return name
+        self.checkpoint()
+        old_nodes = [name] + cs.extra_nodes(c)
+        c["name"] = new = self._cam_name(new)
+        ren = dict(zip(old_nodes, [new] + cs.extra_nodes(c)))
+        fix = lambda d: {("%s.%s" % (ren.get(k.split(".", 1)[0], k.split(".", 1)[0]), k.split(".", 1)[1])): v for k, v in d.items()}
+        inst = self.cam_rig()
+        inst.layer_curves = [fix(lc) for lc in inst.layer_curves]
+        inst.static = fix(inst.static)
+        if name in self.camera_overrides:
+            self.camera_overrides[new] = self.camera_overrides.pop(name)
+        for ip in self.image_planes:
+            if ip.get("camera") == name:
+                ip["camera"] = new
+        for lay in (self.grease or {}).get("layers", []) if isinstance(self.grease, dict) else []:
+            for e in [lay] + [st for k in (lay.get("keys") or []) if isinstance(k, dict) for st in k.get("strokes", [])]:
+                if isinstance(e, dict) and e.get("cam") == name:
+                    e["cam"] = new
+        self.rebuild_cam_rig()
+        return new
+
+    def set_camera_type(self, name, typ):
+        """Attribute Editor > Controls: camera / camera and aim / camera, aim and up, where it is now."""
+        c = self.cam(name)
+        if c is None or c.get("type", "camera") == typ:
+            return
+        self.checkpoint()
+        inst = self.cam_rig()
+        snap = self.snapshot(self.frame)[self.rigs.index(inst)]
+        W = np.asarray(snap["ctrl"][name], float)
+        coi = snap["params"][name]["centerOfInterest"]
+        if c.get("type", "camera") == "camera":
+            c["aim"] = (W[3, :3] - W[2, :3] * coi).tolist()
+            c["up"] = (W[3, :3] + W[1, :3] * 2.0 * c.get("icon", 1.0)).tolist()
+        c["type"] = typ
+        inst = self.rebuild_cam_rig()
+        if typ == "camera":                                     # keeps the direction it has at this frame
+            from .constraints import _euler_near
+            from . import mathutil as mu
+            e = _euler_near(mu.normalize_rows(W[:3, :3].copy()), 0, [0.0, 0.0, 0.0])
+            inst.static.update({"%s.rotate%s" % (name, x): float(e[k]) for k, x in enumerate("XYZ")})
+            inst.static.update({"%s.translate%s" % (name, x): float(W[3, k]) for k, x in enumerate("XYZ")
+                                if "%s.translate%s" % (name, x) not in inst.layer_curves[0]})
+            self.invalidate()
+
+    def export_cameras(self):
+        """The cameras made here for Maya (ritmo_maya.import_cameras); rotations in degrees."""
+        from . import cams as cs
+        inst = self.cam_rig()
+        out = []
+        for c in self.cams if inst is not None else []:
+            e = {"name": c["name"], "type": c.get("type", "camera"), "nodes": {}, "strings": dict(c.get("strings") or {})}
+            for nm in [c["name"]] + cs.extra_nodes(c):
+                d = e["nodes"][nm] = {"curves": {}, "static": {}}
+                for attr in inst.rig.nodes[nm].attrs:
+                    cid = "%s.%s" % (nm, attr)
+                    if cid not in inst.rig.channels:
+                        continue
+                    conv = math.degrees if attr.startswith("rotate") else float
+                    layered = any(inst._layer_on(li) and inst.layer_curves[li].get(cid) is not None
+                                  and inst.layer_curves[li][cid].keys for li in range(1, len(inst.layer_curves)))
+                    cv = inst.layer_curves[0].get(cid)
+                    if layered:                                  # animation layers: the result, frame by frame
+                        d["curves"][attr] = [[f, conv(inst.channel_value(cid, f, raw=True)), "linear", "linear"]
+                                             for f in range(int(self.start), int(self.end) + 1)]
+                    elif cv is not None and cv.keys:
+                        d["curves"][attr] = [[k.t, conv(k.v), k.itype, k.otype] for k in cv.keys]
+                    else:
+                        d["static"][attr] = conv(inst.channel_value(cid, self.frame))
+            out.append(e)
+        return out
+
+    def export_camera_edits(self):
+        """What was changed here on the cameras read from the Maya shot: {camera: {attribute: value}}."""
+        out = {}
+        names = {c["name"] for c in self.cameras}
+        for nm, ov in (self.camera_overrides or {}).items():
+            if nm in names:
+                d = {a: v for a, v in ov.items() if not a.startswith("_")
+                     and not (a == "overscan" and ov.get("_auto_overscan"))}
+                if d:
+                    out[nm] = d
         return out
 
     # ------------------------------------------------------------- lights
@@ -1268,6 +1594,10 @@ class Scene:
             return self._assemble(frame, True, settle=not live)
         if f == frame and f in self.cache:
             return self.cache[f]
+        if f != frame:                            # a sub-frame: kept while it is on screen (tumbling must not evaluate)
+            if self._sub is None or self._sub[0] != frame:
+                self._sub = (frame, self._assemble(frame))
+            return self._sub[1]
         snaps = self._assemble(frame)
         if f == frame and self.cached_playback:
             self.cache[f] = snaps
@@ -1280,6 +1610,8 @@ class Scene:
                     del rc[k]
             self.cache[f] = snaps
         return snaps
+
+    _sub = None                                   # (frame, snapshots) of the sub-frame on screen
 
     def set_evaluation(self, mode=None, cached=None):
         """Maya: Evaluation mode (DG / Parallel) and Cached Playback (on / off)."""
@@ -1300,7 +1632,8 @@ class Scene:
         if not self.cached_playback:
             return True
         t0 = time.perf_counter()
-        order = list(range(self.frame, self.end + 1)) + list(range(self.start, self.frame))
+        now = int(self.frame)
+        order = list(range(now, self.end + 1)) + list(range(self.start, now))
         for f in order:
             if f in self.cache:
                 continue
@@ -1316,7 +1649,7 @@ class Scene:
             for c in lc.values():
                 h += id(c) + c.rev * 1000003
         sc = getattr(inst, "sculpt", None) or ()
-        return (h, tuple(len(lc) for lc in inst.layer_curves), hash(tuple(inst.static.values())),
+        return (h, inst._warp_sig(), tuple(len(lc) for lc in inst.layer_curves), hash(tuple(inst.static.values())),
                 hash(tuple(sorted(getattr(inst, "rotate_orders", {}).items()))), id(sc), len(sc),
                 getattr(inst, "sculpt_on", True), getattr(inst, "sculpt_weight", 1.0), id(getattr(inst, "mesh_vis", None)), id(getattr(inst, "driven", None)))
 
@@ -1328,6 +1661,12 @@ class Scene:
         """Drop cached frames. rigs: indices of the rigs that changed; by default the rigs whose animation
         changed are detected, and when none is (an edit the signature does not see) every rig is dropped."""
         layers_fp = repr(self.layers)
+        self._sub = None
+        if self.timewarps or any(r.warp is not None for r in self.rigs):
+            from .timewarp import bind
+            bind(self)
+            if rigs is not None and any(getattr(self.rigs[ri].rig, "is_warp_rig", False) for ri in rigs):
+                rigs = None                       # the warp changed: whatever it acts on too
         if rigs is None:
             rigs = []
             for ri, inst in enumerate(self.rigs):
@@ -1380,13 +1719,17 @@ class Scene:
         return {"rigs": [self._rig_state(r) for r in self.rigs],
                 "sculpt": [{mi: {f: d.copy() for f, d in keys.items()} for mi, keys in r.sculpt.items()} for r in self.rigs],
                 "skin": [{k: {v: dict(row) for v, row in d.items()} for k, d in r.skin_edits.items()} for r in self.rigs],
+                "timewarps": copy.deepcopy(self.timewarps),
                 "layers": copy.deepcopy(self.layers), "active": self.active_layer,
                 "grease": copy.deepcopy(self.grease), "displayLayers": copy.deepcopy(self.display_layers),
                 "shotLayers": copy.deepcopy(self.shot_layers),
                 "deformers": copy.deepcopy(self.deformers),
                 "constraints": copy.deepcopy(self.constraints),
                 "lights": copy.deepcopy(self.lights),
+                "cams": copy.deepcopy(self.cams), "cameraOverrides": copy.deepcopy(self.camera_overrides),
                 "models": copy.deepcopy(self.models),
+                "materials": copy.deepcopy(self.materials), "matAssign": copy.deepcopy(self.mat_assign),
+                "shadeNodes": copy.deepcopy(self.shade_nodes),
                 "imagePlanes": copy.deepcopy(self.image_planes),
                 # clips never change once made: shared; agents / sources copied
                 "crowd": ({"sources": copy.deepcopy(self.crowd.get("sources", [])), "clips": list(self.crowd.get("clips", [])),
@@ -1396,7 +1739,14 @@ class Scene:
                 "sets": copy.deepcopy(self.sets),
                 "attrEdits": [(copy.deepcopy(r.attr_edits), dict(r.muted), r.ref_locked) for r in self.rigs]}
 
+    # a value dragged in a field (ui.dragfield): everything it changes is one undo step
+    _drag_undo = None                             # None, "armed" (the next checkpoint counts) or "held" (done)
+
     def checkpoint(self):
+        if Scene._drag_undo == "held":
+            return
+        if Scene._drag_undo == "armed":
+            Scene._drag_undo = "held"
         state = self._state()
         self.undo_stack.append(state)
         if len(self.undo_stack) > 200:
@@ -1419,6 +1769,20 @@ class Scene:
         if "models" in state and state["models"] != self.models:
             self.models = copy.deepcopy(state["models"])
             self._restore_model_rig = True
+        if "materials" in state and (state["materials"] != self.materials or state["matAssign"] != self.mat_assign
+                                     or state.get("shadeNodes", self.shade_nodes) != self.shade_nodes):
+            self.shade_nodes = copy.deepcopy(state.get("shadeNodes", self.shade_nodes))
+            self.materials = copy.deepcopy(state["materials"])
+            self.mat_assign = copy.deepcopy(state["matAssign"])
+            self.mat_rev = getattr(self, "mat_rev", 0) + 1
+        if "timewarps" in state and state["timewarps"] != self.timewarps:
+            self.timewarps = copy.deepcopy(state["timewarps"])
+            self._restore_warps = True
+        if "cameraOverrides" in state:
+            self.camera_overrides = copy.deepcopy(state["cameraOverrides"])
+        if "cams" in state and state["cams"] != self.cams:
+            self.cams = copy.deepcopy(state["cams"])
+            self._restore_cam_rig = True
         if "lights" in state and state["lights"] != self.lights:
             self.lights = copy.deepcopy(state["lights"])
             self._restore_light_rig = True
@@ -1445,9 +1809,16 @@ class Scene:
         if getattr(self, "_restore_light_rig", False):
             self._restore_light_rig = False
             self.rebuild_light_rig()
+        if getattr(self, "_restore_cam_rig", False):
+            self._restore_cam_rig = False
+            self.rebuild_cam_rig()
         if getattr(self, "_restore_model_rig", False):
             self._restore_model_rig = False
             self.rebuild_model_rig()
+        if getattr(self, "_restore_warps", False):
+            self._restore_warps = False
+            from . import timewarp
+            timewarp.rebuild(self)
         for r, st in zip(self.rigs, state["rigs"]):
             lcs, static = st[0], st[1]
             if len(st) > 2 and self._fingerprint(r) == st[2]:
@@ -1460,7 +1831,7 @@ class Scene:
                 break
             r = self.rigs[ri]
             edits, muted, rl = ae
-            eng = {k: sorted(edits[k]) for k in ("unlock", "keyable", "break") if edits.get(k)}
+            eng = _engine_part(edits) or {}
             r.attr_edits = copy.deepcopy(edits); r.muted = dict(muted); r.ref_locked = rl
             prog = getattr(r.rig, "prog", None)
             if prog is not None and eng != (prog.edits or {}):
@@ -1543,7 +1914,7 @@ class Scene:
                     times |= set(k.t for k in base.keys)
                 if mode == "bake":
                     times = set(range(int(min(times)), int(max(times)) + 1))
-                vals = {t: r.base_value(cid, t) + w * c.evaluate(t) for t in times}
+                vals = {t: r.base_value(cid, t, raw=True) + w * c.evaluate(t) for t in times}
                 nb = base.copy() if base is not None else AnimCurve()
                 for t, v in vals.items():
                     nb.set_key(t, v)
@@ -1577,7 +1948,7 @@ class Scene:
             autokey = False
         if c is not None and c.keys:
             if autokey:
-                c.set_key(self.frame, inst.to_layer_value(cid, self.frame, value))
+                c.set_key(inst.wt(self.frame, cid), inst.to_layer_value(cid, self.frame, value))
                 self.pending.pop((ri, cid), None)
                 self.invalidate()
             else:
@@ -1594,7 +1965,7 @@ class Scene:
                 inst._vals_memo = (memo[0], memo[1], vals, inst._anim_sig(), memo[4])
         elif autokey:
             inst.curves[cid] = AnimCurve()
-            inst.curves[cid].set_key(self.frame, inst.to_layer_value(cid, self.frame, value))
+            inst.curves[cid].set_key(inst.wt(self.frame, cid), inst.to_layer_value(cid, self.frame, value))
             self.pending.pop((ri, cid), None)
             self.invalidate()
         else:
@@ -1965,7 +2336,7 @@ class Scene:
             c = inst.curves.get(cid)
             if c is None:
                 c = inst.curves[cid] = AnimCurve()
-            c.set_key(frame, inst.to_layer_value(cid, frame, v), tangent)
+            c.set_key(inst.wt(frame, cid), inst.to_layer_value(cid, frame, v), tangent)
             self.pending.pop((ri, cid), None)
         self.invalidate()
 
@@ -1975,8 +2346,9 @@ class Scene:
         for cid in cids:
             c = inst.curves.get(cid)
             if c:
-                v = c.evaluate(frame)
-                c.remove_key(frame)
+                t = inst.wt(frame, cid)
+                v = c.evaluate(t)
+                c.remove_key(t)
                 if not c.keys:
                     del inst.curves[cid]
                     if inst.active == 0:
@@ -1989,7 +2361,7 @@ class Scene:
         for cid in cids:
             c = inst.curves.get(cid)
             if c:
-                ts.update(k.t for k in c.keys)
+                ts.update(inst.unwt(k.t, cid) for k in c.keys)
         return sorted(ts)
 
     def tween(self, ri, cids, amount):
@@ -1999,12 +2371,13 @@ class Scene:
             c = inst.curves.get(cid)
             if not c or not c.keys:
                 continue
-            prev = [k for k in c.keys if k.t < self.frame - 1e-6]
-            nxt = [k for k in c.keys if k.t > self.frame + 1e-6]
+            now = inst.wt(self.frame, cid)
+            prev = [k for k in c.keys if k.t < now - 1e-6]
+            nxt = [k for k in c.keys if k.t > now + 1e-6]
             if not prev or not nxt:
                 continue
             a, b = prev[-1].v, nxt[0].v
-            c.set_key(self.frame, a + (b - a) * amount)
+            c.set_key(now, a + (b - a) * amount)
         self.invalidate()
 
     def reset_channels(self, ri, cids):
@@ -2016,11 +2389,16 @@ class Scene:
     def save(self, path, set_path=True):
         data = {"format": "ritmo-scene", "version": 1, "fps": self.fps, "start": self.start,
                 "end": self.end, "frame": self.frame, "rigs": []}
+        if self.anim_range:
+            data["animRange"] = list(self.anim_range)
+        from . import relink
+        base = os.path.dirname(os.path.abspath(path))
         if self.maya_reference:
-            data["mayaReference"] = self.maya_reference
+            data["mayaReference"] = dict(self.maya_reference, rel=relink.relative(self.maya_reference.get("scene"), base))
         for r in self.rigs:
             if getattr(r.rig, "is_deformer_rig", False) or getattr(r.rig, "is_constraint_rig", False) \
-                    or getattr(r.rig, "is_light_rig", False) or getattr(r.rig, "is_model_rig", False):
+                    or getattr(r.rig, "is_light_rig", False) or getattr(r.rig, "is_cam_rig", False) or getattr(r.rig, "is_model_rig", False) \
+                    or getattr(r.rig, "is_warp_rig", False):
                 continue                              # saved with the deformers / constraints / lights / models
             ref = self.maya_reference and r._import_state is not None
             if ref:      # only what changed since the Maya shot was read: the file stays small
@@ -2032,6 +2410,8 @@ class Scene:
                 curves = {k: c.to_dict() for k, c in r.layer_curves[0].items()}
                 removed, static = [], r.static
             data["rigs"].append({"path": r.path, "namespace": r.namespace, "source": r.source, "loaded": r.loaded,
+                                 "rel": relink.relative(r.path, base),
+                                 "sourceRel": relink.relative(r.source, base) if r.source else None,
                                  "animDiff": bool(ref), "removedCurves": removed,
                                  "curves": curves,
                                  "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in r.layer_curves[1:]],
@@ -2043,8 +2423,11 @@ class Scene:
                                  "visible": bool(getattr(r, "_visible", True)),
                                  "hiddenNodes": sorted(getattr(r, "hidden_nodes", ()) or ()),
                                  "attrEdits": r.attr_edits, "muted": r.muted, "refLocked": r.ref_locked})
+        data["rigs"] += [rd for rd in getattr(self, "_missing_rigs", [])]    # not found when opened: kept
         data["layers"] = self.layers
-        data["sets"] = self.sets
+        data["sets"] = [dict(st, rel=relink.relative(st.get("path"), base),
+                             sourceRel=relink.relative(st.get("source"), base) if st.get("source") else None)
+                        for st in self.sets]
         data["selectionSets"] = self.selection_sets
         data["bookmarks"] = self.bookmarks
         data["displayLayers"] = self.display_layers
@@ -2052,10 +2435,23 @@ class Scene:
         data["deformers"] = self.deformers
         data["constraints"] = self.constraints
         data["lights"] = self.lights
+        data["cams"] = self.cams
+        cm_ = self.cam_rig()
+        if cm_ is not None:
+            data["camAnim"] = {"curves": {k: c.to_dict() for k, c in cm_.layer_curves[0].items()},
+                               "layerCurves": [{k: c.to_dict() for k, c in lc.items()} for lc in cm_.layer_curves[1:]],
+                               "static": cm_.static, "attrEdits": cm_.attr_edits, "muted": cm_.muted}
+        if self.timewarps or self.maya_reference:
+            from . import timewarp
+            data["timewarps"] = timewarp.save(self)
         if self.prism_states is not None or self.prism_imports:
             data["prism"] = {"states": self.prism_states, "imports": self.prism_imports,
                              "importPaths": self.prism_import_paths}
         data["models"] = self.models
+        if self.materials or self.mat_assign or self.shade_nodes:
+            data["materials"] = {"shaders": self.materials, "assign": self.mat_assign, "nodes": self.shade_nodes}
+        if self.shade_base:
+            data["shading"] = self.shade_base              # read from Maya; kept so the Hypershade works anywhere
         mr = self.model_rig()
         if mr is not None:
             data["modelAnim"] = {"curves": {k: c.to_dict() for k, c in mr.layer_curves[0].items()},
@@ -2095,35 +2491,54 @@ class Scene:
 
     def _resolve_maya_reference(self):
         """Animation file of the referenced Maya shot; exported again with Maya when the cache is gone."""
+        from . import relink
         ref = self.maya_reference
         anim = ref.get("anim")
+        base = getattr(self, "_load_base", None)
+        scene_path = relink.find(ref.get("scene"), [base], ref.get("rel"))
+        if scene_path:
+            ref["scene"] = scene_path
         if anim and os.path.exists(anim):
             return anim
-        scene_path = ref.get("scene")
-        if scene_path and os.path.exists(scene_path):
+        if scene_path:
             from .. import mayashot
+            if not mayashot.find_mayapy():
+                raise IOError("This scene reads the Maya shot %s, and Maya is not installed on this computer "
+                              "(toolanim needs mayapy to read it the first time)." % os.path.basename(scene_path))
             res = mayashot.export_shot(scene_path)
+            self._ref_shot = res                      # its sets replace the ones cached on the other computer
             ref["anim"] = res["anim"]
             ref["dir"] = os.path.dirname(res["anim"])
+            self.load_problems += res.get("problems") or []
             return res["anim"]
-        raise IOError("The Maya scene this file references was not found: %s" % scene_path)
+        raise IOError("The Maya scene this file references was not found: %s" % ref.get("scene"))
+
+    def _rig_file(self, rd, base):
+        """The rig of a saved entry on this computer: where it was, moved, or exported again from its Maya file."""
+        from . import relink
+        p = relink.find(rd["path"], [base], rd.get("rel"))
+        if p:
+            return p
+        src = relink.find(rd.get("source"), [base], rd.get("sourceRel"))
+        if src:
+            from .. import mayashot
+            if not mayashot.find_mayapy():
+                raise IOError("%s: its rig cache is not on this computer and Maya is not installed to read %s"
+                              % (rd["namespace"], os.path.basename(src)))
+            p, _cached = mayashot.export_rig_cached(src)       # cache gone: read the referenced Maya rig again
+            rd["source"] = src
+            return p
+        raise IOError("%s: rig not found (%s)" % (rd["namespace"], rd.get("source") or rd["path"]))
 
     def _add_referenced_rig(self, rd, base):
-        p = rd["path"]
-        if not os.path.exists(p):
-            alt = os.path.join(base, os.path.basename(p))
-            if os.path.exists(alt):
-                p = alt
-            elif rd.get("source") and os.path.exists(rd["source"]):
-                from .. import mayashot                      # cache gone: read the referenced Maya rig again
-                p, _cached = mayashot.export_rig_cached(rd["source"])
-        inst = self.add_rig(p, rd["namespace"])
+        inst = self.add_rig(self._rig_file(rd, base), rd["namespace"])
         inst.source = rd.get("source")
         return inst
 
     def _load_attr_edits(self, ri, rd, reload=True):
         inst = self.rigs[ri]
-        inst.attr_edits = {k: list(v) for k, v in (rd.get("attrEdits") or {}).items() if v}
+        inst.attr_edits = {k: (copy.deepcopy(v) if isinstance(v, dict) else list(v))
+                           for k, v in (rd.get("attrEdits") or {}).items() if v}
         inst.muted = {k: float(v) for k, v in (rd.get("muted") or {}).items()}
         inst.ref_locked = bool(rd.get("refLocked", False))
         if reload and inst.engine_edits():
@@ -2165,6 +2580,11 @@ class Scene:
         else:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
+        from . import relink
+        self.load_problems = []                       # what could not be found on this computer (shown to the user)
+        self._missing_rigs = []
+        self._ref_shot = None
+        self._load_base = os.path.dirname(os.path.abspath(path))
         self.maya_reference = data.get("mayaReference")
         ref_anim = self._resolve_maya_reference() if self.maya_reference else None
         self.rigs = []
@@ -2183,11 +2603,19 @@ class Scene:
         self.deformers = data.get("deformers", [])
         self.constraints = data.get("constraints", [])
         self.lights = data.get("lights", [])
+        self.cams = data.get("cams", [])
         pr = data.get("prism") or {}
         self.prism_states = pr.get("states")
         self.prism_imports = pr.get("imports") or []
         self.prism_import_paths = pr.get("importPaths")
         self.models = data.get("models", [])
+        md_ = data.get("materials") or {}
+        self.materials = list(md_.get("shaders") or [])
+        self.mat_assign = list(md_.get("assign") or [])
+        self.shade_nodes = dict(md_.get("nodes") or {})
+        self.shade_base = dict(data.get("shading") or {})
+        self._shade_index = None
+        self.mat_rev = getattr(self, "mat_rev", 0) + 1
         self.crowd = data.get("crowd") or {}
         self.image_planes = data.get("imagePlanes") or []
         self._cdeps_key = None
@@ -2197,25 +2625,80 @@ class Scene:
         self.render_resolution = data.get("renderResolution", [1920, 1080, 16 / 9.0, 1.0])
         self.cameras = data.get("cameras", [])
         self.audio = data.get("audio")
+        base0 = os.path.dirname(os.path.abspath(path))
+        shot_cams = (self._ref_shot or {}).get("cameras")
+        for cam in self.cameras:                      # cameras read from a Maya shot live in this computer's cache
+            p_ = relink.find(cam.get("path"), [base0])
+            if not p_ and shot_cams and str(cam.get("path", "")).endswith(".rcam.json"):
+                p_ = shot_cams
+            if p_:
+                cam["path"] = p_
+            else:
+                self.load_problems.append("camera %s: not found on this computer (%s)" % (cam.get("name"), cam.get("path")))
+        if self.audio and self.audio.get("path"):
+            p_ = relink.find(self.audio["path"], [base0])
+            if p_:
+                self.audio["path"] = p_
+            else:
+                self.load_problems.append("audio: not found on this computer (%s)" % self.audio["path"])
+        for ip in self.image_planes:
+            for k in ("path", "file"):
+                if ip.get(k) and not os.path.exists(ip[k]) and not any(c in str(ip[k]) for c in "#%@<"):
+                    p_ = relink.find(ip[k], [base0])
+                    if p_:
+                        ip[k] = p_
+                    else:
+                        self.load_problems.append("image plane: not found on this computer (%s)" % ip[k])
+        if not any(True for _ in data.get("shading") or ()):     # saved before networks were kept: the shot's cache
+            p_ = (self._ref_shot or {}).get("shading")
+            if not p_ and (self.maya_reference or {}).get("anim"):
+                p_ = os.path.join(os.path.dirname(self.maya_reference["anim"]), "shading.json")
+            if p_ and os.path.exists(p_):
+                from . import shadenet
+                with open(p_, encoding="utf-8") as fh:
+                    shadenet.merge_base(self, json.load(fh))
         self.sets = []
+        base_ = os.path.dirname(os.path.abspath(path))
+        shot_sets = (self._ref_shot or {}).get("sets") or []
         for st in data.get("sets", []):
-            sp = st.get("path", "")
-            if not os.path.exists(sp):
-                alt = os.path.join(os.path.dirname(os.path.abspath(path)), os.path.basename(sp))
-                if os.path.exists(alt):
-                    st = dict(st, path=alt)
+            st = dict(st)
+            rel, srel = st.pop("rel", None), st.pop("sourceRel", None)
+            sp = relink.find(st.get("path", ""), [base_], rel)
+            if not sp:                                 # a set read from the Maya shot on another computer
+                hit = [x for x in shot_sets if st.get("source") and os.path.normcase(x.get("path", "")) ==
+                       os.path.normcase(st["source"]) or x.get("namespace") == st.get("name")]
+                if hit:
+                    sp = hit[0]["abc"]
+            if not sp and st.get("source") and (str(st["source"]).lower().endswith(
+                    (".abc", ".fbx", ".usd", ".usda", ".usdc", ".usdz"))):
+                sp = relink.find(st["source"], [base_], srel)
+            if sp:
+                st["path"] = sp
+            else:
+                self.load_problems.append("%s: not found on this computer (%s)" % (
+                    st.get("name", "set"), st.get("source") or st.get("path")))
+            if st.get("source"):
+                st["source"] = relink.find(st["source"], [base_], srel) or st["source"]
             self.sets.append(st)
         self.active_layer = 0
         base = os.path.dirname(os.path.abspath(path))
+        ref_ri = {}
         if ref_anim:
             # referenced shot: read the rigs (from the Maya files if the cache is gone) and Maya's animation first,
             # then the edits saved in this scene on top
-            for rd in data["rigs"]:
-                self._add_referenced_rig(rd, base)
+            for k, rd in enumerate(data["rigs"]):
+                try:
+                    self._add_referenced_rig(rd, base)
+                    ref_ri[k] = len(self.rigs) - 1
+                except Exception as e:                # one missing rig never stops the scene from opening
+                    self.load_problems.append(str(e))
+                    self._missing_rigs.append(rd)
             self.import_animation(ref_anim, reference=True)
         for k, rd in enumerate(data["rigs"]):
             if ref_anim:
-                inst = self._load_attr_edits(k, rd)
+                if k not in ref_ri:
+                    continue
+                inst = self._load_attr_edits(ref_ri[k], rd)
                 for cid, cd in rd.get("curves", {}).items():
                     if cid in inst.rig.channels:
                         inst.layer_curves[0][cid] = AnimCurve.from_dict(cd)
@@ -2229,9 +2712,12 @@ class Scene:
                 inst.active = 0
                 self._load_rig_extras(inst, rd)
                 continue
-            p = rd["path"]
-            if not os.path.exists(p):
-                p = os.path.join(base, os.path.basename(p))
+            try:
+                p = self._rig_file(rd, base)
+            except Exception as e:                    # one missing rig never stops the scene from opening
+                self.load_problems.append(str(e))
+                self._missing_rigs.append(rd)
+                continue
             inst = self.add_rig(p, rd["namespace"], edits=_engine_part(rd.get("attrEdits")))
             inst.source = rd.get("source")
             self._load_attr_edits(len(self.rigs) - 1, rd, reload=False)
@@ -2263,7 +2749,14 @@ class Scene:
                 if hasattr(inst.rig, "set_rotate_order"):
                     inst.rig.set_rotate_order(node, int(ro))
             inst.static.update(rd.get("static", {}))
-        self.fps = data.get("fps", 24); self.start = data.get("start", 1); self.end = data.get("end", 120)
+        self.fps = data.get("fps", 24); ref_range = (self.start, self.end, self.anim_range) if self.maya_reference else None
+        self.start = data.get("start", 1); self.end = data.get("end", 120)
+        ar = data.get("animRange")
+        if ar is None and ref_range is not None:
+            ar = ref_range[2]
+            if self.end - self.start <= 1 < ref_range[1] - ref_range[0]:      # range lost by an older version
+                self.start, self.end = ref_range[:2]
+        self.anim_range = (min(int(ar[0]), self.start), max(int(ar[1]), self.end)) if ar else None
         self.frame = data.get("frame", self.start)
         self.path = path
         self.undo_stack.clear(); self.redo_stack.clear()
@@ -2276,6 +2769,16 @@ class Scene:
             while len(mr_.layer_curves) < len(self.layers) + 1:
                 mr_.layer_curves.append({})
             mr_.static.update({k: v for k, v in ma.get("static", {}).items() if k in mr_.rig.channels})
+            self.invalidate()
+        if self.cams:
+            cm_ = self.rebuild_cam_rig()
+            ca_ = data.get("camAnim") or {}
+            cm_.layer_curves = [{k: AnimCurve.from_dict(c) for k, c in ca_.get("curves", {}).items()}] + \
+                [{k: AnimCurve.from_dict(c) for k, c in lc.items()} for lc in ca_.get("layerCurves", [])]
+            while len(cm_.layer_curves) < len(self.layers) + 1:
+                cm_.layer_curves.append({})
+            cm_.static.update({k: v for k, v in ca_.get("static", {}).items() if k in cm_.rig.channels})
+            cm_.attr_edits = ca_.get("attrEdits") or {}; cm_.muted = ca_.get("muted") or {}
             self.invalidate()
         if self.lights:
             lr_ = self.rebuild_light_rig()
@@ -2295,6 +2798,9 @@ class Scene:
                 cr_.layer_curves.append({})
             cr_.static.update({k: v for k, v in ca.get("static", {}).items() if k in cr_.rig.channels})
             self.invalidate()
+        if "timewarps" in data:
+            from . import timewarp
+            timewarp.load(self, data["timewarps"])
         if self.deformers:
             dr = self.rebuild_deformer_rig()
             da = data.get("deformerAnim") or {}
@@ -2312,17 +2818,30 @@ class Scene:
     def export_animation(self, path):
         """Write .ranim.json that ritmo_maya.import_animation() applies in Maya."""
         data = {"format": "ritmo-anim", "version": 1, "fps": self.fps, "start": self.start, "end": self.end, "rigs": []}
+        if self.anim_range:
+            data["animStart"], data["animEnd"] = self.anim_range
         if self.deformers:
             data["deformers"] = self.export_deformers()
         data["displayLayers"] = self.export_display_layers()
+        lo, hi = self.start, self.end
+        from . import timewarp
+        data["timewarps"] = timewarp.export(self)
         if self.constraints:
             data["constraints"] = self.export_constraints()
         if self.crowd and self.crowd.get("agents"):
             data["crowd"] = self.export_crowd()
         if self.lights:
             data["lights"] = self.export_lights()
+        if self.cams:
+            data["cameras"] = self.export_cameras()
+        ce_ = self.export_camera_edits()
+        if ce_:
+            data["cameraEdits"] = ce_
         if self.models:
             data["models"] = self.export_models()
+        if self.materials or self.mat_assign or self.shade_nodes:
+            from . import materials as _mt
+            data["materials"] = _mt.export(self)
         if self.grease:
             from ..ui import grease as _gp           # pure data helpers (no widgets are made)
             gd = _gp.export_data(self)
@@ -2330,7 +2849,8 @@ class Scene:
                 data["grease"] = gd
         for r in self.rigs:
             if getattr(r.rig, "is_deformer_rig", False) or getattr(r.rig, "is_constraint_rig", False) \
-                    or getattr(r.rig, "is_light_rig", False) or getattr(r.rig, "is_model_rig", False):
+                    or getattr(r.rig, "is_light_rig", False) or getattr(r.rig, "is_cam_rig", False) or getattr(r.rig, "is_model_rig", False) \
+                    or getattr(r.rig, "is_warp_rig", False):
                 continue
             chans = {cid: {"type": ch.kind} for cid, ch in r.rig.channels.items()}
             curves = {k: c.to_dict() for k, c in r.layer_curves[0].items() if c.keys}
@@ -2340,8 +2860,10 @@ class Scene:
                     layered |= {cid for cid, c in r.layer_curves[li].items() if c.keys}
             for cid in layered:
                 # additive layers are baked per frame so Maya gets the exact result
-                curves[cid] = {"keys": [[f, r.channel_value(cid, f), "linear", "linear", 0.0, 0.0]
-                                        for f in range(self.start, self.end + 1)]}
+                # (in curve time: a time warp goes to Maya as a warp)
+                ws = [r.wt(f, cid) for f in range(self.start, self.end + 1)] if r.warp is not None else (lo, hi)
+                curves[cid] = {"keys": [[f, r.channel_value(cid, f, raw=True), "linear", "linear", 0.0, 0.0]
+                                        for f in range(int(math.floor(min(ws))), int(math.ceil(max(ws))) + 1)]}
             # statics that differ from rest become single keys so Maya gets the pose
             for cid, v in r.static.items():
                 if cid not in curves and abs(v - r.rig.rest_values.get(cid, 0.0)) > 1e-9:

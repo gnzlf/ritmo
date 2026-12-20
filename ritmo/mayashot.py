@@ -27,7 +27,7 @@ def find_mayapy():
     return find_maya("mayapy.exe")
 
 
-SHOT_EXPORT_VERSION = 11     # bump when the shot exporter changes
+SHOT_EXPORT_VERSION = 15     # bump when the shot exporter changes
 RIG_EXPORT_VERSION = 24      # bump when the rig exporter changes, so cached rigs are exported again
 
 
@@ -89,6 +89,18 @@ def export_shot(scene, out_dir=None, mayapy=None, timeout=1800):
     return res
 
 
+def export_shading(scene, mayapy=None, timeout=1800):
+    """The shading networks of a Maya file (a rig on its own, a shot toolanim read before it kept them)."""
+    mayapy = mayapy or find_mayapy()
+    out = os.path.join(cache_dir("shading"), _key(scene, "n1") + ".json")
+    if not os.path.exists(out):
+        if not mayapy:
+            raise RuntimeError("Maya (mayapy.exe) was not found on this computer.")
+        _run(mayapy, ["--shading", scene, out], timeout)
+    with open(out, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
 def _rig_cache_path(rig_file):
     return os.path.join(cache_dir("rigs"), _key(rig_file, "v%d" % RIG_EXPORT_VERSION) + ".rrig.json")
 
@@ -128,7 +140,7 @@ def build_maya_scene(scene, out, mayapy=None, timeout=3600):
     rigs = []
     for r in scene.rigs:
         if r.rig.name and any(getattr(r.rig, k, False) for k in
-                              ("is_deformer_rig", "is_constraint_rig", "is_light_rig", "is_model_rig")):
+                              ("is_deformer_rig", "is_constraint_rig", "is_light_rig", "is_cam_rig", "is_warp_rig", "is_model_rig")):
             continue
         src = r.source
         if not src:

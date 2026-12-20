@@ -118,7 +118,7 @@ def load_cameras(path, fps=24.0):
             res.append({"name": c["name"], "path": c["name"], "resolution": d.get("resolution"),
                         "samples": {float(f): (np.asarray(s["m"], float).reshape(4, 4), s["fl"], s["hfa"], s["vfa"],
                                                s.get("near", 0.1), s.get("far", 100000.0),
-                                               {k: v for k, v in s.items() if k not in skip})
+                                               {**(c.get("static") or {}), **{k: v for k, v in s.items() if k not in skip}})
                                     for f, s in c["samples"].items()}})
         return res
     raise ValueError("cameras are read from Alembic, USD or .rcam.json files")

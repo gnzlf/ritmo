@@ -343,6 +343,9 @@ def ls(*args, **kw):
             for cid, c in inst.curves.items():
                 if c is not None and c.keys and (B.curve_type(ri, cid) in types or "animCurve" in types):
                     out.append(B.curve_name(ri, cid))
+        if args:                                    # Maya: only the curves the names / patterns match
+            pats = [B.leaf(str(x)) for x in _list(args)]
+            out = [o for o in out if any(fnmatch.fnmatchcase(o, x) for x in pats)]
         return out
     if sel:
         items = B.selection()
@@ -689,9 +692,13 @@ def playbackOptions(*args, **kw):
     s = B.scene()
     ap = _app()
     if _q(kw):
-        if _has(kw, "minTime", "min", "animationStartTime", "ast"):
+        if _has(kw, "animationStartTime", "ast"):
+            return float(ap.anim_start.value() if ap is not None else (s.anim_range or (s.start, s.end))[0])
+        if _has(kw, "animationEndTime", "aet"):
+            return float(ap.anim_end.value() if ap is not None else (s.anim_range or (s.start, s.end))[1])
+        if _has(kw, "minTime", "min"):
             return float(s.start)
-        if _has(kw, "maxTime", "max", "animationEndTime", "aet"):
+        if _has(kw, "maxTime", "max"):
             return float(s.end)
         if _has(kw, "playbackSpeed", "ps"):
             return 1.0
@@ -702,8 +709,21 @@ def playbackOptions(*args, **kw):
         if _has(kw, "framesPerSecond", "fps"):
             return float(s.fps)
         return None
-    lo = _flag(kw, "minTime", "min", "animationStartTime", "ast")
-    hi = _flag(kw, "maxTime", "max", "animationEndTime", "aet")
+    lo, hi = _flag(kw, "minTime", "min"), _flag(kw, "maxTime", "max")
+    a0, a1 = _flag(kw, "animationStartTime", "ast"), _flag(kw, "animationEndTime", "aet")
+    if a0 is not None or a1 is not None:              # Maya: the playback range always stays inside the animation range
+        r0, r1 = s.anim_range or (s.start, s.end)
+        r0 = int(round(a0)) if a0 is not None else r0
+        r1 = max(r0 + 1, int(round(a1)) if a1 is not None else r1)
+        if lo is None and s.start < r0:
+            lo = r0
+        if hi is None and s.end > r1:
+            hi = r1
+        s.anim_range = (r0, r1)
+        if ap is not None:
+            ap.set_ranges(min(max(lo if lo is not None else s.start, r0), r1 - 1),
+                          max(min(hi if hi is not None else s.end, r1), r0 + 1), (r0, r1))
+            return None
     if lo is not None or hi is not None:
         if ap is not None:
             if lo is not None:
@@ -862,9 +882,11 @@ def keyframe(*args, **kw):
                     out.append(float(k.t))
                 if _has(kw, "valueChange", "vc"):
                     out.append(B.to_user(ri, cid, k.v))
-                if _has(kw, "breakdown", "bd"):
-                    pass
             if _has(kw, "breakdown", "bd"):
+                out.extend(float(k.t) for k in keys if k.tick == "green")
+                continue
+            if _has(kw, "tickDrawSpecial", "tds"):
+                out.extend(float(k.t) for k in keys if k.tick == "yellow")
                 continue
             if not any(_has(kw, f) for f in ("indexValue", "iv", "timeChange", "tc", "valueChange", "vc")):
                 out.extend(float(k.t) for k in keys)
@@ -873,7 +895,9 @@ def keyframe(*args, **kw):
     vc = _flag(kw, "valueChange", "vc")
     tc = _flag(kw, "timeChange", "tc")
     rel = _has(kw, "relative", "r")
-    if vc is None and tc is None:
+    marks = {t: bool(v) for t, v in (("green", _flag(kw, "breakdown", "bd")), ("yellow", _flag(kw, "tickDrawSpecial", "tds")))
+             if v is not None}                          # key colours of the time slider
+    if vc is None and tc is None and not marks:
         if _has(kw, "absolute", "a", "option", "o"):
             return 0
         _unsupported("keyframe", ",".join(kw))
@@ -888,6 +912,9 @@ def keyframe(*args, **kw):
             ts = set(gsel.get((ri, cid), ()))
             keys = [k for k in keys if float(k.t) in ts]
         for k in keys:
+            for tick, on in marks.items():
+                if on or k.tick == tick:
+                    k.tick = tick if on else None
             if vc is not None:
                 cur = B.to_user(ri, cid, k.v)
                 k.v = B.to_internal(ri, cid, cur + float(vc) if rel else float(vc))
@@ -917,10 +944,11 @@ def setKeyframe(*args, **kw):
             v = B.to_internal(ri, cid, value) if value is not None else inst.to_layer_value(cid, f, s.current_value(ri, cid) if f == s.frame else inst.channel_value(cid, f))
             if value is not None:
                 v = inst.to_layer_value(cid, f, v)
-            c.set_key(f, v, tangent)
+            ct = inst.wt(f, cid)
+            c.set_key(ct, v, tangent)
+            if _flag(kw, "breakdown", "bd") and c.key_at(ct) is not None:
+                c.key_at(ct).tick = "green"
             n += 1
-        if _has(kw, "breakdown", "bd"):
-            pass
         s.pending.pop((ri, cid), None)
     _done()
     return n
@@ -1645,3 +1673,13 @@ def tumbleCtx(*a, **kw):
     if _q(kw):
         return False
     return None
+
+
+# nodes made by tools on the rigs (clusters, softMods, groups, constraints...) and mesh components
+from . import graphwrap as _graphwrap  # noqa: E402
+
+_graphwrap.install(sys.modules[__name__])
+
+from . import meshcmds as _meshcmds  # noqa: E402
+
+_meshcmds.install(sys.modules[__name__])

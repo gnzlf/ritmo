@@ -50,7 +50,7 @@ def _write(path, data):
 
 def _is_character(inst):
     r = inst.rig
-    return not any(getattr(r, k, False) for k in ("is_deformer_rig", "is_constraint_rig", "is_light_rig", "is_model_rig"))
+    return not any(getattr(r, k, False) for k in ("is_deformer_rig", "is_constraint_rig", "is_light_rig", "is_cam_rig", "is_warp_rig", "is_model_rig"))
 
 
 class Collab:

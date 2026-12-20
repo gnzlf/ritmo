@@ -470,7 +470,7 @@ def export_obj(path, nodes=None, frame=None):
     lines = ["# toolanim %s frame %s" % (__import__("ritmo").__version__, f)]
     base = 1
     for ri, inst in enumerate(s.rigs):
-        if getattr(inst.rig, "is_model_rig", False) or any(getattr(inst.rig, k, False) for k in ("is_deformer_rig", "is_constraint_rig", "is_light_rig")):
+        if getattr(inst.rig, "is_model_rig", False) or any(getattr(inst.rig, k, False) for k in ("is_deformer_rig", "is_constraint_rig", "is_light_rig", "is_cam_rig", "is_warp_rig")):
             continue
         if want is not None and inst.namespace not in want:
             continue
@@ -757,12 +757,12 @@ def current_frame():
 
 @command("Time")
 def set_frame(frame):
-    """Go to a frame (like clicking the time slider)."""
+    """Go to a frame (like clicking the time slider). 12.5 goes between frames."""
     a = _app()
     if a is not None:
-        a.goto(int(round(frame)))
+        a.goto(frame)
     else:
-        _scene().set_frame(int(round(frame)))
+        _scene().set_frame(int(frame) if frame == int(frame) else float(frame))
 
 
 @command("Time")
@@ -1354,7 +1354,34 @@ def set_tool(name):
 @command("Viewport and UI")
 def cameras():
     """Cameras of the scene (names), the first is the perspective view."""
-    return ["persp"] + [c.get("name", "camera%d" % i) for i, c in enumerate(_scene().cameras)]
+    return ["persp"] + _scene().camera_names()
+
+
+@command("Tools")
+def create_camera(type="camera", position=None, rotation=None, name=None, aim=None, **attrs):
+    """Maya Create > Cameras: "camera", "aim" (camera and aim) or "up" (camera, aim and up). attrs: any attribute of
+    Maya's camera (focalLength=50, fStop=2.8...). Returns "cameras:NAME": move / key it with set_attr / set_key."""
+    from .core import cameramodel as cm
+    bad = [a for a in attrs if a not in cm.CATALOG or a in cm.STRINGS]
+    if bad:
+        raise ToolanimError("not a camera attribute: %s" % ", ".join(bad))
+    s = _scene()
+    nm = s.add_camera(type, t=position, r=rotation, name=name, params={a: float(v) for a, v in attrs.items()}, aim=aim)
+    a = _app()
+    if a is not None:
+        a._after_cameras(nm)
+    return "cameras:" + nm
+
+
+@command("Tools")
+def delete_camera(name):
+    """Remove a camera made in toolanim."""
+    nm = name.split(":")[-1]
+    a = _app()
+    if a is not None:
+        a.delete_camera(nm)
+    else:
+        _scene().delete_camera(nm)
 
 
 @command("Viewport and UI")

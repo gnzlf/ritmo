@@ -1,4 +1,4 @@
-"""Animation curves (Hermite, Maya-compatible non-weighted tangents)."""
+"""Animation curves (Hermite, Maya-compatible tangents; weighted curves are cubic Beziers with tangent lengths)."""
 import bisect
 import numpy as np
 
@@ -6,18 +6,26 @@ TANGENTS = ("auto", "spline", "clamped", "linear", "flat", "step", "fixed")
 
 
 class Key:
-    __slots__ = ("t", "v", "itype", "otype", "islope", "oslope", "broken")
+    __slots__ = ("t", "v", "itype", "otype", "islope", "oslope", "broken", "iw", "ow", "tick")
 
-    def __init__(self, t, v, itype="auto", otype="auto", islope=0.0, oslope=0.0, broken=False):
+    def __init__(self, t, v, itype="auto", otype="auto", islope=0.0, oslope=0.0, broken=False, iw=None, ow=None,
+                 tick=None):
         self.t = float(t); self.v = float(v)
         self.itype = itype; self.otype = otype
         self.islope = float(islope); self.oslope = float(oslope)
         self.broken = bool(broken)       # Maya "break tangents": in / out move independently
+        self.iw = iw; self.ow = ow       # weighted curves: tangent length in frames (None: a third of the gap)
+        self.tick = tick                 # colour on the time slider: None (red), "green" (Maya breakdown), "yellow" (special)
 
     def to_list(self):
         r = [self.t, self.v, self.itype, self.otype, self.islope, self.oslope]
-        if self.broken:
-            r.append(True)
+        if self.broken or self.iw is not None or self.ow is not None:
+            r.append(self.broken)
+        if self.iw is not None or self.ow is not None:
+            r += [self.iw, self.ow]
+        if self.tick:
+            r += [self.broken, None, None][len(r) - 6:]
+            r.append(self.tick)
         return r
 
     @classmethod
@@ -26,6 +34,8 @@ class Key:
 
 
 class AnimCurve:
+    weighted = False             # Maya Curves > Weighted Tangents: handle length shapes the curve
+
     def __init__(self, keys=None, pre="constant", post="constant"):
         self.keys = sorted(keys or [], key=lambda k: k.t)
         self.pre = pre; self.post = post
@@ -123,11 +133,52 @@ class AnimCurve:
         a, b = ks[i], ks[i + 1]
         if a.otype == "step":
             return a.v
+        if self.weighted and (getattr(a, "ow", None) is not None or getattr(b, "iw", None) is not None):
+            return self._bezier(a, b, t)
         h = b.t - a.t
         s = (t - a.t) / h
         s2 = s * s; s3 = s2 * s
         return ((2 * s3 - 3 * s2 + 1) * a.v + (s3 - 2 * s2 + s) * h * a.oslope
                 + (-2 * s3 + 3 * s2) * b.v + (s3 - s2) * h * b.islope)
+
+    def weight(self, i, side):
+        """Tangent length in frames of key i (side "i" / "o"): its weight, or a third of the gap (Hermite)."""
+        k = self.keys[i]
+        w = getattr(k, "iw" if side == "i" else "ow", None)
+        if w is not None:
+            return float(w)
+        j = i - 1 if side == "i" else i + 1
+        if 0 <= j < len(self.keys):
+            return abs(self.keys[j].t - k.t) / 3.0
+        return 1.0
+
+    def _bezier(self, a, b, t):
+        """Weighted segment: Bezier through (a.t, a.v), the two tangent ends and (b.t, b.v); x(u) = t is solved
+        by bisection (lengths are clamped to the gap, so x is monotonic)."""
+        h = b.t - a.t
+        wo = min(max(a.ow if a.ow is not None else h / 3.0, 1e-6), h)
+        wi = min(max(b.iw if b.iw is not None else h / 3.0, 1e-6), h)
+        x0, x1, x2, x3 = a.t, a.t + wo, b.t - wi, b.t
+        y0, y1, y2, y3 = a.v, a.v + a.oslope * wo, b.v - b.islope * wi, b.v
+        lo, hi = 0.0, 1.0
+        for _ in range(40):
+            u = 0.5 * (lo + hi)
+            m = 1 - u
+            x = m * m * m * x0 + 3 * m * m * u * x1 + 3 * m * u * u * x2 + u * u * u * x3
+            if x < t:
+                lo = u
+            else:
+                hi = u
+        u = 0.5 * (lo + hi); m = 1 - u
+        return m * m * m * y0 + 3 * m * m * u * y1 + 3 * m * u * u * y2 + u * u * u * y3
+
+    def set_weighted(self, on):
+        """Maya Weighted / Non-Weighted Tangents. Going back to non-weighted drops the lengths (Maya does too)."""
+        self.weighted = bool(on)
+        if not on:
+            for k in self.keys:
+                k.iw = k.ow = None
+        self.rev += 1
 
     def copy(self):
         """Independent copy (undo, layers). Keys are cloned slot by slot and the slopes are kept, so nothing is
@@ -138,16 +189,26 @@ class AnimCurve:
             n = new(Key)
             n.t = k.t; n.v = k.v; n.itype = k.itype; n.otype = k.otype
             n.islope = k.islope; n.oslope = k.oslope; n.broken = k.broken
+            n.iw = getattr(k, "iw", None); n.ow = getattr(k, "ow", None)
+            n.tick = k.tick
             ks.append(n)
         c = AnimCurve.__new__(AnimCurve)
         c.keys = ks
         c.pre = self.pre; c.post = self.post
+        if self.weighted:
+            c.weighted = True
         c._times = list(self._times)
         return c
 
     def to_dict(self):
-        return {"keys": [k.to_list() for k in self.keys], "pre": self.pre, "post": self.post}
+        d = {"keys": [k.to_list() for k in self.keys], "pre": self.pre, "post": self.post}
+        if self.weighted:
+            d["weighted"] = True
+        return d
 
     @classmethod
     def from_dict(cls, d):
-        return cls([Key.from_list(k) for k in d.get("keys", [])], d.get("pre", "constant"), d.get("post", "constant"))
+        c = cls([Key.from_list(k) for k in d.get("keys", [])], d.get("pre", "constant"), d.get("post", "constant"))
+        if d.get("weighted"):
+            c.weighted = True
+        return c

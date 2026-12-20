@@ -414,15 +414,7 @@ def export_rig(roots, path, log=print):
         x = _short(cmds.listRelatives(d, parent=True, fullPath=True)[0])
         if x in controls:
             continue
-        free = []
-        for a in cmds.listAttr(x, keyable=True, unlocked=True, scalar=True) or []:
-            try:
-                p = om.MFnDependencyNode(_mobj(x)).findPlug(a, False)
-            except Exception:
-                continue
-            src = p.sourceWithConversion() if p.isDestination else om.MPlug()
-            if src.isNull or ntype(node_name(src)).startswith("animCurveT"):
-                free.append(a)
+        free = free_channels(x)
         if _visible(x):
             # curves with every channel locked (frames, labels like a face ctrlBox) are still drawn and selectable
             controls[x] = free
@@ -555,47 +547,7 @@ def export_rig(roots, path, log=print):
         d = nodes.get(c)
         if d is None:
             continue
-        attrs = {}
-        for an in free:
-            p = om.MFnDependencyNode(_mobj(c)).findPlug(an, False)
-            key, comp = plug_key(p)
-            meta = {"plug": key, "comp": comp, "nice": cmds.attributeQuery(an, node=c, niceName=True)}
-            at = cmds.getAttr(c + "." + an, type=True)
-            meta["type"] = {"doubleAngle": "angle", "doubleLinear": "distance", "bool": "bool", "enum": "enum"}.get(at, "double")
-            if meta["type"] == "enum":
-                meta["enum"] = (cmds.attributeQuery(an, node=c, listEnum=True) or [""])[0].split(":")
-            for k, fl in (("min", "minExists"), ("max", "maxExists")):
-                if cmds.attributeQuery(an, node=c, **{fl: True}):
-                    v = cmds.attributeQuery(an, node=c, **{("minimum" if k == "min" else "maximum"): True})[0]
-                    meta[k] = math.radians(v) if meta["type"] == "angle" else v
-            meta["default"] = _simple_value(p)
-            # transform limits (Attribute Editor > Limit Information)
-            lim = {"translateX": "translationX", "translateY": "translationY", "translateZ": "translationZ",
-                   "rotateX": "rotationX", "rotateY": "rotationY", "rotateZ": "rotationZ",
-                   "scaleX": "scaleX", "scaleY": "scaleY", "scaleZ": "scaleZ"}.get(an)
-            if lim:
-                try:
-                    en = cmds.transformLimits(c, q=True, **{"enable" + lim[0].upper() + lim[1:]: True})
-                    vals = cmds.transformLimits(c, q=True, **{lim: True})
-                    conv = math.radians if an.startswith("rotate") else (lambda x: x)
-                    if en[0]:
-                        meta["min"] = max(meta.get("min", -1e30), conv(vals[0]))
-                    if en[1]:
-                        meta["max"] = min(meta.get("max", 1e30), conv(vals[1]))
-                except Exception:
-                    pass
-            attrs[an] = meta
-        d["attrs"] = attrs
-        d["isControl"] = True
-        d["channelBox"] = _channel_box_rows(c)
-        shapes = []
-        for s in cmds.listRelatives(c, shapes=True, fullPath=True, type="nurbsCurve") or []:
-            if cmds.getAttr(s + ".intermediateObject"):
-                continue
-            sn = _short(s)
-            shapes.append({"type": "curve", "node": sn if sn in nodes else None,
-                           "points": _curve_shape_points(s), "color": _color_of(s)})
-        d["shapes"] = shapes
+        control_meta(c, free, d, nodes)
 
     # ---- display meshes
     display = []
@@ -638,6 +590,11 @@ def export_rig(roots, path, log=print):
             "geometry": os.path.basename(base) + ".rgeo", "geometryIndex": blob.index,
             "stats": {"reachable": len(seen), "dynamic": len(dynamic), "exported": len(E), "controls": len(controls)},
             "outliner": outl, "warnings": warnings}
+    try:
+        import ritmo_shading
+        data["shading"] = ritmo_shading.networks()      # the Hypershade: every material with its nodes
+    except Exception as e:
+        print("shading networks export failed:", e)
     with open(path, "w") as f:
         json.dump(data, f)
     log("toolanim: exported %d nodes / %d connections / %d meshes in %.1fs -> %s" % (
@@ -645,6 +602,65 @@ def export_rig(roots, path, log=print):
     for w in warnings[:60]:
         log("  warning: " + w)
     return data
+
+
+def free_channels(x):
+    """Keyable unlocked channels of a control that nothing but animation drives."""
+    free = []
+    for a in cmds.listAttr(x, keyable=True, unlocked=True, scalar=True) or []:
+        try:
+            p = om.MFnDependencyNode(_mobj(x)).findPlug(a, False)
+        except Exception:
+            continue
+        src = p.sourceWithConversion() if p.isDestination else om.MPlug()
+        if src.isNull or ntype(node_name(src)).startswith("animCurveT"):
+            free.append(a)
+    return free
+
+
+def control_meta(c, free, d, nodes):
+    """Channels (Channel Box rows, attribute metadata) and curve shapes of control c into its node dict d."""
+    attrs = {}
+    for an in free:
+        p = om.MFnDependencyNode(_mobj(c)).findPlug(an, False)
+        key, comp = plug_key(p)
+        meta = {"plug": key, "comp": comp, "nice": cmds.attributeQuery(an, node=c, niceName=True)}
+        at = cmds.getAttr(c + "." + an, type=True)
+        meta["type"] = {"doubleAngle": "angle", "doubleLinear": "distance", "bool": "bool", "enum": "enum"}.get(at, "double")
+        if meta["type"] == "enum":
+            meta["enum"] = (cmds.attributeQuery(an, node=c, listEnum=True) or [""])[0].split(":")
+        for k, fl in (("min", "minExists"), ("max", "maxExists")):
+            if cmds.attributeQuery(an, node=c, **{fl: True}):
+                v = cmds.attributeQuery(an, node=c, **{("minimum" if k == "min" else "maximum"): True})[0]
+                meta[k] = math.radians(v) if meta["type"] == "angle" else v
+        meta["default"] = _simple_value(p)
+        # transform limits (Attribute Editor > Limit Information)
+        lim = {"translateX": "translationX", "translateY": "translationY", "translateZ": "translationZ",
+               "rotateX": "rotationX", "rotateY": "rotationY", "rotateZ": "rotationZ",
+               "scaleX": "scaleX", "scaleY": "scaleY", "scaleZ": "scaleZ"}.get(an)
+        if lim:
+            try:
+                en = cmds.transformLimits(c, q=True, **{"enable" + lim[0].upper() + lim[1:]: True})
+                vals = cmds.transformLimits(c, q=True, **{lim: True})
+                conv = math.radians if an.startswith("rotate") else (lambda x: x)
+                if en[0]:
+                    meta["min"] = max(meta.get("min", -1e30), conv(vals[0]))
+                if en[1]:
+                    meta["max"] = min(meta.get("max", 1e30), conv(vals[1]))
+            except Exception:
+                pass
+        attrs[an] = meta
+    d["attrs"] = attrs
+    d["isControl"] = True
+    d["channelBox"] = _channel_box_rows(c)
+    shapes = []
+    for s in cmds.listRelatives(c, shapes=True, fullPath=True, type="nurbsCurve") or []:
+        if cmds.getAttr(s + ".intermediateObject"):
+            continue
+        sn = _short(s)
+        shapes.append({"type": "curve", "node": sn if sn in nodes else None,
+                       "points": _curve_shape_points(s), "color": _color_of(s)})
+    d["shapes"] = shapes
 
 
 # ----------------------------------------------------------------------------- per node
@@ -808,10 +824,19 @@ def _export_node(n, d, nodes, E, conns, blob, warnings):
         targets = []
         tplug = fn.findPlug("target", False)
         for idx in tplug.getExistingArrayAttributeIndices():
+            pre = "target[%d]." % idx
+            if t == "normalConstraint":        # the target is geometry: its connection is exported like any other
+                el = tplug.elementByLogicalIndex(idx)
+                v = {}
+                for ci in range(el.numChildren()):
+                    if om.MFnAttribute(el.child(ci).attribute()).name == "targetWeight":
+                        export_plug(el.child(ci), v)
+                d["values"].update(v)
+                targets.append({"index": idx})
+                continue
             to = _target_object(n, idx)
             if to is None:
                 continue
-            pre = "target[%d]." % idx
             tgt = {"index": idx}
             el = tplug.elementByLogicalIndex(idx)
             for ci in range(el.numChildren()):

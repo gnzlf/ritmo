@@ -3,6 +3,7 @@ Maya / Alembic / USD, animated) and the perspective camera share film back, film
 2D pan/zoom, clipping and depth of field. Per-camera edits (Camera Attributes panel, scripts) live in
 scene.camera_overrides[name] and are saved with the scene."""
 import math
+from collections.abc import MutableMapping
 
 import numpy as np
 
@@ -55,12 +56,13 @@ class CameraBase:
 
     def region(self, aspect):
         p = self.params()
-        if self.playblast:
-            return cm.resolution_gate(dict(p, overscan=1.0), aspect)
+        if self.playblast:                        # Maya's Render Pan Zoom: the only case it is in the picture
+            on = p["panZoomEnabled"] and p["renderPanZoom"]
+            return cm.view_region(dict(p, panZoomEnabled=on), res_aspect(self.scene), aspect, overscan=1.0)
         return cm.view_region(p, res_aspect(self.scene), aspect)
 
     def proj(self, aspect):
-        return cm.projection(self.region(aspect), self.params())
+        return cm.full_projection(self.params(), self.region(aspect), aspect if self.playblast else res_aspect(self.scene))
 
     def eye(self):
         return self.world()[3, :3].copy()
@@ -115,7 +117,7 @@ class SceneCamera(CameraBase):
         P = {}
         for k, va in PA.items():
             vb = PB.get(k, va)
-            P[k] = va * (1 - t) + vb * t if k not in ("filmFit", "panZoomEnabled", "depthOfField") else va
+            P[k] = va * (1 - t) + vb * t if k not in cm.STEPPED and not isinstance(va, str) else va
         return W, P
 
     @staticmethod
@@ -128,7 +130,8 @@ class SceneCamera(CameraBase):
         return W, P
 
     def _cur(self):
-        return self.at(float(self.scene.frame))
+        from ..core.timewarp import scene_time
+        return self.at(float(scene_time(self.scene, self.scene.frame)))
 
     def world(self):
         return self._cur()[0]
@@ -148,3 +151,205 @@ class SceneCamera(CameraBase):
     @dist.setter
     def dist(self, v):
         pass
+
+
+class _ChannelEdits(MutableMapping):
+    """The same dictionary of edits the other cameras have, written to the channels of a camera made here:
+    only what is not at Maya's default is in it, and removing an attribute puts the default back."""
+
+    def __init__(self, cam):
+        self.cam = cam
+        self.extra = _overrides(cam.scene, cam.name)             # notes of the viewport ("_auto_overscan")
+
+    def _values(self):
+        base = self.cam.base_params()
+        return {a: v for a, v in base.items() if v != cm.DEFAULTS.get(a) and a in cm.CATALOG
+                and v != cm.CATALOG[a]["default"]}
+
+    def __getitem__(self, a):
+        return self.extra[a] if a.startswith("_") else self._values()[a]
+
+    def __setitem__(self, a, v):
+        if a.startswith("_"):
+            self.extra[a] = v
+        else:
+            self.cam.set(a, v)
+
+    def __delitem__(self, a):
+        if a.startswith("_"):
+            del self.extra[a]
+        else:
+            self.cam.set(a, cm.CATALOG[a]["default"])
+
+    def __iter__(self):
+        return iter(list(self._values()) + list(self.extra))
+
+    def __len__(self):
+        return len(self._values()) + len(self.extra)
+
+    def clear(self):
+        for a in list(self):
+            del self[a]
+
+
+class NodeCamera(CameraBase):
+    """A camera made in toolanim (ritmo.core.cams): a node of the scene, so looking through it one can move it,
+    like in Maya. Navigation changes its channels (with Auto Key they are keyed)."""
+    native = True
+
+    def __init__(self, app, name):
+        self.app, self.scene, self.name = app, app.scene, name
+        self._shown = None                                       # (world, params) of the frame being drawn
+
+    # ---- what it is now
+    def _rig(self):
+        inst = self.scene.cam_rig()
+        return (self.scene.rigs.index(inst), inst) if inst is not None and self.name in inst.rig.nodes else (None, None)
+
+    def alive(self):
+        return self._rig()[1] is not None
+
+    def sync(self, snaps):
+        """Before drawing: take the camera from the snapshots of the frame (None: stop)."""
+        ri, inst = self._rig()
+        sn = snaps[ri] if snaps and ri is not None and ri < len(snaps) else None
+        self._shown = (np.asarray(sn["ctrl"][self.name], float), self._with_strings(sn["params"][self.name])) \
+            if sn and self.name in (sn.get("params") or {}) else None
+
+    def _with_strings(self, p):
+        st = (self.scene.cam(self.name) or {}).get("strings")
+        return dict(p, **st) if st else p
+
+    def _now(self):
+        if self._shown is not None:
+            return self._shown
+        ri, inst = self._rig()
+        if inst is None:
+            return np.identity(4), {}
+        sn = self.scene.snapshot(self.scene.frame)[ri]
+        return np.asarray(sn["ctrl"][self.name], float), self._with_strings(sn["params"][self.name])
+
+    def world(self):
+        return self._now()[0]
+
+    def base_params(self):
+        return self._now()[1]
+
+    def params(self):
+        return cm.params(self.base_params())
+
+    def overrides(self):
+        return _ChannelEdits(self)
+
+    def is_aim(self):
+        return (self.scene.cam(self.name) or {}).get("type", "camera") != "camera"
+
+    def set(self, attr, v):
+        if attr in cm.STRINGS:
+            c = self.scene.cam(self.name)
+            c.setdefault("strings", {})[attr] = v
+            return
+        ri, inst = self._rig()
+        if inst is not None:
+            self._shown = None
+            self.scene.set_value(ri, "%s.%s" % (self.name, attr), float(v), autokey=self.app.autokey)
+
+    # ---- what the viewport asks of any camera
+    @property
+    def dist(self):
+        return max(float(self.params()["centerOfInterest"]), 1e-4)
+
+    @property
+    def target(self):
+        W = self.world()
+        return W[3, :3] - W[2, :3] / max(np.linalg.norm(W[2, :3]), 1e-9) * self.dist
+
+    _aspect = 16 / 9.0
+
+    def proj(self, aspect):
+        self._aspect = aspect
+        return CameraBase.proj(self, aspect)
+
+    @property
+    def fov(self):
+        return self.vertical_fov(self._aspect)
+
+    # ---- navigation
+    def _place(self, W, coi=None, target=None):
+        """World matrix (and centre of interest, or aim position) -> channels."""
+        from ..core.constraints import _euler_near
+        ri, inst = self._rig()
+        if inst is None:
+            return
+        s = self.scene
+        snap = s.snapshot(s.frame)[ri]
+        c = s.cam(self.name)
+        par = np.identity(4)
+        if self.is_aim():
+            par = np.asarray(snap["ctrl"][self.name + "_group"], float)
+        ipar = np.linalg.inv(par)
+        vals = {}
+        t = (np.r_[W[3, :3], 1.0] @ ipar)[:3]
+        vals.update({"%s.translate%s" % (self.name, x): t[k] for k, x in enumerate("XYZ")})
+        if not self.is_aim():
+            order = int(inst.rig.nodes[self.name].values.get("rotateOrder", 0) or 0)
+            ref = [s.current_value(ri, "%s.rotate%s" % (self.name, x)) for x in "XYZ"]
+            e = _euler_near(mu.normalize_rows(W[:3, :3].copy()), order, ref)
+            vals.update({"%s.rotate%s" % (self.name, x): e[k] for k, x in enumerate("XYZ")})
+            if coi is not None:
+                vals[self.name + ".centerOfInterest"] = coi
+        elif target is not None:
+            g = (np.r_[target, 1.0] @ ipar)[:3]
+            vals.update({"%s_aim.translate%s" % (self.name, x): g[k] for k, x in enumerate("XYZ")})
+        self._shown = None
+        for cid, v in vals.items():
+            if abs(s.current_value(ri, cid) - v) > 1e-9:
+                s.set_value(ri, cid, float(v))
+
+    def navigate(self, what, dx, dy):
+        """Alt + left (tumble), middle (track) or right (dolly), as a dolly factor for the wheel."""
+        W = self.world().copy()
+        W[:3, :3] = mu.normalize_rows(W[:3, :3].copy())
+        d = self.dist
+        c = W[3, :3] - W[2, :3] * d
+        p = self.params()
+        if what == "tumble":
+            R = _axis_rot(W[0, :3], -dy * 0.008) @ _axis_rot(np.array([0.0, 1.0, 0.0]), -dx * 0.008)
+            W[:3, :3] = W[:3, :3] @ R
+            W[3, :3] = c + W[2, :3] * d
+            self._place(W)
+        elif what == "track":
+            k = d * 0.0018 if not p["orthographic"] else p["orthographicWidth"] / max(self._width, 1)
+            mv = (-W[0, :3] * dx + W[1, :3] * dy) * k
+            W[3, :3] += mv
+            self._place(W, target=c + mv)
+        elif p["orthographic"]:
+            self.set("orthographicWidth", max(1e-3, p["orthographicWidth"] * dx))
+        else:
+            nd = max(d * dx, 1e-3)
+            if dx < 1.0 and nd < d * 0.02 + 0.2:                 # past the centre of interest: keep going forward
+                W[3, :3] -= W[2, :3] * (d - nd)
+                self._place(W, coi=d, target=c - W[2, :3] * (d - nd))
+                return
+            W[3, :3] = c + W[2, :3] * nd
+            self._place(W, coi=nd)
+
+    _width = 1000
+
+    def frame(self, center, dist):
+        W = self.world().copy()
+        W[:3, :3] = mu.normalize_rows(W[:3, :3].copy())
+        W[3, :3] = np.asarray(center, float) + W[2, :3] * dist
+        if self.params()["orthographic"]:
+            self.set("orthographicWidth", dist * 2 * math.tan(math.radians(20)) * self._aspect)
+        self._place(W, coi=dist, target=center)
+
+
+def _axis_rot(axis, a):
+    """3x3 rotation about an axis, row vectors."""
+    x, y, z = np.asarray(axis, float) / max(np.linalg.norm(axis), 1e-9)
+    c, s = math.cos(a), math.sin(a)
+    C = 1 - c
+    return np.array([[c + x * x * C, y * x * C + z * s, z * x * C - y * s],
+                     [x * y * C - z * s, c + y * y * C, z * y * C + x * s],
+                     [x * z * C + y * s, y * z * C - x * s, c + z * z * C]])

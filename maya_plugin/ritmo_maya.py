@@ -19,6 +19,7 @@ import os
 import struct
 
 import maya.cmds as cmds
+import maya.mel as mel
 import maya.api.OpenMaya as om
 import maya.api.OpenMayaAnim as oma
 
@@ -26,7 +27,7 @@ FORMAT_VERSION = 1
 
 DAG_TYPES = {"transform", "joint", "ikHandle", "ikEffector"}
 CONSTRAINTS = {"parentConstraint", "pointConstraint", "orientConstraint", "scaleConstraint",
-               "aimConstraint", "poleVectorConstraint"}
+               "aimConstraint", "poleVectorConstraint", "normalConstraint"}
 SUPPORTED_DG = {
     "multiplyDivide", "plusMinusAverage", "reverse", "condition", "blendColors", "blendTwoAttr",
     "clamp", "setRange", "remapValue", "unitConversion", "addDoubleLinear", "multDoubleLinear",
@@ -298,6 +299,7 @@ TANGENT_MAP = {
 def anim_curve_dict(curve_name, time_based):
     fn = oma.MFnAnimCurve(_mobj(curve_name))
     keys = []
+    wts = []
     for i in range(fn.numKeys):
         if time_based:
             x = fn.input(i).asUnits(om.MTime.uiUnit())
@@ -317,6 +319,7 @@ def anim_curve_dict(curve_name, time_based):
         # keep Maya's exact slopes: mark as fixed unless step
         keys.append([x, v, "fixed" if it != "step" else "step", "fixed" if ot != "step" else "step", islope, oslope,
                      abs(ix) + abs(iy) < 1e-12, abs(ox) + abs(oy) < 1e-12])
+        wts.append((abs(ix) * scale / 3.0, abs(ox) * scale / 3.0))
     # zero-length tangents: Maya's bezier collapses onto the key, the segment becomes a straight line
     for i, k in enumerate(keys):
         zin, zout = k.pop(), k.pop()
@@ -328,7 +331,136 @@ def anim_curve_dict(curve_name, time_based):
             n_ = keys[i + 1]
             k[5] = (n_[1] - k[1]) / (n_[0] - k[0]) if n_[0] != k[0] else 0.0
     inf = {0: "constant", 1: "linear", 3: "cycle", 4: "cycleRelative", 5: "oscillate"}
-    return {"keys": keys, "pre": inf.get(fn.preInfinityType, "constant"), "post": inf.get(fn.postInfinityType, "constant")}
+    out = {"keys": keys, "pre": inf.get(fn.preInfinityType, "constant"), "post": inf.get(fn.postInfinityType, "constant")}
+    if fn.isWeighted and time_based:            # weighted curve: keep the handle lengths (frames)
+        out["weighted"] = True
+        for k, (wi, wo) in zip(keys, wts):
+            k += [False, wi, wo]
+    if time_based:                              # colour of the key on the time slider
+        for i, k in enumerate(keys):
+            tick = "yellow" if cmds.getAttr("%s.keyTickDrawSpecial[%d]" % (curve_name, i)) else \
+                "green" if fn.isBreakdown(i) else None
+            if tick:
+                k += [False, None, None][len(k) - 6:]
+                k.append(tick)
+    return out
+
+
+# ----------------------------------------------------------------------------- time warps
+
+_TT_UNITS = None
+
+
+def _tt_units():
+    """(read, write): tangent y / x of an animCurveTT whose slope is 1. The API uses ticks there, and not the same
+    ones for reading and writing in every version, so it is measured on a scratch curve."""
+    global _TT_UNITS
+    if _TT_UNITS is None:
+        n = cmds.createNode("animCurveTT", skipSelect=True)
+        try:
+            for t in (0, 10):
+                cmds.setKeyframe(n, time=t, value=t, inTangentType="linear", outTangentType="linear")
+            fn = oma.MFnAnimCurve(_mobj(n))
+            x, y = fn.getTangentXY(0, False)
+            read = y / x
+            fn.setTangentsLocked(0, False)
+            fn.setTangent(0, 0.04, 0.04 * read, False, oma.MAnimCurveChange(), False)
+            x, y = fn.getTangentXY(0, False)
+            _TT_UNITS = (read, read * read / (y / x))
+        finally:
+            cmds.delete(n)
+    return _TT_UNITS
+
+def read_warp(name):
+    """animCurveTT -> toolanim warp curve (frames -> frames)."""
+    fn = oma.MFnAnimCurve(_mobj(name))
+    unit = _tt_units()[0]
+    ts = cmds.keyframe(name, q=True, timeChange=True) or []
+    vs = cmds.keyframe(name, q=True, valueChange=True) or []
+    keys = []
+    for i, (t, v) in enumerate(zip(ts, vs)):
+        ix, iy = fn.getTangentXY(i, True)
+        ox, oy = fn.getTangentXY(i, False)
+        step = fn.outTangentType(i) == oma.MFnAnimCurve.kTangentStep
+        keys.append([t, v, "fixed", "step" if step else "fixed",
+                     iy / ix / unit if abs(ix) > 1e-12 else 0.0, oy / ox / unit if abs(ox) > 1e-12 else 0.0])
+    inf = {1: "linear"}
+    return {"keys": keys, "pre": inf.get(int(fn.preInfinityType), "constant"), "post": inf.get(int(fn.postInfinityType), "constant")}
+
+
+def scene_warp():
+    """The scene time warp node (Maya: Key > Scene Time Warp) or None."""
+    if not cmds.attributeQuery("timewarpIn_Raw", node="time1", exists=True):
+        return None
+    c = cmds.listConnections("time1.timewarpIn_Raw", s=True, d=False, skipConversionNodes=True) or []
+    return c[0] if c and cmds.nodeType(c[0]) == "animCurveTT" else None
+
+
+def curve_warp(curve):
+    """animCurveTT feeding the input of an animation curve, or None."""
+    c = cmds.listConnections(curve + ".input", s=True, d=False, skipConversionNodes=True) or []
+    return c[0] if c and cmds.nodeType(c[0]) == "animCurveTT" else None
+
+
+def import_timewarps(warps, made, sec_per_frame):
+    """toolanim time warps as Maya's own: the scene one on time1, the others on the input of the curves they act on.
+    made: {(namespace, channel): animation curve} written by this import."""
+    out = []
+    unit = _tt_units()[1] if warps else 1.0
+    old = scene_warp()
+    if old and (any(w.get("scene") for w in warps) or cmds.attributeQuery("toolanimWarp", node=old, exists=True)):
+        cmds.disconnectAttr(old + ".apply", "time1.timewarpIn_Raw")
+    for n in cmds.ls(type="animCurveTT") or []:
+        if cmds.attributeQuery("toolanimWarp", node=n, exists=True):
+            cmds.delete(n)
+    ends = {}
+    for w in warps:
+        keys = w["curve"]["keys"]
+        if not keys or (not w.get("scene") and not w.get("enable", True)):
+            continue
+        n = cmds.createNode("animCurveTT", name=w["name"], skipSelect=True)
+        cmds.addAttr(n, longName="toolanimWarp", attributeType="bool", defaultValue=True)
+        for k in keys:
+            cmds.setKeyframe(n, time=k[0], value=k[1], inTangentType="linear", outTangentType="linear")
+        fn = oma.MFnAnimCurve(_mobj(n))
+        for i, k in enumerate(keys):
+            isl = k[4] if i or k[2] == "fixed" else 1.0              # past its ends a warp goes on at normal speed
+            osl = k[5] if i < len(keys) - 1 or k[3] == "fixed" else 1.0
+            fn.setTangentsLocked(i, False)
+            fn.setTangent(i, sec_per_frame, isl * sec_per_frame * unit, True, oma.MAnimCurveChange(), False)
+            fn.setTangent(i, sec_per_frame, osl * sec_per_frame * unit, False, oma.MAnimCurveChange(), False)
+            if k[3] == "step":
+                fn.setOutTangentType(i, oma.MFnAnimCurve.kTangentStep)
+        for a, e in (("preInfinity", "pre"), ("postInfinity", "post")):
+            cmds.setAttr("%s.%s" % (n, a), 1 if w["curve"].get(e) == "linear" else 0)
+        if w.get("scene"):
+            if scene_warp() is None:
+                cmds.connectAttr(n + ".apply", "time1.timewarpIn_Raw", force=True)
+                cmds.setAttr("time1.enableTimewarp", bool(w.get("enable", True)))
+                ends["scene"] = n
+            else:
+                cmds.warning("toolanim: Maya has one scene time warp: %s is not connected" % n)
+        else:
+            curves = []
+            for t in w.get("targets") or ():
+                if t.get("cids") is None:
+                    curves += [c for (ns, _cid), c in made.items() if ns == t["ns"]]
+                    continue
+                for cid in t["cids"]:
+                    c = made.get((t["ns"], cid))
+                    if c is None and cmds.objExists(cid):                    # an object made in toolanim
+                        x = cmds.listConnections(cid, s=True, d=False, type="animCurve") or []
+                        c = x[0] if x else None
+                    if c:
+                        curves.append(c)
+            for c in dict.fromkeys(curves):
+                prev = ends.get(c)                  # two warps on one curve: whole character first, then channels
+                if prev:
+                    cmds.connectAttr(prev + ".output", n + ".input", force=True)
+                cmds.connectAttr(n + ".output", c + ".input", force=True)
+                ends[c] = n
+        out.append(n)
+    return out
 
 
 # ----------------------------------------------------------------------------- export
@@ -770,17 +902,51 @@ LAST_IMPORT = {"missing": [], "driven": []}
 
 def _write_keys(fn, cd, sec_per_frame):
     """toolanim keys [frame, value, in, out, in slope, out slope] on an MFnAnimCurve, with the exact slopes."""
-    for k in cd["keys"]:
+    keys = cd["keys"]
+    for k in keys:
         fn.addKey(om.MTime(k[0], om.MTime.uiUnit()), k[1],
                   oma.MFnAnimCurve.kTangentFixed, oma.MFnAnimCurve.kTangentFixed)
-    for i, k in enumerate(cd["keys"]):
+    weighted = bool(cd.get("weighted"))
+    if weighted:
+        fn.setIsWeighted(True)
+    for i, k in enumerate(keys):
         t, v, it, ot, isl, osl = k[:6]
         fn.setTangentsLocked(i, False)
-        # exact slopes (value per frame) expressed as x in seconds, y in internal units
-        fn.setTangent(i, sec_per_frame, isl, True, oma.MAnimCurveChange(), False)
-        fn.setTangent(i, sec_per_frame, osl, False, oma.MAnimCurveChange(), False)
+        if weighted:                             # Maya tangent XY = 3 x the handle (x in seconds)
+            fn.setWeightsLocked(i, False)
+            gi = (k[0] - keys[i - 1][0]) / 3.0 if i > 0 else 1.0
+            go = (keys[i + 1][0] - k[0]) / 3.0 if i + 1 < len(keys) else 1.0
+            wi = k[7] if len(k) > 7 and k[7] is not None else gi
+            wo = k[8] if len(k) > 8 and k[8] is not None else go
+            fn.setTangent(i, 3 * wi * sec_per_frame, 3 * wi * isl, True, oma.MAnimCurveChange(), False)
+            fn.setTangent(i, 3 * wo * sec_per_frame, 3 * wo * osl, False, oma.MAnimCurveChange(), False)
+        else:
+            # exact slopes (value per frame) expressed as x in seconds, y in internal units
+            fn.setTangent(i, sec_per_frame, isl, True, oma.MAnimCurveChange(), False)
+            fn.setTangent(i, sec_per_frame, osl, False, oma.MAnimCurveChange(), False)
         if it == "step" or ot == "step":
             fn.setOutTangentType(i, oma.MFnAnimCurve.kTangentStep)
+        tick = k[9] if len(k) > 9 else None          # green: Maya's breakdown key; yellow: its special tick colour
+        if tick == "green":
+            fn.setIsBreakdown(i, True)
+        elif tick == "yellow":
+            cmds.setAttr("%s.keyTickDrawSpecial[%d]" % (fn.name(), i), True)
+            global _SPECIAL_USED
+            _SPECIAL_USED = True
+
+
+_SPECIAL_USED = False
+
+
+def _special_tick_yellow():
+    """Maya draws special ticks in the colour of its preferences (Color Settings > Time Slider): yellow, as here."""
+    if cmds.about(batch=True):
+        return
+    for name in ("timeControlTickDrawSpecial",):
+        try:
+            cmds.displayRGBColor(name, 1.0, 0.85, 0.1)
+        except RuntimeError:
+            pass
 
 
 def _ref_lock_editable():
@@ -893,6 +1059,7 @@ def import_animation(path=None, namespace=None):
             "flat": oma.MFnAnimCurve.kTangentFlat, "step": oma.MFnAnimCurve.kTangentStep,
             "fixed": oma.MFnAnimCurve.kTangentFixed}
     count = 0
+    made_curves = {}
     missing = []
     driven = []
     blended = []
@@ -919,6 +1086,19 @@ def import_animation(path=None, namespace=None):
         edits = rig.get("attrEdits") or {}
         if edits or rig.get("muted") or rig.get("refLocked"):
             _attr_edits(edits, _target, missing, before=True)
+        if edits.get("graph"):
+            def _rig_node(name, nss=nss):
+                for c in [n + ":" + name for n in nss] + [name]:
+                    if cmds.objExists(c):
+                        return c
+                return None
+            made_nodes = import_graph_edits(edits["graph"], _rig_node, missing)
+
+            def _target(node, attr, nss=nss, made_nodes=made_nodes, base=_target):
+                m = made_nodes.get(node)
+                if m is not None and cmds.objExists(m + "." + attr):
+                    return m
+                return base(node, attr)
         for cid, cd in rig["curves"].items():
             node, attr = cid.rsplit(".", 1)
             target = _target(node, attr)
@@ -943,6 +1123,7 @@ def import_animation(path=None, namespace=None):
                     for i in range(fn.numKeys - 1, -1, -1):
                         fn.remove(i)
                     _write_keys(fn, cd, sec_per_frame)
+                    made_curves[(rig.get("namespace"), cid)] = fn.name()
                     count += 1
                     continue
             elif not src.isNull and not src.node().hasFn(om.MFn.kAnimCurve):
@@ -957,18 +1138,33 @@ def import_animation(path=None, namespace=None):
             fn = oma.MFnAnimCurve()
             fn.create(plug)
             _write_keys(fn, cd, sec_per_frame)
+            made_curves[(rig.get("namespace"), cid)] = fn.name()
             count += 1
         if edits or rig.get("muted") or rig.get("refLocked"):
             _attr_edits(edits, _target, missing, before=False, muted=rig.get("muted") or (),
                         ref_locked=bool(rig.get("refLocked")))
-    cmds.playbackOptions(minTime=data.get("start", 1), maxTime=data.get("end", 100))
+    a, b = data.get("start", 1), data.get("end", 100)
+    cmds.playbackOptions(animationStartTime=min(a, data.get("animStart", a)), animationEndTime=max(b, data.get("animEnd", b)))
+    cmds.playbackOptions(minTime=a, maxTime=b)
     made = import_deformers(data.get("deformers") or [], namespace)
     import_display_layers(data.get("displayLayers") or {}, namespace)
     cons = import_constraints(data.get("constraints") or [], namespace)
     lts = import_lights(data.get("lights") or [])
+    cms = import_cameras(data.get("cameras") or [])
+    if cms:
+        print("toolanim: cameras: %s" % ", ".join(cms))
+    if data.get("cameraEdits"):
+        import_camera_edits(data["cameraEdits"])
     mds = import_models(data.get("models") or [])
     if mds:
         print("toolanim: models: %s" % ", ".join(mds))
+    if data.get("materials"):
+        try:
+            mts = import_materials(data["materials"], namespace)
+            if mts:
+                print("toolanim: materials: %s" % ", ".join(mts))
+        except Exception as e:
+            print("toolanim: materials not imported: %s" % e)
     if lts:
         print("toolanim: lights: %s" % ", ".join(lts))
     if data.get("crowd"):
@@ -978,6 +1174,12 @@ def import_animation(path=None, namespace=None):
             import_grease(data["grease"])
         except Exception as e:
             print("toolanim: grease pencil not imported: %s" % e)
+    if "timewarps" in data or scene_warp():
+        tws = import_timewarps(data.get("timewarps") or [], made_curves, sec_per_frame)
+        if tws:
+            print("toolanim: time warps: %s" % ", ".join(tws))
+    if _SPECIAL_USED:
+        _special_tick_yellow()
     if cons:
         print("toolanim: constraints: %s" % ", ".join(cons))
     global LAST_IMPORT
@@ -1017,6 +1219,12 @@ def import_models(defs):
         conn = [v for f in e["faces"] for v in f]
         fn = om.MFnMesh()
         mobj = fn.create(pts, counts, conn)
+        if e.get("uvs") and e.get("fuv"):            # UVs made in the toolanim UV Editor (map1)
+            try:
+                fn.setUVs([float(a[0]) for a in e["uvs"]], [float(a[1]) for a in e["uvs"]])
+                fn.assignUVs(counts, [int(i) for f in e["fuv"] for i in f])
+            except Exception as ex:
+                print("toolanim UVs failed on %s: %s" % (e["name"], ex))
         xf = om.MFnDagNode(mobj).fullPathName() if not mobj.hasFn(om.MFn.kTransform) else om.MFnDagNode(mobj).fullPathName()
         xf = cmds.rename(xf, e["name"])
         shp = (cmds.listRelatives(xf, shapes=True) or [None])[0]
@@ -1027,7 +1235,110 @@ def import_models(defs):
                 cmds.setAttr(shp + ".smoothLevel", int(e["smooth"]))
         for a in TR:
             _set_channel(xf, a, e)
+        if e.get("pivot"):                       # edited with D in toolanim: same pivot, object in place
+            for at in ("rotatePivot", "scalePivot"):
+                cmds.setAttr(xf + "." + at, *[float(v) for v in e["pivot"]])
+            cmds.setAttr(xf + ".rotatePivotTranslate", *[float(v) for v in e.get("pivotT") or (0, 0, 0)])
         made.append(xf)
+    return made
+
+
+# ----------------------------------------------------------------------------- Hypershade materials
+_TEX_SLOT = {"colorTex": "color", "baseColorTex": "baseColor"}
+
+
+def _file_node(path, name):
+    f = cmds.shadingNode("file", asTexture=True, isColorManaged=True, name=name)
+    pl = cmds.shadingNode("place2dTexture", asUtility=True, name=name + "_place2d")
+    for a in ("coverage", "translateFrame", "rotateFrame", "mirrorU", "mirrorV", "stagger", "wrapU", "wrapV",
+              "repeatUV", "offset", "rotateUV", "noiseUV", "vertexUvOne", "vertexUvTwo", "vertexUvThree",
+              "vertexCameraOne"):
+        try:
+            cmds.connectAttr(pl + "." + a, f + "." + a, force=True)
+        except Exception:
+            pass
+    cmds.connectAttr(pl + ".outUV", f + ".uvCoord", force=True)
+    cmds.connectAttr(pl + ".outUvFilterSize", f + ".uvFilterSize", force=True)
+    import re
+    cmds.setAttr(f + ".fileTextureName", path, type="string")
+    if "<UDIM>" in path or re.search(r"(?<![0-9])10[0-9][0-9](?![0-9])[^/\\]*$", path):
+        cmds.setAttr(f + ".uvTilingMode", 3)             # UDIM (Mari): one file per tile
+    return f
+
+
+def _shading_group(sh):
+    sgs = cmds.listConnections(sh, type="shadingEngine", source=False, destination=True) or []
+    if sgs:
+        return sgs[0]
+    sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=sh.split(":")[-1] + "SG")
+    vol = any("shader/volume" in c for c in cmds.getClassification(cmds.nodeType(sh)) or [])
+    cmds.connectAttr(sh + ".outColor", sg + (".volumeShader" if vol else ".surfaceShader"), force=True)
+    return sg
+
+
+def import_materials(d, namespace=None):
+    """Materials made / edited in toolanim's Hypershade: lambert and Arnold aiStandardSurface (mtoa is loaded;
+    without Arnold a standardSurface takes its place), file textures, normal maps and assignments (objects
+    or faces). Edited shot shaders are changed in place (reference edits)."""
+    import ritmo_shading
+    made, sgs = [], {}
+    used = {a["material"] for a in d.get("assign") or []}
+    nodes = dict(d.get("nodes") or {})
+    for m in d.get("materials") or []:
+        nodes[m["name"]] = {"type": m["type"], "in": m.get("in") or {}, "new": not m.get("ref"),
+                            "attrs": {k: v for k, v in (m.get("attrs") or {}).items() if not k.endswith("Tex")}}
+    names = ritmo_shading.apply_network({"nodes": nodes}, namespace)
+    for m in d.get("materials") or []:
+        a, name = m.get("attrs") or {}, m["name"]
+        sh = names.get(name)
+        if sh is None:
+            continue
+        for k, v in a.items():
+            if k.endswith("Tex"):
+                if not v:
+                    continue
+                if k == "normalTex":
+                    f = _file_node(v, sh.split(":")[-1] + "_normal")
+                    cmds.setAttr(f + ".colorSpace", "Raw", type="string")
+                    bp = cmds.shadingNode("bump2d", asUtility=True, name=sh.split(":")[-1] + "_bump")
+                    cmds.setAttr(bp + ".bumpInterp", 1)           # tangent space normals
+                    cmds.connectAttr(f + ".outAlpha", bp + ".bumpValue", force=True)
+                    cmds.connectAttr(bp + ".outNormal", sh + ".normalCamera", force=True)
+                    continue
+                slot = _TEX_SLOT.get(k)
+                if slot and cmds.attributeQuery(slot, node=sh, exists=True):
+                    f = _file_node(v, sh.split(":")[-1] + "_" + slot)
+                    cmds.connectAttr(f + ".outColor", sh + "." + slot, force=True)
+                continue
+        if m.get("ref") and name not in used:
+            made.append(sh)
+            continue
+        sgs[name] = _shading_group(sh)
+        made.append(sh)
+    for asg in d.get("assign") or []:
+        sg = sgs.get(asg["material"])
+        if sg is None:
+            hits = cmds.ls(asg["material"], "*:" + asg["material"], materials=True) or []
+            sg = _shading_group(hits[0]) if hits else None
+        if sg is None:
+            continue
+        t = asg["target"]
+        geo = None
+        if t[0] == "model":
+            geo = t[1] if cmds.objExists(t[1]) else None
+        elif t[0] == "set":
+            leaf = str(t[2]).rstrip("/").split("/")[-1]
+            geo = _find_mesh(t[1], leaf, None)
+        elif t[0] == "rig":
+            geo = _find_mesh(t[1], t[2], namespace)
+        if geo is None:
+            print("toolanim: no geometry for %s" % (t,))
+            continue
+        members = ["%s.f[%d]" % (geo, f) for f in asg["faces"]] if asg.get("faces") else [geo]
+        try:
+            cmds.sets(members, edit=True, forceElement=sg)
+        except Exception as e:
+            print("toolanim: assign %s: %s" % (asg["material"], e))
     return made
 
 
@@ -1058,6 +1369,103 @@ def import_lights(defs):
                 cmds.setAttr(shape + ".useDepthMapShadows", bool(v > 0.5))
         made.append(xf)
     return made
+
+
+# ----------------------------------------------------------------------------- cameras made in toolanim
+def _arnold_camera(values):
+    """Arnold's camera attributes only exist with its plug-in loaded."""
+    if any(a.startswith("ai") for a in values):
+        try:
+            if not cmds.pluginInfo("mtoa", q=True, loaded=True):
+                cmds.loadPlugin("mtoa", quiet=True)
+        except Exception as e:
+            print("toolanim: Arnold is not installed, its camera attributes are left out (%s)" % e)
+
+
+def _camera_values(shape, d, strings):
+    """Attributes of a camera shape: only what is different is touched. Returns what could not be set."""
+    bad = []
+    for a in list(d.get("static", {})) + list(d.get("curves", {})):
+        if not cmds.attributeQuery(a, node=shape, exists=True):
+            continue
+        plug = shape + "." + a
+        try:
+            if a in d.get("curves", {}):
+                _set_channel(shape, a, d)
+                continue
+            v = d["static"][a]
+            src = cmds.listConnections(plug, source=True, destination=False) or []
+            if abs(float(cmds.getAttr(plug)) - v) <= max(1e-6, abs(v) * 1e-6) and not src:
+                continue
+            if src and cmds.ls(src, type="animCurve"):
+                cmds.cutKey(shape, attribute=a, clear=True)
+            cmds.setAttr(plug, v)
+        except Exception:
+            bad.append(a)
+    for a, v in (strings or {}).items():
+        if cmds.attributeQuery(a, node=shape, exists=True):
+            try:
+                cmds.setAttr(shape + "." + a, v, type="string")
+            except Exception:
+                bad.append(a)
+    return bad
+
+
+def import_cameras(defs):
+    """Real Maya cameras from the ones made in toolanim (Create > Cameras): camera, camera and aim, camera aim and up,
+    with every attribute of the shape (Arnold's too) and their keys. Run again, it updates them."""
+    made = []
+    TR = [a + x for a in ("translate", "rotate", "scale") for x in "XYZ"]
+    for e in defs:
+        name = e["name"]
+        main = e["nodes"][name]
+        shp = (cmds.listRelatives(name, shapes=True, type="camera") or []) if len(cmds.ls(name) or []) == 1 else []
+        if shp:
+            xf, shape = name, shp[0]
+        elif cmds.objExists(name):
+            print("toolanim: camera %s: another node has that name, not created" % name)
+            continue
+        else:
+            xf, shape = cmds.camera()
+            xf = cmds.rename(xf, name)
+            shape = cmds.rename(cmds.listRelatives(xf, shapes=True, path=True)[0], name + "Shape")
+        _arnold_camera(dict(main["static"], **main["curves"]))
+        group = cmds.listRelatives(xf, parent=True, path=True) or []
+        want = {"camera": 1, "aim": 2, "up": 3}[e["type"]]
+        have = 1
+        if group and cmds.nodeType(group[0]) == "lookAt":
+            have = 3 if cmds.objExists(name + "_up") else 2
+        if want != have:
+            mel.eval('cameraMakeNode %d "%s"' % (want, xf))
+            shape = (cmds.listRelatives(name, shapes=True, type="camera", path=True) or [shape])[0]
+        for nm, d in e["nodes"].items():
+            if not cmds.objExists(nm):
+                print("toolanim: camera node %s is missing in Maya" % nm)
+                continue
+            for a in TR:
+                _set_channel(nm, a, d)
+        bad = _camera_values(shape, {k: {a: v for a, v in main[k].items() if a not in TR} for k in ("static", "curves")},
+                             e.get("strings"))
+        if want > 1 and "centerOfInterest" in bad:
+            bad.remove("centerOfInterest")                # Maya drives it with the distance to the aim
+        if bad:
+            print("toolanim: camera %s: could not set %s" % (name, ", ".join(bad)))
+        made.append(xf)
+    return made
+
+
+def import_camera_edits(edits):
+    """Attributes changed in toolanim on the cameras of the shot itself (Camera Attributes)."""
+    for name, vals in edits.items():
+        xf, shape = _find_camera(name)
+        if shape is None:
+            print("toolanim: camera %s not found, its changes are left out" % name)
+            continue
+        _arnold_camera(vals)
+        bad = _camera_values(shape, {"static": {a: float(v) for a, v in vals.items() if not isinstance(v, str)}},
+                             {a: v for a, v in vals.items() if isinstance(v, str)})
+        if bad:
+            print("toolanim: camera %s: locked or driven in Maya, left as they are: %s" % (name, ", ".join(bad)))
 
 
 # ----------------------------------------------------------------------------- crowds made in toolanim
@@ -1462,6 +1870,354 @@ def import_deformers(defs, namespace=None):
                 _set_channel(dfm, a, e)
         made.append(dfm)
     return made
+
+
+# ----------------------------------------------------------------------------- Maya nodes added in toolanim
+_DEFORMER_CMDS = {"cluster": "cluster", "softMod": "softMod"}
+_HANDLE_PLUG = {"cluster": "clusterXforms", "softMod": "softModXforms"}
+_ARRAY_OUT = {"worldMatrix", "worldInverseMatrix", "parentMatrix", "parentInverseMatrix", "worldMesh", "worldSpace",
+              "worldPosition", "worldLattice"}
+
+
+def _mplug(path):
+    """MPlug of 'node.attr[i].child' found on the node (a name like rotatePivot is also a component for
+    MSelectionList)."""
+    import re
+    node, rest = path.split(".", 1)
+    fn = om.MFnDependencyNode(_mobj(node))
+    plug = None
+    for seg in rest.split("."):
+        m = re.match(r"^(\w+)(?:\[(\d+)\])?$", seg)
+        name, idx = m.group(1), m.group(2)
+        if plug is None:
+            plug = fn.findPlug(name, False)
+        else:
+            for i in range(plug.numChildren()):
+                ch = plug.child(i)
+                a = om.MFnAttribute(ch.attribute())
+                if name in (a.name, a.shortName):
+                    plug = ch
+                    break
+            else:
+                raise RuntimeError("no attribute %s on %s" % (name, plug.name()))
+        if idx is not None:
+            plug = plug.elementByLogicalIndex(int(idx))
+    return plug
+
+
+def _maya_plug(node, plug, comp=-1):
+    """MPlug of node.plug as the toolanim graph names it (worldMatrix -> worldMatrix[0], comp -> child)."""
+    if plug in _ARRAY_OUT:
+        plug += "[0]"
+    p = _mplug(node + "." + plug)
+    if comp is not None and comp >= 0 and p.isCompound:
+        p = p.child(comp)
+    return p
+
+
+def _set_internal(p, v):
+    """Value in Maya internal units (cm, radians) on an MPlug: numbers, vectors, matrices."""
+    if isinstance(v, (list, tuple)) and len(v) == 16 and not p.isCompound:
+        p.setMObject(om.MFnMatrixData().create(om.MMatrix([float(x) for x in v])))
+    elif isinstance(v, (list, tuple)):
+        if p.isCompound:
+            for i, x in enumerate(v[:p.numChildren()]):
+                _set_internal(p.child(i), x)
+        elif len(v) == 1:
+            _set_internal(p, v[0])
+    elif isinstance(v, bool):
+        p.setBool(v)
+    elif isinstance(v, (int, float)):
+        try:
+            p.setDouble(float(v))
+        except RuntimeError:
+            p.setInt(int(round(v)))
+
+
+def _graph_array(v):
+    return v.get("array") if isinstance(v, dict) and "array" in v else v
+
+
+def _same_value(plug, v):
+    try:
+        cur = cmds.getAttr(plug)
+    except Exception:
+        return False
+    if isinstance(cur, list) and cur and isinstance(cur[0], tuple):
+        cur = list(cur[0])
+    a = cur if isinstance(cur, list) else [cur]
+    b = v if isinstance(v, (list, tuple)) else [v]
+    return len(a) == len(b) and all(abs(float(x) - float(y)) < 1e-6 for x, y in zip(a, b))
+
+
+def _user_plug(node, plug):
+    """A plug an animator sets by hand (keyable / channel box / user attribute) and nothing drives."""
+    try:
+        a = plug.split(".")[0].split("[")[0]
+        if not cmds.attributeQuery(a, node=node, exists=True):
+            return False
+        if cmds.listConnections(node + "." + a, source=True, destination=False):
+            return False
+        return bool(cmds.attributeQuery(a, node=node, keyable=True) or cmds.attributeQuery(a, node=node, channelBox=True)
+                    or a in (cmds.listAttr(node, userDefined=True) or []))
+    except Exception:
+        return False
+
+
+def import_attr_edits(attrs, rig_node, report):
+    """Attributes added in toolanim on nodes of the referenced rig (sculpt sliders on a mesh)."""
+    for node, rows in (attrs or {}).items():
+        n = rig_node(node)
+        if n is None:
+            report.append("%s (missing)" % node)
+            continue
+        for a, m in rows.items():
+            try:
+                if not cmds.attributeQuery(a, node=n, exists=True):
+                    kw = {"longName": a, "attributeType": m.get("type") or "double", "keyable": bool(m.get("keyable", True)),
+                          "defaultValue": float(m.get("default", 0.0))}
+                    if m.get("nice"):
+                        kw["niceName"] = m["nice"]
+                    for k, fl in (("min", "minValue"), ("max", "maxValue")):
+                        if m.get(k) is not None:
+                            kw[fl] = float(m[k])
+                    cmds.addAttr(n, **kw)
+                if not cmds.listConnections(n + "." + a, source=True, destination=False):
+                    cmds.setAttr(n + "." + a, float(m.get("value", m.get("default", 0.0))))
+            except Exception as e:
+                report.append("%s.%s (%s)" % (n, a, e))
+
+
+def import_graph_edits(graph, rig_node, report):
+    """Create in Maya the nodes added in toolanim on a referenced rig (deformers, controls, utility nodes) with
+    their values and connections, exactly as toolanim keeps them. rig_node(name) -> Maya name of a node of the
+    referenced rig (namespace). Returns {toolanim name: Maya name}."""
+    names = {}
+    import_attr_edits(graph.get("attrs"), rig_node, report)
+    nodes = graph.get("nodes") or []
+    conns = [list(c[:6]) for c in graph.get("connect") or ()]
+    reused = set()                                     # nodes already in this shot (made in Maya, or a re-import)
+
+    def mname(n):
+        return names.get(n) or rig_node(n)
+    # deformers are made with Maya's own command (history, tweak, deformer set like a cluster made by hand): what
+    # their geometry plugs connect to is then already done
+    by_cmd = {nd["name"]: nd for nd in nodes if nd["type"] in _DEFORMER_CMDS}
+    # constraints made in toolanim: Maya's command builds them (parent, weights, rest position)
+    cons = {nd["name"]: nd for nd in nodes if nd.get("mayaCmd")}
+    skip_con = set()
+    skip_dis = set()
+    for k, (sn, sp, sc, dn, dp, dc) in enumerate(conns):
+        if sn in cons or dn in cons:
+            skip_con.add(k)
+        elif sn in by_cmd and sp.startswith("outputGeometry"):
+            skip_con.add(k)
+            skip_dis.add((dn, "inMesh"))
+        elif dn in by_cmd and dp.startswith("input[") and dp.endswith("inputGeometry"):
+            skip_con.add(k)
+    # their handle shapes too (made by the deformer command under the control)
+    made_by_cmd = {nd["name"] for nd in nodes if nd["type"] in ("clusterHandle", "softModHandle")}
+    for nd in nodes:                                   # 1. nodes (shot level, like Maya's own edits)
+        typ, nm = nd.get("mayaType") or nd["type"], nd["name"]
+        if cmds.objExists(nm) and cmds.nodeType(nm) == typ and not cmds.referenceQuery(nm, isNodeReferenced=True):
+            names[nm] = nm                             # imported again: the same node, updated
+            reused.add(nm)
+            continue
+        if nm in by_cmd or nm in made_by_cmd or nm in cons:
+            continue
+        try:
+            names[nm] = cmds.createNode(typ, name=nm, skipSelect=True)
+        except Exception as e:
+            report.append("%s (%s: %s)" % (nm, typ, e))
+    for nd in nodes:                                   # 2. hierarchy and control shapes
+        nm = names.get(nd["name"])
+        if nm is None or nd["name"] in reused:
+            continue
+        par = nd.get("parent")
+        if par and mname(par):
+            try:
+                cmds.parent(nm, mname(par), relative=True)
+                names[nd["name"]] = nm = cmds.ls(nm, long=False)[0]
+            except Exception as e:
+                report.append("%s parent (%s)" % (nm, e))
+        for s in nd.get("shapes") or ():
+            if s.get("type") != "curve" or (cmds.listRelatives(nm, shapes=True) or []):
+                continue
+            pts = s["points"]
+            kw = {"degree": int(s.get("degree", 1)), "point": [tuple(p) for p in pts]}
+            if s.get("knots"):
+                kw["knot"] = s["knots"]
+            tmp = cmds.curve(**kw)
+            shp = cmds.listRelatives(tmp, shapes=True)[0]
+            cmds.parent(shp, nm, relative=True, shape=True)
+            cmds.delete(tmp)
+            shp = cmds.rename(cmds.listRelatives(nm, shapes=True, fullPath=True)[0], s.get("node") or nm + "Shape")
+            if s.get("colorIndex") is not None:
+                cmds.setAttr(shp + ".overrideEnabled", 1)
+                cmds.setAttr(shp + ".overrideColor", int(s["colorIndex"]))
+    for nd in nodes:                                   # attributes added by a tool (addAttr)
+        nm = names.get(nd["name"])
+        for a, d in (nd.get("userAttrs") or {}).items() if nm else ():
+            try:
+                text = d["type"] == "string"
+                if not cmds.attributeQuery(a, node=nm, exists=True):
+                    cmds.addAttr(nm, longName=a, **({"dataType": "string"} if text else {"attributeType": d["type"]}))
+                if text:
+                    cmds.setAttr(nm + "." + a, d["value"], type="string")
+                else:
+                    cmds.setAttr(nm + "." + a, d["value"])
+            except Exception as e:
+                report.append("%s.%s (%s)" % (nm, a, e))
+
+    def set_values(nd):
+        nm = names.get(nd["name"])
+        if nm is None:
+            return
+        for plug, v in (nd.get("values") or {}).items():
+            if plug == "parentWorld" or isinstance(v, dict):
+                continue
+            if nd["name"] in reused and not _user_plug(nm, plug):
+                continue                               # a node already here: only what an animator can change
+            try:
+                _set_internal(_mplug(nm + "." + plug), v)
+            except Exception as e:
+                if not _same_value(nm + "." + plug, v):        # read-only plugs (softMod.preMatrix) already right
+                    report.append("%s.%s (%s)" % (nm, plug, e))
+        data = nd.get("data") or {}
+        for gi in data.get("geoIndices", []):
+            w = _graph_array(data.get("w%d" % gi))
+            mem = _graph_array(data.get("m%d" % gi))
+            if w is not None and mem is not None and len(mem) < len(w):
+                for i in mem:
+                    cmds.setAttr("%s.weightList[%d].weights[%d]" % (nm, gi, int(i)), float(w[int(i)]))
+            elif w is not None:
+                cmds.setAttr("%s.weightList[%d].weights[0:%d]" % (nm, gi, len(w) - 1), *[float(x) for x in w], size=len(w))
+        for i, (pos, val, interp) in enumerate(data.get("falloffCurve") or ()):
+            cmds.setAttr("%s.falloffCurve[%d].falloffCurve_Position" % (nm, i), pos)
+            cmds.setAttr("%s.falloffCurve[%d].falloffCurve_FloatValue" % (nm, i), val)
+            cmds.setAttr("%s.falloffCurve[%d].falloffCurve_Interp" % (nm, i), int(interp))
+    for nd in nodes:                                   # 3. values (internal units) of the other nodes first:
+        if nd["name"] not in by_cmd:                   # the control sits where it was when the deformer was made
+            set_values(nd)
+    for nm, nd in list(by_cmd.items()):                # deformers already in the shot (made in Maya): the same
+        if nm in reused:
+            for h in cmds.listConnections(nm + "." + _HANDLE_PLUG[nd["type"]], source=True, destination=False, shapes=True) or []:
+                for sn, sp, sc, dn, dp, dc in conns:
+                    if dn == nm and sn in made_by_cmd and dp.startswith(_HANDLE_PLUG[nd["type"]]):
+                        names[sn] = h
+            for k, c in enumerate(conns):
+                if c[3] == nm and c[0] in made_by_cmd:
+                    skip_con.add(k)
+    def feeds(nm):
+        """Meshes a deformer ends on (through the deformers after it), and how many come after it."""
+        out, todo, seen, depth = [], [nm], set(), 0
+        while todo:
+            x = todo.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            for sn, sp, sc, dn, dp, dc in conns:
+                if sn == x and sp.startswith("outputGeometry"):
+                    if dn in by_cmd:
+                        depth += 1
+                        todo.append(dn)
+                    else:
+                        out.append(rig_node(dn) or names.get(dn))
+        return out, depth
+    # several deformers in a row on a mesh: each command adds its own last, so the first of the chain goes first
+    for nm, nd in sorted(by_cmd.items(), key=lambda x: -feeds(x[0])[1]):   # 2b. with the control as their handle
+        if nm in names:
+            continue
+        meshes = feeds(nm)[0]
+        meshes = [m for m in meshes if m]
+        handle = [mname(sn) for sn, sp, sc, dn, dp, dc in conns if dn == nm and dp == "matrix"]
+        if not meshes:
+            report.append("%s (no geometry)" % nm)
+            continue
+        mem = _graph_array((nd.get("data") or {}).get("m0"))
+        if mem is not None and len(meshes) == 1 and len(mem) < cmds.polyEvaluate(meshes[0], vertex=True):
+            meshes = ["%s.vtx[%d]" % (meshes[0], int(i)) for i in mem]       # a deformer on some vertices
+        kw = {"name": nm, "after": True}             # last in the history, where toolanim put it
+        if handle and handle[0]:
+            kw["weightedNode"] = (handle[0], handle[0])
+        try:
+            names[nm] = dfm = getattr(cmds, _DEFORMER_CMDS[nd["type"]])(meshes, **kw)[0]
+        except Exception as e:
+            report.append("%s (%s: %s)" % (nm, nd["type"], e))
+            continue
+        # Maya's command made the handle shape under the control (cluster -weightedNode): it is the clusterHandle /
+        # softModHandle node of the toolanim graph
+        xf = dfm + "." + _HANDLE_PLUG[nd["type"]]
+        hs = [h for h in (cmds.listConnections(xf, source=True, destination=False, shapes=True) or [])
+              if cmds.nodeType(h) in ("clusterHandle", "softModHandle")]
+        for k, (sn, sp, sc, dn, dp, dc) in enumerate(conns):
+            if dn == nm and dp.startswith(_HANDLE_PLUG[nd["type"]]) and sn in made_by_cmd:
+                if sn not in names and hs:
+                    names[sn] = cmds.rename(hs[0], sn)
+                skip_con.add(k)
+    for nd in nodes:
+        if nd["name"] in by_cmd:
+            set_values(nd)
+    for nm, nd in cons.items():
+        if nm in names:
+            continue
+        mc = nd["mayaCmd"]
+        tg, obj = [mname(t) for t in mc["targets"]], mname(mc["object"])
+        if not obj or None in tg:
+            report.append("%s (%s: missing target)" % (nm, mc["cmd"]))
+            continue
+        try:
+            names[nm] = c = getattr(cmds, mc["cmd"])(tg, obj, maintainOffset=mc["maintainOffset"], name=nm)[0]
+            cmds.setAttr(c + ".offset", *[float(x) for x in nd["values"]["offset"]])
+        except Exception as e:
+            report.append("%s (%s: %s)" % (nm, mc["cmd"], e))
+    real_src = {}                                      # 4. disconnect: remember what really fed the plug in Maya
+    for d in graph.get("disconnect") or ():
+        if (d[0], d[1]) in skip_dis:
+            continue
+        if any(c[3] == d[0] and c[4] == d[1] and c[0] in reused for c in conns):
+            continue                                   # already fed by a node of this shot
+        dn = mname(d[0])
+        if dn is None:
+            report.append("%s.%s (missing)" % (d[0], d[1]))
+            continue
+        try:
+            dp = _maya_plug(dn, d[1])
+            src = dp.source()
+            if not src.isNull:
+                if len(d) >= 4:
+                    real_src[(d[2], d[3])] = src.name()
+                mod = om.MDGModifier()
+                mod.disconnect(src, dp)
+                mod.doIt()
+        except Exception as e:
+            report.append("%s.%s disconnect (%s)" % (dn, d[1], e))
+    for k, (sn, sp, sc, dn, dp, dc) in enumerate(conns):          # 5. connections
+        if k in skip_con:
+            continue
+        if sn in reused and (dn in reused or dp == "inMesh"):
+            continue                                   # both ends already in this shot: Maya has the connection
+        if dn in reused:                               # a node of this shot reading the rig: already wired, or a
+            try:                                       # toolanim-only plug (constraint target matrices)
+                if not _maya_plug(mname(dn), dp, dc).source().isNull:
+                    continue
+            except Exception:
+                continue
+        try:
+            if (sn, sp) in real_src and sn not in names:
+                s_plug = _mplug(real_src[(sn, sp)])
+            else:
+                s_plug = _maya_plug(mname(sn), sp, sc)
+            d_plug = _maya_plug(mname(dn), dp, dc)
+            src = d_plug.source()
+            mod = om.MDGModifier()
+            if not src.isNull:
+                mod.disconnect(src, d_plug)
+            mod.connect(s_plug, d_plug)
+            mod.doIt()
+        except Exception as e:
+            report.append("%s.%s -> %s.%s (%s)" % (sn, sp, dn, dp, e))
+    return names
 
 
 def show_ui():

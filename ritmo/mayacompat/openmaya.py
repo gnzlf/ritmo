@@ -967,6 +967,74 @@ class MFnNumericData:
         kFloat, k2Float, k3Float, kDouble, k2Double, k3Double, k4Double, kAddr = range(21)
 
 
+# ---------------------------------------------------------------------- meshes of the rigs (read only)
+def _rig_mesh_of(path):
+    from . import graphcmds as G
+    name = path._name if isinstance(path, MDagPath) else str(path)
+    m = G.rig_mesh(name)
+    if m is None:
+        raise RuntimeError("(kInvalidParameter): %s is not a mesh of a rig" % name)
+    return m
+
+
+class MFnMesh:
+    def __init__(self, path):
+        self._ri, self._mesh, self._mi = _rig_mesh_of(path)
+
+    def _data(self):
+        from . import bridge as B
+        return B.scene().rigs[self._ri].rig.meshes[self._mi]
+
+    @property
+    def numVertices(self):
+        return int(self._data()["n"])
+
+    @property
+    def numEdges(self):
+        from . import graphwrap as W
+        return len(W.edges_of(self._ri, self._mi))
+
+    def getPoints(self, space=None):
+        from . import graphcmds as G
+        return MPointArray([MPoint(*map(float, p)) for p in G.mesh_points_now(self._ri, self._mi)])
+
+    def getPoint(self, i, space=None):
+        return self.getPoints(space)[i]
+
+    def getTriangles(self):
+        import numpy as np
+        T = np.asarray(self._data()["tris"]).reshape(-1, 3)
+        tf = self._data().get("tri_face")
+        n = np.bincount(np.asarray(tf)) if tf is not None and len(tf) else np.ones(len(T), int)
+        return MIntArray([int(x) for x in n]), MIntArray([int(x) for x in T.reshape(-1)])
+
+
+class MItMeshEdge:
+    def __init__(self, path, *a):
+        from . import graphwrap as W
+        ri, _m, mi = _rig_mesh_of(path)
+        self._e = W.edges_of(ri, mi)
+        self._i = 0
+
+    def isDone(self):
+        return self._i >= len(self._e)
+
+    def next(self):
+        self._i += 1
+
+    def reset(self, *a):
+        self._i = 0
+
+    def index(self):
+        return self._i
+
+    def count(self):
+        return len(self._e)
+
+    def vertexId(self, k):
+        return int(self._e[self._i][k])
+
+
 _MEMBERS = {k: v for k, v in dict(globals()).items() if k.startswith("M") and isinstance(v, type)}
 v1 = _stub_module("maya.OpenMaya", dict(_MEMBERS))
 v2 = _stub_module("maya.api.OpenMaya", dict(_MEMBERS))

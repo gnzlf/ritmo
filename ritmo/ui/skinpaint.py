@@ -9,6 +9,7 @@ import time
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import DragSpin
 from ..core import skinpaint as sp
 
 GL_TRIANGLES = 0x0004
@@ -336,10 +337,10 @@ class SkinPaintPanel(QtWidgets.QWidget):
             self.mode_btns[key] = rb
         lay.addLayout(row)
         form = QtWidgets.QFormLayout()
-        self.value = QtWidgets.QDoubleSpinBox(); self.value.setRange(0, 1); self.value.setSingleStep(0.05); self.value.setValue(1.0)
+        self.value = DragSpin(); self.value.setRange(0, 1); self.value.setSingleStep(0.05); self.value.setValue(1.0)
         self.value.valueChanged.connect(lambda v: self._set("value", float(v)))
         form.addRow("Value", self.value)
-        self.opacity = QtWidgets.QDoubleSpinBox(); self.opacity.setRange(0, 1); self.opacity.setSingleStep(0.05); self.opacity.setValue(1.0)
+        self.opacity = DragSpin(); self.opacity.setRange(0, 1); self.opacity.setSingleStep(0.05); self.opacity.setValue(1.0)
         self.opacity.valueChanged.connect(lambda v: self._set("opacity", float(v)))
         form.addRow("Opacity", self.opacity)
         self.radius = QtWidgets.QSlider(QtCore.Qt.Horizontal); self.radius.setRange(3, 400); self.radius.setValue(40)

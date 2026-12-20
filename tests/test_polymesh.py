@@ -26,6 +26,13 @@ def volume(m):
 
 
 def outward(m):
+    if len(m.points) == 400 and len(m.faces) == 400:    # torus: away from the tube, not from the hole's centre
+        for i in range(400):
+            f = m.face_center(i)
+            ring = np.array([f[0], 0.0, f[2]]) / np.hypot(f[0], f[2])
+            if np.dot(m.face_normal(i), f - ring) <= 0:
+                return False
+        return True
     c = m.points.mean(0)
     return all(np.dot(m.face_normal(i), m.face_center(i) - c) > -1e-9 for i in range(len(m.faces)))
 

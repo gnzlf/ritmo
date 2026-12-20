@@ -31,6 +31,7 @@ OUTPUTS = {
     "animCurveT": {"output"}, "pairBlend": {"outTranslate", "outRotate"},
     "parentConstraint": {"constraintTranslate", "constraintRotate"}, "pointConstraint": {"constraintTranslate"},
     "orientConstraint": {"constraintRotate"}, "scaleConstraint": {"constraintScale"}, "aimConstraint": {"constraintRotate"},
+    "normalConstraint": {"constraintRotate"}, "pointMatrixMult": {"output"},
     "poleVectorConstraint": {"constraintTranslate"},
     "ikSolver": {"outRotate0", "outRotate1", "outRotate2"}, "ikSpline": {"outRotate%d" % i for i in range(64)},
     "skinCluster": {"outputGeometry"}, "blendShape": {"outputGeometry"}, "cluster": {"outputGeometry"},
@@ -40,10 +41,10 @@ OUTPUTS = {
     "pointOnCurveInfo": {"position", "tangent", "result"}, "motionPath": {"allCoordinates"}, "curveInfo": {"arcLength"},
     "follicle": {"outTranslate", "outRotate"}, "locator": {"worldPosition"}, "uvPin": {"outputMatrix", "outputTranslate"},
     "mesh": {"outMesh", "worldMesh"}, "nurbsCurve": {"local", "worldSpace"}, "nurbsSurface": {"local", "worldSpace"},
-    "lattice": {"latticeOutput", "worldLattice"}, "clusterHandle": {"clusterTransforms"},
+    "lattice": {"latticeOutput", "worldLattice"}, "clusterHandle": {"clusterTransforms"}, "softModHandle": {"softModTransforms"},
 }
 VEC3 = {"translate", "rotate", "scale", "rotateAxis", "shear", "rotatePivot", "rotatePivotTranslate", "scalePivot",
-        "scalePivotTranslate", "jointOrient", "inverseScale", "input1", "input2", "output", "input", "min", "max",
+        "scalePivotTranslate", "jointOrient", "inverseScale", "input1", "input2", "output", "input", "min", "max", "inPoint",
         "outColor", "colorIfTrue", "colorIfFalse", "color1", "color2", "value", "oldMin", "oldMax", "outValue",
         "point1", "point2", "outputTranslate", "outputRotate", "outputScale", "outputShear", "inputTranslate",
         "inputRotate", "inputScale", "inputShear", "constraintTranslate", "constraintRotate", "constraintScale",
@@ -55,7 +56,7 @@ VEC3 = {"translate", "rotate", "scale", "rotateAxis", "shear", "rotatePivot", "r
         "dWorldUpVectorEnd"}
 MAT = {"matrix", "inverseMatrix", "worldMatrix", "worldInverseMatrix", "offsetParentMatrix", "parentWorld",
        "matrixSum", "inputMatrix", "outputMatrix", "inMatrix1", "inMatrix2", "constraintParentInverseMatrix",
-       "worldUpMatrix", "targetMatrix", "primaryTargetMatrix", "secondaryTargetMatrix", "bindPreMatrix",
+       "worldUpMatrix", "inMatrix", "targetMatrix", "primaryTargetMatrix", "secondaryTargetMatrix", "bindPreMatrix",
        "preMatrix", "postMatrix", "weightedMatrix", "baseLatticeMatrix", "deformedLatticeMatrix", "transform",
        "geomMatrix", "handleWorld", "handleParentWorld", "rootParentWorld", "inputWorldMatrix", "startParentWorld",
        "dWorldUpMatrix", "dWorldUpMatrixEnd", "worldInverseMatrix"}
@@ -222,6 +223,21 @@ def apply_reference_edits(data, edits):
     return data
 
 
+LIST_EDITS = ("unlock", "keyable", "break")
+
+
+def norm_edits(edits):
+    """Canonical reference edits that change the compiled rig: the Channel Box ones (sorted lists of channel ids)
+    and "graph" (Maya nodes added on the referenced rig, see Compiler._apply_graph). None when there are none."""
+    out = {}
+    for k, v in (edits or {}).items():
+        if k in LIST_EDITS and v:
+            out[k] = sorted(v)
+        elif k == "graph" and v and (v.get("nodes") or v.get("connect") or v.get("disconnect") or v.get("attrs")):
+            out[k] = json.loads(json.dumps(v))
+    return out or None
+
+
 class Compiler:
     def __init__(self, path, edits=None):
         with open(path) as f:
@@ -236,6 +252,9 @@ class Compiler:
             dt = np.dtype({"f8": "<f8", "f4": "<f4", "i4": "<i4"}[info["dtype"]])
             cnt = int(np.prod(info["shape"]))
             self.blob[k] = np.frombuffer(raw, dtype=dt, count=cnt, offset=info["offset"]).reshape(info["shape"])
+        self.edit_nodes = []
+        if self.edits.get("graph"):
+            self._apply_graph(self.edits["graph"])
         self.nodes = {n["name"]: n for n in self.data["nodes"]}
         self.incoming = {}
         self.comp_in = defaultdict(list)
@@ -268,6 +287,110 @@ class Compiler:
                     self.GEO_DEFORMERS.add(t)
         self._reset_state()
 
+    def _apply_graph(self, g):
+        """Maya nodes added on the referenced rig (Maya keeps them in the shot as reference edits: createNode,
+        connectAttr, disconnectAttr). g = {"nodes": [node dicts in the rig format], "connect": [[src node, src plug,
+        src comp, dst node, dst plug, dst comp]], "disconnect": [[dst node, dst plug]]}. Arrays of a node (deformer
+        weights, members, geometry) may be inline: {"array": [...], "dtype": "f8" | "i4", "shape": [...]}."""
+        self.graph_warnings = []
+        have = {n["name"] for n in self.data["nodes"]}
+        k = [0]
+
+        def blobify(v):
+            if isinstance(v, dict):
+                if "array" in v and set(v) <= {"array", "dtype", "shape"}:
+                    a = np.asarray(v["array"], {"i4": np.int32, "f4": np.float32}.get(v.get("dtype"), np.float64))
+                    if v.get("shape"):
+                        a = a.reshape(v["shape"])
+                    key = "edit%d" % k[0]
+                    k[0] += 1
+                    self.blob[key] = a
+                    return key
+                return {kk: blobify(vv) for kk, vv in v.items()}
+            if isinstance(v, list):
+                return [blobify(x) for x in v]
+            return v
+        for nd in g.get("nodes") or ():
+            if nd["name"] in have:
+                self.graph_warnings.append("graph edit: node %s already exists in the rig (skipped)" % nd["name"])
+                continue
+            n = blobify(json.loads(json.dumps(nd)))
+            n.setdefault("values", {}); n.setdefault("data", {})
+            n["edit"] = True
+            self.data["nodes"].append(n)
+            have.add(n["name"])
+            self.edit_nodes.append(n["name"])
+            if n["type"] in DAG or n.get("isControl"):
+                shp = [[s.get("node"), {"curve": "nurbsCurve"}.get(s.get("type"), s.get("type"))]
+                       for s in n.get("shapes") or () if s.get("node")]
+                self.data.setdefault("outliner", []).append(
+                    [n["name"], n.get("parent"), "control" if n.get("isControl") else "group", None, 0, shp, True])
+        fed = {}                                       # "@in:<mesh>": what fed mesh.inMesh in the rig (Maya shot export)
+        for c in self.data["connections"]:
+            if norm_plug(c[4]) == "inMesh":
+                fed[c[3]] = c[:3]
+        cut = {(d[0], norm_plug(d[1])) for d in (g.get("disconnect") or ())}
+        if cut:
+            self.data["connections"] = [c for c in self.data["connections"] if (c[3], norm_plug(c[4])) not in cut]
+        byname = {n["name"]: n for n in self.data["nodes"]}
+        # attributes added in the shot on rig nodes (addAttr on a referenced mesh: sculpt sliders...)
+        for node, attrs in (g.get("attrs") or {}).items():
+            n = byname.get(node)
+            if n is None:                      # a transform the rig file does not need (a mesh's)
+                n = {"name": node, "type": "transform", "values": {}, "data": {}, "edit": True}
+                self.data["nodes"].append(n)
+                byname[node] = n
+                have.add(node)
+            if not n.get("isControl"):
+                n["isControl"], n["attrs"], n["attrsOnly"] = True, {}, True
+                n["channelBox"], n["shapes"] = [], []
+            for a, m in attrs.items():
+                typ = {"bool": "bool", "enum": "enum", "doubleAngle": "angle"}.get(m.get("type"), "double")
+                src = next((c for c in g.get("connect") or () if c[3] == node and c[4] == a), None)
+                n["values"][a] = float(m.get("value", m.get("default", 0.0)))
+                if src is None:
+                    n["attrs"][a] = {"plug": a, "comp": -1, "nice": m.get("nice") or a, "type": typ,
+                                     "default": float(m.get("default", 0.0)),
+                                     **{k: m[k] for k in ("min", "max") if m.get(k) is not None}}
+                if isinstance(n.get("channelBox"), list):
+                    n["channelBox"].append([a, m.get("nice") or a, "free" if src is None else "connected", False, n["values"][a],
+                                            typ, None if src is None else "%s.%s" % (src[0], src[1]), a, -1, None])
+        # one added attribute driving another of the same node: what it feeds reads the driver
+        drive = {(c[3], c[4]): (c[0], c[1]) for c in g.get("connect") or ()
+                 if c[3] in (g.get("attrs") or {}) and c[4] in g["attrs"][c[3]]}
+        for c in g.get("connect") or ():
+            sn, sp, sc, dn, dp, dc = c[:6]
+            if (dn, dp) in drive and sn == dn:
+                continue
+            for _ in range(32):
+                if (sn, sp) not in drive or drive[(sn, sp)][0] != sn:
+                    break
+                sn, sp = drive[(sn, sp)]
+            if len(c) > 6 and sn not in have and dn in have:
+                # a rig node toolanim folded away (constant in the rig): its value when the shot was exported
+                vals = byname[dn].setdefault("values", {})
+                if int(dc) >= 0:
+                    cur = vals.get(dp)
+                    cur = list(cur) if isinstance(cur, list) else [0.0, 0.0, 0.0]
+                    while len(cur) <= int(dc):
+                        cur.append(0.0)
+                    cur[int(dc)] = c[6]
+                    vals[dp] = cur
+                else:
+                    vals[dp] = c[6]
+                continue
+            if isinstance(sn, str) and sn.startswith("@in:"):
+                if sn[4:] not in fed:
+                    self.graph_warnings.append("graph edit: %s has no history in the rig" % sn[4:])
+                    continue
+                sn, sp, sc = fed[sn[4:]]
+            if sn not in have or dn not in have:
+                self.graph_warnings.append("graph edit: connection %s.%s -> %s.%s skipped (missing node)" % (sn, sp, dn, dp))
+                continue
+            sp = (byname[sn].get("plugAlias") or {}).get(sp, sp) if sn in byname else sp   # Maya plug -> toolanim's
+            dp = (byname[dn].get("plugAlias") or {}).get(dp, dp) if dn in byname else dp
+            self.data["connections"].append([sn, sp, int(sc), dn, dp, int(dc)])
+
     def cfn(self, n):
         fn = getattr(self, "c_" + n["type"], None)
         if fn is None and n["type"] in self.pass_types:
@@ -283,7 +406,7 @@ class Compiler:
         self.oslots = {}
         self.gslots = {}
         self.topo_cache = {}
-        self.warnings = list(self.data.get("warnings", []))
+        self.warnings = list(self.data.get("warnings", [])) + list(getattr(self, "graph_warnings", []))
         self.record = defaultdict(set)
         self.cur = None
         self.part = None
@@ -956,6 +1079,14 @@ class Compiler:
         self.prog.emit("VECPROD", [self.inp(nm, "input1", 3), self.inp(nm, "input2", 3), self.inp(nm, "matrix", 16),
                                    self.inp(nm, "operation", 1, 1.0), self.inp(nm, "normalizeOutput", 1), self.oslot(nm, "output", 3)])
 
+    def c_pointMatrixMult(self, n):
+        nm = n["name"]
+        if (nm, "vectorMultiply", -1) in self.incoming:
+            self.warnings.append("pointMatrixMult %s: animated vectorMultiply read at its exported value" % nm)
+        op = 3.0 if self.ival(nm, "vectorMultiply", 0) else 4.0        # vectorProduct: vector / point matrix product
+        self.prog.emit("VECPROD", [self.inp(nm, "inPoint", 3), self.zero3, self.inp(nm, "inMatrix", 16),
+                                   self.prog.valloc(1, op), self.prog.valloc(1, 0.0), self.oslot(nm, "output", 3)])
+
     def c_choice(self, n):
         nm = n["name"]
         ins = [self.inp(nm, k, 1) for k in self._array_plugs(nm, "input")]
@@ -1117,17 +1248,60 @@ class Compiler:
             a += r
         self.prog.emit("SCALECON", a)
 
-    def c_aimConstraint(self, n):
+    def _mesh_tris(self, src, desc):
+        """(triangles, polygon of each triangle) of a mesh plug: from its geometry or the display mesh it ends in."""
+        def read(g):
+            tris = self.blob[g["tris"]].astype(np.int64).reshape(-1)
+            face = np.arange(len(tris) // 3)
+            if isinstance(g.get("polyCounts"), str):
+                pc = self.blob[g["polyCounts"]].astype(np.int64).reshape(-1)
+                tf = np.repeat(np.arange(len(pc)), np.maximum(pc - 2, 0))      # n-gon = n-2 triangles, in order
+                face = tf if len(tf) == len(face) else face
+            return tris, face
+        if isinstance(desc.get("tris"), str):
+            return read(desc)
+        for dm in self.data.get("display", []):
+            if (dm["name"] == src or dm.get("node") == src) and dm["geo"]["n"] == desc["n"] \
+                    and isinstance(dm["geo"].get("tris"), str):
+                return read(dm["geo"])
+        return None, None
+
+    def c_normalConstraint(self, n):
+        """Aims along the normal of the target meshes at their closest point: an aimConstraint whose targets are
+        the object's own position plus each normal."""
         nm = n["name"]
-        tg = self._targets(n)
+        src = [self.inp(nm, "constraintParentInverseMatrix", 16), self.inp(nm, "constraintTranslate", 3),
+               self.inp(nm, "constraintRotatePivot", 3), self.inp(nm, "constraintRotateTranslate", 3)]
+        tg = []
+        for t in n["data"].get("targets", []):
+            p = "target[%d]." % t["index"]
+            g = self.ginp(nm, p + "targetGeometry")
+            tris, face = self._mesh_tris(self.incoming.get((nm, p + "targetGeometry", -1), (None,))[0], g[1]) if g else (None, None)
+            if tris is None:
+                self.warnings.append("normalConstraint %s: no target mesh" % nm)
+                continue
+            m = self.prog.valloc(16, np.identity(4))
+            self.prog.emit("NEARNORMAL", [g[0], g[1]["n"], self.prog.iput(tris), len(tris) // 3] + src + [
+                m, self.prog.iput(face), self.gmatrix_in(nm, p + "targetGeometry") or self.ident])
+            tg.append([m, self.inp(nm, p + "targetWeight", 1, 1.0)])
+        self._aim(n, tg, self.zero3)
+
+    def c_aimConstraint(self, n):
+        self._aim(n, self._targets(n), None)
+
+    def _aim(self, n, tg, offset):
+        nm = n["name"]
         a = [self.inp(nm, "constraintParentInverseMatrix", 16), self.inp(nm, "constraintTranslate", 3),
              self.inp(nm, "constraintRotatePivot", 3), self.inp(nm, "constraintRotateTranslate", 3),
              self.inp(nm, "constraintJointOrient", 3), self.inp(nm, "constraintRotateOrder", 1),
              self.inp(nm, "aimVector", 3, [1, 0, 0]), self.inp(nm, "upVector", 3, [0, 1, 0]), self.inp(nm, "worldUpType", 1),
-             self.inp(nm, "worldUpVector", 3, [0, 1, 0]), self.inp(nm, "worldUpMatrix", 16), self.inp(nm, "offset", 3),
+             self.inp(nm, "worldUpVector", 3, [0, 1, 0]), self.inp(nm, "worldUpMatrix", 16),
+             self.inp(nm, "offset", 3) if offset is None else offset,
              self.inp(nm, "restRotate", 3), self.oslot(nm, "constraintRotate", 3), len(tg)]
         for r in tg:
             a += r
+        if offset is not None:
+            a.append(1)
         self.prog.emit("AIMCON", a)
 
     def c_poleVectorConstraint(self, n):
@@ -1271,6 +1445,16 @@ class Compiler:
                                          self.oslot(nm, "clusterTransforms[0].weightedMatrix", 16),
                                          self.oslot(nm, "clusterTransforms[0].postMatrix", 16)])
 
+    def c_softModHandle(self, n):
+        """Same matrices as a cluster handle, on softModTransforms (not a multi in Maya)."""
+        nm = n["name"]
+        p = n.get("parent")
+        L = self.oslot(p, "matrix", 16) if p else self.ident
+        pw = self.parent_world(self.nodes[p]) if p else self.ident
+        self.prog.emit("CLUSTERHANDLE", [L, pw, self.oslot(nm, "softModTransforms.preMatrix", 16),
+                                         self.oslot(nm, "softModTransforms.weightedMatrix", 16),
+                                         self.oslot(nm, "softModTransforms.postMatrix", 16)])
+
     def c_follicle(self, n):
         nm = n["name"]
         if (nm, "inputMesh", -1) in self.incoming or isinstance(n["values"].get("inputMesh"), dict):
@@ -1377,6 +1561,10 @@ class Compiler:
                 continue
             off, desc = g
             out = self.prog.galloc(desc["n"])
+            if n.get("edit") and self.ival(nm, "nodeState", 0) == 1:          # Has No Effect
+                self.prog.emit("GEOCOPY", [off, out, desc["n"]])
+                self.gout_set(nm, "outputGeometry[%d]" % gi, out, desc)
+                continue
             fn(nm, gi, off, out, desc)
             self.gout_set(nm, "outputGeometry[%d]" % gi, out, desc)
 
@@ -1384,6 +1572,8 @@ class Compiler:
         d = n["data"]
         wk = d.get("w%d" % gi)
         wo = self.prog.dput(self.blob[wk]) if isinstance(wk, str) else -1
+        if wo >= 0:
+            self.__dict__.setdefault("weight_off", {})[(n["name"], gi)] = (wo, len(self.blob[wk]))
         mk = d.get("m%d" % gi)
         if isinstance(mk, str):
             mem = self.blob[mk]
@@ -1465,11 +1655,29 @@ class Compiler:
         self.prog.emit("MULTMATRIX", [o, len(slots)] + list(slots))
         return o
 
+    def _std_handle(self, nm, xplug):
+        """The deformer's xforms come from its own cluster / softMod handle (or nothing): Maya's standard setup.
+        Rigs that wire pre / weighted / post matrices by hand (AdvancedSkeleton softMods...) use those instead."""
+        src = self.incoming.get((nm, xplug + ".weightedMatrix", -1)) or self.incoming.get((nm, xplug, -1))
+        return src is None or self.nodes.get(src[0], {}).get("type") in ("clusterHandle", "softModHandle")
+
     def c_cluster(self, n):
         def emit(nm, gi, off, out, desc):
             if not any(self._has(nm, p) or (nm, p, -1) in self.incoming
                        for p in ("clusterXforms.weightedMatrix", "clusterXforms", "matrix", "weightedMatrix")):
                 self.prog.emit("GEOCOPY", [off, out, desc["n"]])     # no handle: Maya leaves the points alone
+                return
+            hsrc = self.incoming.get((nm, "matrix", -1))
+            hn = self.nodes.get(hsrc[0]) if hsrc else None
+            if ("angleInterpolation" in n["values"] and hn is not None and hn["type"] in DAG
+                    and norm_plug(hsrc[1]) == "worldMatrix" and self._std_handle(nm, "clusterXforms")):
+                # Maya interpolates the handle's rotation by weight around its pivot (cluster angleInterpolation)
+                h = hn["name"]
+                wo, mo, nm_ = self._w(n, gi)
+                bpm = self.inp(nm, "bindPreMatrix", 16) if self._has(nm, "bindPreMatrix") else self.ident
+                self.prog.emit("CLUSTERAI", [off, out, desc["n"], self.inp(nm, "envelope", 1, 1.0),
+                                             self.inp(nm, "geomMatrix[%d]" % gi, 16), bpm, self.oslot(h, "matrix", 16),
+                                             self.parent_world(hn), self.inp(h, "rotatePivot", 3), wo, mo, nm_])
                 return
             if self.ival(nm, "relative") > 0.5:
                 M = self._mat_mult(self.inp(nm, "clusterXforms.preMatrix", 16), self.inp(nm, "clusterXforms.weightedMatrix", 16),
@@ -1482,6 +1690,22 @@ class Compiler:
 
     def c_softMod(self, n):
         def emit(nm, gi, off, out, desc):
+            hsrc = self.incoming.get((nm, "matrix", -1))
+            hn = self.nodes.get(hsrc[0]) if hsrc else None
+            pre = n["values"].get("preMatrix")
+            if (hn is not None and hn["type"] in DAG and norm_plug(hsrc[1]) == "worldMatrix"
+                    and self._std_handle(nm, "softModXforms") and (pre is None or np.allclose(np.asarray(pre, float).ravel(), np.identity(4).ravel()))):
+                # Maya: the control's motion by weight (rotation slerped around its pivot), like a cluster
+                h = hn["name"]
+                wo, mo, nm_ = self._w(n, gi)
+                fc = sorted(n["data"].get("falloffCurve") or [[0, 1, 2], [1, 0, 2]])
+                co = self.prog.dput([x for p in fc for x in p])
+                self.prog.emit("CLUSTERAI", [off, out, desc["n"], self.inp(nm, "envelope", 1, 1.0),
+                                             self.inp(nm, "geomMatrix[%d]" % gi, 16), self.ident, self.oslot(h, "matrix", 16),
+                                             self.parent_world(hn), self.inp(h, "rotatePivot", 3), wo, mo, nm_,
+                                             self.inp(nm, "falloffCenter", 3), self.inp(nm, "falloffRadius", 1, 5.0), co, len(fc),
+                                             1 if self.ival(nm, "falloffMasking", 1) > 0.5 else 0])
+                return
             if self._has(nm, "softModXforms.weightedMatrix"):
                 # Maya: into base space (post), local offset (weighted), back out (pre)
                 M = self._mat_mult(self.inp(nm, "softModXforms.postMatrix", 16), self.inp(nm, "softModXforms.weightedMatrix", 16),

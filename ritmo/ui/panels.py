@@ -4,6 +4,7 @@ import math
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import speed
 from . import theme as _theme   # Color Settings palette
 
 KEY_RED = QtGui.QColor(225, 70, 70)
@@ -121,9 +122,10 @@ class ChannelBox(QtWidgets.QTableWidget):
                     else:
                         cids.append((ri, None, tuple(x if not isinstance(x, list) else tuple(x) for x in info)))
             else:
+                ae_only = getattr(inst.rig, "ae_only", ())       # cameras: the rest is in the Attribute Editor
                 for an in node.attrs:
                     cid = "%s.%s" % (name, an)
-                    if cid in inst.rig.channels and cid not in hidden:
+                    if cid in inst.rig.channels and cid not in hidden and (cid not in ae_only or inst.curves.get(cid)):
                         cids.append((ri, cid, an))
             if getattr(inst, "is_model_rig", False) or getattr(inst.rig, "is_model_rig", False) or \
                     (self.app.scene.model(name) is not None and inst is self.app.scene.model_rig()):
@@ -316,10 +318,13 @@ class ChannelBox(QtWidgets.QTableWidget):
             cids = self.selected_cids()
             if cids:
                 self.app.scene.checkpoint()
-                self.drag = (e.position().x(), {c: self.app.scene.current_value(*c) for c in cids})
+                self.drag = [e.position().x(), {c: self.app.scene.current_value(*c) for c in cids}, 0.0]
                 return True
         if e.type() == QtCore.QEvent.MouseMove and self.drag:
-            dx = e.position().x() - self.drag[0]
+            # Shift: slowly, Ctrl: fast (from pixel to pixel, so the speed can change on the way)
+            self.drag[2] += (e.position().x() - self.drag[0]) * speed(e.modifiers())
+            self.drag[0] = e.position().x()
+            dx = self.drag[2]
             for (ri, cid), v0 in self.drag[1].items():
                 ch = self.app.scene.rigs[ri].rig.channels[cid]
                 k = math.radians(0.5) if ch.kind == "angle" else 0.02
@@ -494,6 +499,23 @@ class _OutlinerTree(QtWidgets.QTreeWidget):
         p.restore()
 
 
+class _TopLevel:
+    """Stands in for a rig's group item: its children go straight to the top of the tree, or under the node
+    place(name) gives (Maya: a constraint is a child of the object it constrains)."""
+    def __init__(self, tree, place=None):
+        self.tree = tree
+        self.items = []
+        self.place = place
+
+    def addChild(self, it):
+        par = self.place(it.text(0)) if self.place is not None else None
+        if par is not None:
+            par.addChild(it)
+        else:
+            self.tree.addTopLevelItem(it)
+        self.items.append(it)
+
+
 class Outliner(QtWidgets.QWidget):
     """Maya-like outliner: the rig's full DAG (groups, joints, controls, meshes) with Maya's outliner text
     colours, type icons and a filter field. Selecting a control selects it in the scene."""
@@ -564,6 +586,7 @@ class Outliner(QtWidgets.QWidget):
         self._updating = True
         self.tree.clear()
         self.items = {}
+        node_items = {}                 # (namespace, node) -> item: where constraints made in toolanim go
         only = self.only_ctrls.isChecked()
         import re as _re
         shapes_on = self.show_shapes.isChecked()
@@ -575,8 +598,22 @@ class Outliner(QtWidgets.QWidget):
             top.setData(0, OBJ_ROLE, ("rig", ri))
             if getattr(inst, "source", None):
                 top.setToolTip(0, "%s  —  reference to %s%s" % (ns, inst.source, "" if inst.loaded else " (unloaded)"))
-            self.tree.addTopLevelItem(top)
             rig = inst.rig
+            # objects made in toolanim (models, lights, constraints, deformers) sit at the top like in Maya,
+            # not inside a group named after their helper rig
+            helper = any(getattr(rig, f, False) for f in ("is_model_rig", "is_light_rig", "is_cam_rig", "is_warp_rig", "is_constraint_rig",
+                                                         "is_deformer_rig"))
+            # Maya: every node read from a referenced file carries the reference marker; what is made in toolanim
+            # (constraints, deformers, models...) does not, so it is clear it is not part of the rig file
+            ref_mark = None if helper else top.data(0, REF_ROLE)
+            if helper:
+                place = None
+                if getattr(rig, "is_constraint_rig", False):
+                    drv = {c["name"]: tuple(c["driven"]) for c in self.app.scene.constraints}
+                    place = lambda nm, d=drv: node_items.get(d.get(nm))
+                top = _TopLevel(self.tree, place)
+            else:
+                self.tree.addTopLevelItem(top)
             hidden = getattr(inst, "hidden_nodes", set())
             ctrl_names = {n.name for n in rig.controls}
             mesh_of = {}
@@ -593,6 +630,9 @@ class Outliner(QtWidgets.QWidget):
                         key = ("mesh", ri, mesh_of[name])
                     it = self._item(name, "control" if key and key[0] != "mesh" else kind, ns, col, mhidden, key)
                     it.setData(0, VIS_ROLE, name not in hidden)          # every node has its eye, like Maya
+                    edit_row = len(row) > 6 and row[6]                    # added in the shot: not from the reference
+                    it.setData(0, REF_ROLE, None if edit_row else ref_mark)
+                    node_items[(ns, name)] = it
                     it.setData(0, OBJ_ROLE, ("node", ri, name))
                     made[name] = it
                     if key:
@@ -613,6 +653,7 @@ class Outliner(QtWidgets.QWidget):
                                   "locator": "locator", "camera": "camera"}.get(st_, "group")
                             sit = self._item(sn, sk, ns, None, mhidden, None)
                             sit.setData(0, SHAPE_ROLE, True)
+                            sit.setData(0, REF_ROLE, None if edit_row else ref_mark)
                             sit.setToolTip(0, "%s  —  %s shape of %s" % (sn, st_, name))
                             if name in ctrl_names:                    # a control's curve shape: the control
                                 sit.setData(0, VIS_ROLE, name not in hidden)
@@ -636,13 +677,23 @@ class Outliner(QtWidgets.QWidget):
                     if row[3]:
                         cols[row[0]] = row[3]
                 for n in rig.controls:
-                    it = self._item(n.name, "control", ns, cols.get(n.name), False, (ri, n.name))
+                    kind_ = "constraint" if getattr(rig, "is_constraint_rig", False) else "control"
+                    if getattr(rig, "is_cam_rig", False):
+                        kind_ = "camera" if self.app.scene.cam(n.name) else "locator" if n.shapes else "group"
+                    it = self._item(n.name, kind_, "" if helper else ns, cols.get(n.name), False, (ri, n.name))
                     it.setData(0, VIS_ROLE, n.name not in hidden)
+                    it.setData(0, REF_ROLE, ref_mark)
+                    if not helper:
+                        node_items[(ns, n.name)] = it
                     it.setData(0, OBJ_ROLE, ("node", ri, n.name))
                     self.items[(ri, n.name)] = it
                 for n in rig.controls:
                     p = ctl_parent(n)
                     (self.items[(ri, p.name)] if p is not None and (ri, p.name) in self.items else top).addChild(self.items[(ri, n.name)])
+            if helper:
+                for it in top.items:
+                    self._dim(it, False)
+                continue
             top.setExpanded(True)
             for i in range(top.childCount()):
                 top.child(i).setExpanded(True)
@@ -655,12 +706,17 @@ class Outliner(QtWidgets.QWidget):
             it = self._item(st.get("name", "set"), "set", "", None, False, None)
             it.setData(0, VIS_ROLE, bool(st.get("visible", True)))
             it.setData(0, OBJ_ROLE, ("set", si))
+            it.setFlags(it.flags() | QtCore.Qt.ItemIsSelectable)
+            self.items[("set", si, "")] = it
             it.setData(0, REF_ROLE, "ref" if (st.get("source") or st.get("path")) else None)
             self.tree.addTopLevelItem(it)
             self._set_children(it, si, st, sorted(set(set_paths.get(si, ()))), shapes_on)
             self._dim(it, False)
         for ci, cam in enumerate(self.app.scene.cameras):
             it = self._item(cam["name"], "camera", "", None, False, None)
+            it.setFlags(it.flags() | QtCore.Qt.ItemIsSelectable)
+            it.setData(0, OBJ_ROLE, ("camera", ci))
+            it.setData(0, REF_ROLE, "ref")               # read from a file (the Maya shot / an Alembic)
             self.tree.addTopLevelItem(it)
         self._updating = False
         if self.search.text():
@@ -686,6 +742,8 @@ class Outliner(QtWidgets.QWidget):
                     it = self._item(short, "mesh" if leaf else "group", ns, None, False, None)
                     it.setData(0, VIS_ROLE, cur not in hidden)
                     it.setData(0, OBJ_ROLE, ("setnode", si, cur))
+                    it.setFlags(it.flags() | QtCore.Qt.ItemIsSelectable)
+                    self.items[("set", si, cur)] = it
                     it.setToolTip(0, cur)
                     parent.addChild(it)
                     made[cur] = it
@@ -726,6 +784,9 @@ class Outliner(QtWidgets.QWidget):
     def sync(self):
         self._updating = True
         sel = set(self.app.selection) | {("mesh", ri, mi) for ri, mi in (getattr(self.app, "geo_selection", None) or [])}
+        env = getattr(self.app.viewport, "set_sel", None)
+        if env is not None and not self.app.selection:
+            sel.add(("set",) + tuple(env))
         first = None
         for k, it in self.items.items():
             on = k in sel
@@ -745,7 +806,18 @@ class Outliner(QtWidgets.QWidget):
             return
         ctrls, geo = [], []
         node = None
+        cams = [it.data(0, OBJ_ROLE)[1] for it in self.tree.selectedItems()
+                if isinstance(it.data(0, OBJ_ROLE), tuple) and it.data(0, OBJ_ROLE)[0] == "camera"]
+        if cams and hasattr(self.app, "camera_attributes"):     # Maya: a camera shows its attributes in the AE
+            self.app.set_selection([], from_outliner=True)
+            self.app.camera_attributes(cams[-1])
+            return
+        env = None
         for it in self.tree.selectedItems():
+            obj = it.data(0, OBJ_ROLE)
+            if obj and obj[0] in ("set", "setnode"):        # an environment, or a group / mesh of it
+                env = (obj[1], obj[2] if obj[0] == "setnode" else "")
+                continue
             key = it.data(0, QtCore.Qt.UserRole) or it.data(0, QtCore.Qt.UserRole + 10)
             if not key:
                 node = it.data(0, QtCore.Qt.UserRole + 7) or node
@@ -754,6 +826,9 @@ class Outliner(QtWidgets.QWidget):
                 geo.append((key[1], key[2]))
             else:
                 ctrls.append(tuple(key))
+        if env is not None and not ctrls and not geo and hasattr(self.app, "select_set"):
+            self.app.select_set(*env, from_outliner=True)
+            return
         if geo:
             self.app.select_geometry(geo)
         self.app.set_selection(ctrls, from_outliner=True)
@@ -859,6 +934,14 @@ class Outliner(QtWidgets.QWidget):
                                                    self.app.isolate_select()))
         elif obj and obj[0] == "set":
             m.addAction("Hide" if s.sets[obj[1]].get("visible", True) else "Show", lambda: self._toggle_visibility(it))
+        elif obj and obj[0] == "camera":                 # read from a file: plays what was exported
+            m.addAction("Look Through", lambda: self.app.look_through(obj[1]))
+            m.addAction("Make an Editable Copy", lambda: self.app.editable_camera(obj[1]))
+        elif obj and obj[0] == "node" and s.cam(obj[2]) and getattr(s.rigs[obj[1]].rig, "is_cam_rig", False):
+            m.addAction("Look Through", lambda: self.app.look_through(s.camera_names().index(obj[2])))
+            m.addAction("Delete Camera", lambda: self.app.delete_camera(obj[2]))
+            m.addSeparator()
+            m.addAction("Hide" if it.data(0, VIS_ROLE) else "Show", lambda: self._toggle_visibility(it))
         elif obj:
             m.addAction("Hide" if it.data(0, VIS_ROLE) else "Show", lambda: self._toggle_visibility(it))
         m.addSeparator()
@@ -911,15 +994,28 @@ class GraphCanvas(QtWidgets.QWidget):
     def curves(self):
         res = []
         s = self.app.scene
+        norm = getattr(self.ed, "normalized", False)
+        self._norm = {}
         for i, (ri, cid) in enumerate(self.ed.visible_cids()):
             c = s.rigs[ri].curves.get(cid)
             if c and c.keys:
                 ch = s.rigs[ri].rig.channels[cid]
                 res.append((ri, cid, c, ch, axis_color(cid)))
+                if norm:                      # Maya Normalize: every curve shown in -1..1 (display only)
+                    vs = [display_value(ch, k.v) for k in c.keys]
+                    lo, hi = min(vs), max(vs)
+                    self._norm[id(ch)] = (0.5 * (lo + hi), max(0.5 * (hi - lo), 1e-6))
         return res
 
     def disp(self, ch, v):
-        return display_value(ch, v)
+        v = display_value(ch, v)
+        n = getattr(self, "_norm", {}).get(id(ch)) if getattr(self.ed, "normalized", False) else None
+        return (v - n[0]) / n[1] if n else v
+
+    def nscale(self, ch):
+        """Display units per channel unit beyond degrees (normalized view: the curve's half range)."""
+        n = getattr(self, "_norm", {}).get(id(ch)) if getattr(self.ed, "normalized", False) else None
+        return n[1] if n else 1.0
 
     def frame_all(self, everything=False):
         cs = self.curves()
@@ -1019,7 +1115,7 @@ class GraphCanvas(QtWidgets.QWidget):
                 if selected:
                     # tangent handles (drag them to edit the slope; broken tangents are drawn in two colours)
                     for side in ("i", "o"):
-                        hx, hy = self.handle_pos(ch, k, side)
+                        hx, hy = self.handle_pos(ch, k, side, c, i)
                         col_h = QtGui.QColor(90, 160, 230) if (k.broken and side == "o") else QtGui.QColor(165, 110, 70)
                         p.setPen(QtGui.QPen(col_h, 1))
                         p.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(hx, hy))
@@ -1039,16 +1135,20 @@ class GraphCanvas(QtWidgets.QWidget):
 
     HANDLE_PX = 45.0
 
-    def handle_pos(self, ch, k, side):
-        """Screen position of a key's tangent handle (fixed on-screen length)."""
+    def handle_pos(self, ch, k, side, c=None, i=None):
+        """Screen position of a key's tangent handle: fixed on-screen length, or on weighted curves the real
+        tangent end (its length is the weight, as in Maya)."""
         slope = k.islope if side == "i" else k.oslope
         sg = -1.0 if side == "i" else 1.0
         sx = self.width() / max(1e-9, self.x1 - self.x0)          # px per frame
         sy = self.height() / max(1e-9, self.y1 - self.y0)         # px per display unit
-        dslope = slope * (57.29577951308232 if ch.kind == "angle" else 1.0)
+        dslope = slope * (57.29577951308232 if ch.kind == "angle" else 1.0) / self.nscale(ch)
+        x, y = self.tx(k.t), self.ty(self.disp(ch, k.v))
+        if c is not None and i is not None and c.weighted:
+            w = c.weight(i, side)
+            return x + sg * w * sx, y - sg * dslope * w * sy
         vx, vy = sx, -dslope * sy
         n = math.hypot(vx, vy) or 1.0
-        x, y = self.tx(k.t), self.ty(self.disp(ch, k.v))
         return x + sg * vx / n * self.HANDLE_PX, y + sg * vy / n * self.HANDLE_PX
 
     def handle_at(self, pos):
@@ -1059,7 +1159,7 @@ class GraphCanvas(QtWidgets.QWidget):
                 continue
             ch = s.rigs[ri].rig.channels[cid]
             for side in ("i", "o"):
-                hx, hy = self.handle_pos(ch, c.keys[i], side)
+                hx, hy = self.handle_pos(ch, c.keys[i], side, c, i)
                 if abs(hx - pos.x()) < 6 and abs(hy - pos.y()) < 6:
                     return (ri, cid, i, side)
         return None
@@ -1136,12 +1236,17 @@ class GraphCanvas(QtWidgets.QWidget):
             ch = s.rigs[ri].rig.channels[cid]
             k = c.keys[i]
             dt = self.ft(pos.x()) - k.t
-            dv = self.fv(pos.y()) - self.disp(ch, k.v)
+            dv = (self.fv(pos.y()) - self.disp(ch, k.v)) * self.nscale(ch)
             if side == "i":
                 dt = min(dt, -1e-3)
             else:
                 dt = max(dt, 1e-3)
             slope = dv / dt / (57.29577951308232 if ch.kind == "angle" else 1.0)
+            if c.weighted:                         # weighted: the handle's length is the tangent weight
+                if side == "i":
+                    k.iw = abs(dt)
+                else:
+                    k.ow = abs(dt)
             if side == "i" or not k.broken:
                 k.islope = slope; k.itype = "fixed"
             if side == "o" or not k.broken:
@@ -1189,7 +1294,8 @@ class GraphCanvas(QtWidgets.QWidget):
                 ch = s.rigs[ri].rig.channels[cid]
                 k = c.keys[i]
                 k.t = t0 + dt
-                k.v = v0 + (math.radians(dv) if ch.kind == "angle" else dv)
+                dvn = dv * self.drag.setdefault("nsc", {}).setdefault((ri, cid), self.nscale(ch))
+                k.v = v0 + (math.radians(dvn) if ch.kind == "angle" else dvn)
                 touched.add((ri, cid))
             for ri, cid in touched:
                 c = s.rigs[ri].curves[cid]
@@ -1326,6 +1432,22 @@ class GraphCanvas(QtWidgets.QWidget):
         s.invalidate()
         self.app.pose_changed(True)
 
+    def set_weighted(self, on):
+        """Maya Curves > Weighted / Non-Weighted Tangents on the curves of the selected keys (else the shown ones)."""
+        s = self.app.scene
+        cids = {(ri, cid) for ri, cid, _i in self.sel_keys} or {(ri, cid) for ri, cid, *_ in self.curves()}
+        if not cids:
+            return
+        s.checkpoint()
+        for ri, cid in cids:
+            c = s.rigs[ri].curves.get(cid)
+            if c is not None:
+                c.set_weighted(on)
+        s.invalidate()
+        self.app.pose_changed(True)
+        self.app.status.showMessage("%s tangents on %d curve(s)" % ("Weighted" if on else "Non-weighted", len(cids)), 3000)
+        self.update()
+
     def set_broken(self, broken):
         s = self.app.scene
         if not self.sel_keys:
@@ -1415,6 +1537,13 @@ class GraphEditor(QtWidgets.QWidget):
         tb("Break", "Break tangents (B)", lambda: self.canvas.set_broken(True))
         tb("Unify", "Unify tangents (U)", lambda: self.canvas.set_broken(False))
         bl.addSpacing(10)
+        tb("Weighted", "Weighted Tangents: the selected curves' handles get a length (drag it to shape the curve)",
+           lambda: self.canvas.set_weighted(True))
+        tb("Non-weighted", "Non-Weighted Tangents on the selected curves", lambda: self.canvas.set_weighted(False))
+        self.norm_b = tb("Normalize", "Normalize: show every curve in -1..1 to compare their timing (display only)",
+                         self._toggle_normalize)
+        self.norm_b.setCheckable(True)
+        bl.addSpacing(10)
         tb("Buffer", "Buffer Curve Snapshot: keep a copy of the shown curves (drawn grey behind them)", self.buffer_snapshot)
         tb("Swap", "Swap Buffer Curve: exchange the shown curves with their buffer copy", self.buffer_swap)
         bl.addStretch(1)
@@ -1434,6 +1563,12 @@ class GraphEditor(QtWidgets.QWidget):
         self.cids = []
         self._shown = None
         self.show_buffers = True
+        self.normalized = False
+
+    def _toggle_normalize(self):
+        self.normalized = self.norm_b.isChecked()
+        self.canvas._pcache = {}
+        self.canvas.frame_all(True)
 
     # compatibility: old code / tests used .list
     @property

@@ -40,6 +40,8 @@ import math
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import DragInt, DragSpin
+
 MODES = ("draw", "erase", "fill", "edit")
 PLACEMENTS = ("origin", "cursor", "surface", "view")
 PLANES = ("view", "front", "side", "top")
@@ -1483,7 +1485,7 @@ class GreasePanel(QtWidgets.QWidget):
         self.brush_c.setToolTip("Pencil: pressure sets width and opacity · Ink Pen: width · Marker: constant")
         self.brush_c.currentIndexChanged.connect(lambda i: self._set("brush", self.brush_c.itemData(i)))
         form.addRow("Brush", self.brush_c)
-        self.width_s = QtWidgets.QDoubleSpinBox(); self.width_s.setRange(0.5, 60); self.width_s.setSingleStep(0.5)
+        self.width_s = DragSpin(); self.width_s.setRange(0.5, 60); self.width_s.setSingleStep(0.5)
         self.width_s.setToolTip("Radius of the brush in pixels ([ and ] in the viewport)")
         self.width_s.valueChanged.connect(lambda v: self._set("width", float(v)))
         form.addRow("Thickness", self.width_s)
@@ -1524,10 +1526,10 @@ class GreasePanel(QtWidgets.QWidget):
                                 "Ctrl+drag / right drag in Draw always erases whole strokes.")
         self.erase_c.currentTextChanged.connect(lambda t: self._set("erase_mode", t.lower()))
         form.addRow("Eraser", self.erase_c)
-        self.eraser_s = QtWidgets.QDoubleSpinBox(); self.eraser_s.setRange(2, 200)
+        self.eraser_s = DragSpin(); self.eraser_s.setRange(2, 200)
         self.eraser_s.valueChanged.connect(lambda v: self._set("eraser", float(v)))
         form.addRow("Eraser radius", self.eraser_s)
-        self.gap_s = QtWidgets.QDoubleSpinBox(); self.gap_s.setRange(0, 30); self.gap_s.setSingleStep(1)
+        self.gap_s = DragSpin(); self.gap_s.setRange(0, 30); self.gap_s.setSingleStep(1)
         self.gap_s.setToolTip("Fill: gaps in the lines up to this many pixels are closed")
         self.gap_s.valueChanged.connect(lambda v: self._set("fill_gap", float(v)))
         form.addRow("Gap closure", self.gap_s)
@@ -1597,16 +1599,16 @@ class GreasePanel(QtWidgets.QWidget):
         self.onion_mode.currentTextChanged.connect(lambda t: self._onion("mode", t.lower()))
         row = QtWidgets.QHBoxLayout(); row.addWidget(self.onion); row.addWidget(self.onion_mode, 1)
         form.addRow(row)
-        self.before = QtWidgets.QSpinBox(); self.before.setRange(0, 20)
+        self.before = DragInt(); self.before.setRange(0, 20)
         self.before.valueChanged.connect(lambda v: self._onion("before", int(v)))
-        self.after = QtWidgets.QSpinBox(); self.after.setRange(0, 20)
+        self.after = DragInt(); self.after.setRange(0, 20)
         self.after.valueChanged.connect(lambda v: self._onion("after", int(v)))
         self.bcol = QtWidgets.QPushButton(); self.bcol.setFixedWidth(28); self.bcol.clicked.connect(lambda: self.onion_color("before_color"))
         self.acol = QtWidgets.QPushButton(); self.acol.setFixedWidth(28); self.acol.clicked.connect(lambda: self.onion_color("after_color"))
         for lab, spin, cb in (("Before", self.before, self.bcol), ("After", self.after, self.acol)):
             row = QtWidgets.QHBoxLayout(); row.addWidget(spin, 1); row.addWidget(cb)
             form.addRow(lab, row)
-        self.opac = QtWidgets.QDoubleSpinBox(); self.opac.setRange(0.05, 1); self.opac.setSingleStep(0.05)
+        self.opac = DragSpin(); self.opac.setRange(0.05, 1); self.opac.setSingleStep(0.05)
         self.opac.valueChanged.connect(lambda v: self._onion("opacity", float(v)))
         form.addRow("Opacity", self.opac)
         self.inpb = QtWidgets.QCheckBox("Show in playblasts")

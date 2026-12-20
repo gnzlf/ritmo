@@ -398,5 +398,5 @@ def load(path):
                            "points": P.astype(np.float32), "tris": tri,
                            "normals": None if N is None else N.astype(np.float32),
                            "uv": None if uv_c is None else uv_c.astype(np.float32),
-                           "tri_mat": tmat, "materials": mats})
+                           "tri_mat": tmat, "tri_face": poly_rep, "materials": mats})
     return meshes, {"version": version, "unit_cm": unit, "up": up}

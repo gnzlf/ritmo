@@ -14,20 +14,22 @@ VS = """
 #version 330
 layout(location=0) in vec3 pos;
 layout(location=1) in vec3 nrm;
+layout(location=2) in vec2 uv;
 uniform mat4 viewProj;
 uniform mat4 model;
-out vec3 vN; out vec3 vP;
+out vec3 vN; out vec3 vP; out vec2 vUV;
 void main(){
   vec4 wp = model * vec4(pos, 1.0);
-  vP = wp.xyz; vN = mat3(model) * nrm;
+  vP = wp.xyz; vN = mat3(model) * nrm; vUV = uv;
   gl_Position = viewProj * wp;
 }
 """
 
 FS = """
 #version 330
-in vec3 vN; in vec3 vP;
+in vec3 vN; in vec3 vP; in vec2 vUV;
 uniform vec4 color; uniform vec3 eye; uniform int flat_;
+uniform sampler2D tex; uniform int useTex;
 uniform int nLights; uniform int lightType[8]; uniform vec3 lightPos[8]; uniform vec3 lightDir[8];
 uniform vec3 lightCol[8]; uniform vec2 lightCone[8];
 out vec4 frag;
@@ -35,6 +37,8 @@ void main(){
   if(flat_ == 1){ frag = color; return; }
   vec3 n = normalize(vN); vec3 v = normalize(eye - vP);
   if(dot(n, v) < 0.0) n = -n;
+  vec3 base = color.rgb;
+  if(useTex == 1) base *= texture(tex, vUV).rgb;          // Hypershade file texture through the model's UVs
   vec3 c;
   if(nLights > 0){
     vec3 acc = vec3(0.0);
@@ -45,9 +49,9 @@ void main(){
       if(lightType[i] == 3) f *= smoothstep(lightCone[i].x, max(lightCone[i].y, lightCone[i].x + 1e-4), dot(-L, lightDir[i]));
       acc += lightCol[i] * f;
     }
-    c = color.rgb * acc;
+    c = base * acc;
   } else {
-    c = color.rgb * (0.18 + 0.82 * max(dot(n, v), 0.0));        // Maya default lighting: light from the camera
+    c = base * (0.18 + 0.82 * max(dot(n, v), 0.0));        // Maya default lighting: light from the camera
   }
   frag = vec4(clamp(c, 0.0, 1.0), color.a);
 }
@@ -105,13 +109,31 @@ class ModelTools:
         return g
 
     def _entry(self, m):
-        key = (m.get("rev", 0), m.get("smooth", 0), len(m["mesh"]["points"]), len(m["mesh"]["faces"]))
+        key = (m.get("rev", 0), m.get("smooth", 0), len(m["mesh"]["points"]), len(m["mesh"]["faces"]),
+               getattr(self.scene(), "mat_rev", 0))
         e = self.gpu.get(m["name"])
         if e is not None and e["key"] == key:
             return e
+        soft = m.get("soft") and not m.get("smooth") and not m.get("nurbs")
+        if soft and e is not None and e.get("topo") is not None and e["key"][1:] == key[1:]:     # sculpting: points only
+            P = np.asarray(m["mesh"]["points"], float).reshape(-1, 3)
+            data = np.ascontiguousarray(np.hstack([P, e["topo"].normals(P), np.zeros((len(P), 2))]), np.float32)
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, e["vbo"])
+            gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, data.nbytes, data)
+            e["key"] = key
+            return e
         if e is not None:
             gl.glDeleteVertexArrays(1, [e["vao"]]); gl.glDeleteBuffers(2, [e["vbo"], e["ebo"]])
-        if m.get("nurbs"):
+        topo = None
+        if soft:                                   # a character's copy: soft edges everywhere, shared vertices
+            from ..core.sculpt import MeshTopo
+            P = np.asarray(m["mesh"]["points"], float).reshape(-1, 3)
+            tri = [(fi, f[0], f[k], f[k + 1]) for fi, f in enumerate(m["mesh"]["faces"]) for k in range(1, len(f) - 1)]
+            tri = np.asarray(tri, np.int64).reshape(-1, 4)
+            O, T, UV = tri[:, 0], tri[:, 1:].astype(np.uint32), None
+            topo = MeshTopo(T, len(P))
+            N = topo.normals(P)
+        elif m.get("nurbs"):
             g = self.nurbs_geo(m)
             if "curve" in g:
                 P, N, T = np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3), np.int64)
@@ -120,19 +142,49 @@ class ModelTools:
         else:
             mesh = self.mesh(m)
             P, N, T, O = mesh.triangles()
-        data = np.ascontiguousarray(np.hstack([P, N]), np.float32)
+            UV = mesh.corner_uvs()
+        if m.get("nurbs") or UV is None or len(UV) != len(P):
+            UV = np.zeros((len(P), 2), np.float32)
+        groups = None
+        sc = self.scene()
+        if getattr(sc, "mat_assign", None) and not m.get("nurbs") and len(T):
+            from ..core import materials as mt         # Hypershade: triangles grouped by their face's material
+            whole, faces = mt.assigned(sc, ["model", m["name"]])
+            if whole or faces:
+                # UDIM: a triangle's tile from its UV centre (each tile its own texture file)
+                c = UV[T.astype(np.int64)].mean(1)
+                tiles = 1001 + np.clip(np.floor(c[:, 0]), 0, 9).astype(int) + 10 * np.maximum(np.floor(c[:, 1]), 0).astype(int)
+                names = ["%s\x00%04d" % (faces.get(int(f), whole) or "", t) for f, t in zip(O, tiles)]
+                order = np.argsort(np.array(names, dtype=object).astype(str), kind="stable")
+                T = T[order]
+                names = [names[i] for i in order]
+                groups = []
+                a = 0
+                for i in range(1, len(names) + 1):
+                    if i == len(names) or names[i] != names[a]:
+                        nm, tl = names[a].split("\x00")
+                        groups.append((a * 3, (i - a) * 3, nm, int(tl)))
+                        a = i
+        data = np.ascontiguousarray(np.hstack([P, N, UV]), np.float32)
         idx = np.ascontiguousarray(T.reshape(-1), np.uint32)
         vao = gl.glGenVertexArrays(1); vbo = gl.glGenBuffers(1); ebo = gl.glGenBuffers(1)
         gl.glBindVertexArray(vao)
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
         gl.glBufferData(gl.GL_ARRAY_BUFFER, data.nbytes, data, gl.GL_STATIC_DRAW)
-        gl.glEnableVertexAttribArray(0); gl.glVertexAttribPointer(0, 3, gl.GL_FLOAT, False, 24, ctypes.c_void_p(0))
-        gl.glEnableVertexAttribArray(1); gl.glVertexAttribPointer(1, 3, gl.GL_FLOAT, False, 24, ctypes.c_void_p(12))
+        gl.glEnableVertexAttribArray(0); gl.glVertexAttribPointer(0, 3, gl.GL_FLOAT, False, 32, ctypes.c_void_p(0))
+        gl.glEnableVertexAttribArray(1); gl.glVertexAttribPointer(1, 3, gl.GL_FLOAT, False, 32, ctypes.c_void_p(12))
+        gl.glEnableVertexAttribArray(2); gl.glVertexAttribPointer(2, 2, gl.GL_FLOAT, False, 32, ctypes.c_void_p(24))
         gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, ebo)
         gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, idx.nbytes, idx, gl.GL_STATIC_DRAW)
         gl.glBindVertexArray(0)
-        e = self.gpu[m["name"]] = {"key": key, "vao": vao, "vbo": vbo, "ebo": ebo, "count": int(idx.size)}
+        e = self.gpu[m["name"]] = {"key": key, "vao": vao, "vbo": vbo, "ebo": ebo, "count": int(idx.size), "groups": groups,
+                                   "topo": topo}
         return e
+
+    def _tex_dirs(self):
+        import os
+        p = getattr(self.scene(), "path", None)
+        return (os.path.dirname(p),) if p else ()
 
     # ------------------------------------------------------------------ draw
     def draw(self, vp_mat):
@@ -156,17 +208,59 @@ class ModelTools:
         app = self.vp.app
         sel_models = self.selected_models()
         comp = getattr(app, "model_comp", None)
+        mr = s.model_rig()
+        hidden = (getattr(mr, "hidden_nodes", None) or ()) if mr is not None else ()
         for m in s.models:
+            if m["name"] in hidden or (mr is not None and not mr.visible):
+                continue                                     # outliner eye / isolate select
             e = self._entry(m)
             M = self.world(m["name"])
             gl.glUniformMatrix4fv(u("model"), 1, False, np.ascontiguousarray(M, np.float32))
             gl.glBindVertexArray(e["vao"])
             gl.glUniform1i(u("flat_"), 0)
+            gl.glUniform1i(u("useTex"), 0)
+            gl.glUniform1i(u("tex"), 0)
             c = m.get("color", [0.62, 0.62, 0.62])
             gl.glUniform4f(u("color"), c[0], c[1], c[2], 1.0)
-            if e["count"]:
+            wire = getattr(self.vp, "wire", False)
+            if wire and not m.get("nurbs") and m["name"] not in sel_models and not (
+                    comp is not None and comp.get("name") == m["name"] and app.model_mode != "object"):
+                gl.glBindVertexArray(0)                 # wireframe: the polygons' edges (no triangle diagonals)
+                gl.glUseProgram(self.vp.line_prog)
+                mesh = self.mesh(m)
+                W = (np.c_[mesh.points, np.ones(len(mesh.points))] @ M)[:, :3]
+                ed = e.get("edges")
+                if ed is None:
+                    ed = e["edges"] = np.asarray(list(mesh.edges()) or np.zeros((0, 2)), np.int64).reshape(-1, 2)
+                if len(ed):
+                    self.vp._draw_dyn(W[ed.reshape(-1)], gl.GL_LINES, (c[0], c[1], c[2], 1.0))
+                gl.glUseProgram(p)
+                continue
+            if wire and not m.get("nurbs"):
+                gl.glBindVertexArray(0)                 # selected: its green wire is drawn below
+            elif e["count"]:
                 gl.glEnable(gl.GL_POLYGON_OFFSET_FILL); gl.glPolygonOffset(1.0, 1.0)
-                gl.glDrawElements(gl.GL_TRIANGLES, e["count"], gl.GL_UNSIGNED_INT, None)
+                if e.get("groups"):                      # Hypershade materials (per object / per face)
+                    from ..core import materials as mt
+                    for first, cnt, mname, tile in e["groups"]:
+                        mm = mt.get(s, mname) if mname else None
+                        mv = mt.look(s, mm) if mm is not None else None
+                        cc = mv["color"] if mv is not None else c
+                        tid = 0
+                        if mv is not None and mv.get("texture") and getattr(self.vp, "show_textures", True) \
+                                and m["mesh"].get("fuv"):
+                            tid = self.vp.textures.for_material(mv, tile, self._tex_dirs())
+                        if tid:                                  # textured: the map replaces the colour
+                            k = float(mv.get("weight", 1.0) or 1.0)
+                            cc = [min(1.0, k)] * 3
+                            gl.glActiveTexture(gl.GL_TEXTURE0); gl.glBindTexture(gl.GL_TEXTURE_2D, tid)
+                        gl.glUniform1i(u("useTex"), 1 if tid else 0)
+                        gl.glUniform4f(u("color"), cc[0], cc[1], cc[2], 1.0)
+                        gl.glDrawElements(gl.GL_TRIANGLES, cnt, gl.GL_UNSIGNED_INT, ctypes.c_void_p(first * 4))
+                    gl.glUniform1i(u("useTex"), 0)
+                    gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+                else:
+                    gl.glDrawElements(gl.GL_TRIANGLES, e["count"], gl.GL_UNSIGNED_INT, None)
                 gl.glDisable(gl.GL_POLYGON_OFFSET_FILL)
             gl.glBindVertexArray(0)
             editing = comp is not None and comp.get("name") == m["name"] and app.model_mode != "object"

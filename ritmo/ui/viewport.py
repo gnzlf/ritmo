@@ -23,7 +23,8 @@ from PySide6 import QtCore, QtGui
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from ..core import mathutil as mu
-from . import theme
+from . import prefs, theme
+from ..core.timewarp import scene_time
 from .render import Lighting
 from .textures import TextureCache, build_render_mesh
 
@@ -325,8 +326,8 @@ class Viewport(QOpenGLWidget):
         self.crowd = CrowdRenderer(self)   # crowd agents (GPU instancing)
         self._crowd_drag = None
         self.cull_stats = (0, 0)       # (drawn, visible) objects in the last camera pass
-        self.set_dressing = False     # sets are locked unless set dressing is on
-        self.set_sel = None           # (set index, object path) selected in set dressing
+        self.set_dressing = False     # set objects are always selectable, but only move with set dressing on
+        self.set_sel = None           # (set index, object or group path; "" = the whole set) selected
         self.set_pick = []            # pid - SET_PID -> (set index, path)
         self._bounds = (None, None)
         self._pal_key = None
@@ -363,7 +364,7 @@ class Viewport(QOpenGLWidget):
     def initializeGL(self):
         # Qt gives a pane a new GL context when it moves to another place of a panel layout: everything made in
         # the old context is gone (ids would collide with new ones), so forget it without deleting
-        for k in ("_ulocs", "cb_vao", "cb_vbo", "_dof", "_dof_prog", "_pal_layout", "_cb_ranges", "_cb_src"):
+        for k in ("_ulocs", "cb_vao", "cb_vbo", "_dof", "_pal_layout", "_cb_ranges", "_cb_src"):
             self.__dict__.pop(k, None)
         self._cb_data_key = None
         self._pal_key = None
@@ -481,15 +482,16 @@ class Viewport(QOpenGLWidget):
         self._upload(vao, vbo, data, [(0, 3), (1, 3)])
         return vao, len(data)
 
-    def rebuild(self, _all=True):
+    def rebuild(self, _all=True, sets=True):
+        """sets=False: only the rigs changed (nodes added by a tool...), the sets already uploaded stay."""
         self._vis_key = None
         self._pal_key = None
         self._bounds = (None, None)
-        self._rebuild()
+        self._rebuild(sets)
         if _all:                                     # the other panes show the same scene
             for v in getattr(self.app, "all_viewports", ()):
                 if v is not self:
-                    v.rebuild(_all=False)
+                    v.rebuild(_all=False, sets=sets)
             if self.ready:
                 self.makeCurrent()
 
@@ -498,18 +500,42 @@ class Viewport(QOpenGLWidget):
         QOpenGLWidget.update(self)
 
     def update(self, *a):
-        """Repaint this pane and every other visible pane (they show the same scene)."""
-        QOpenGLWidget.update(self, *a)
+        """Repaint this pane and every other visible pane (they show the same scene). While a control is being
+        dragged only the pane under the mouse repaints (Maya: Update View Active); the others when it ends, so a
+        four-view layout does not make the drag lag."""
+        views = [v for v in getattr(self.app, "all_viewports", ()) if v.isVisible()]
+        active = next((v for v in views if v.drag is not None), None)
+        if active is None and views and any(getattr(getattr(self.app, w, None), "drag", None) for w in ("channelbox",)) \
+                or active is None and getattr(getattr(getattr(self.app, "graph", None), "canvas", None), "drag", None):
+            active = self.app.viewport if self.app.viewport in views else views[0]   # Channel Box / Graph Editor drag
+        if active is None:
+            for v in views:
+                v._stale = False
+            QOpenGLWidget.update(self, *a)
+            for v in views:
+                if v is not self:
+                    QOpenGLWidget.update(v)
+            return
+        QOpenGLWidget.update(active)          # Maya's default "Update View: Active": the rest when the drag ends
+        for v in views:
+            if v is not active:
+                v._stale = True
+
+    def _refresh_stale(self):
         for v in getattr(self.app, "all_viewports", ()):
-            if v is not self and v.isVisible():
+            if getattr(v, "_stale", False):
+                v._stale = False
                 QOpenGLWidget.update(v)
 
-    def _rebuild(self):
+    def _rebuild(self, sets=True):
         """(Re)upload static geometry for all rigs."""
         if not self.ready:
             return
         self.makeCurrent()
+        kept = [] if sets else [m for m in self.mesh_gpu if m.get("static")]
         for m in self.mesh_gpu:
+            if kept and m.get("static"):
+                continue
             gl.glDeleteVertexArrays(1, [m["vao"]])
             gl.glDeleteBuffers(2, [m["vbo"], m["ebo"]])
             if m.get("dvbo"):
@@ -626,8 +652,11 @@ class Viewport(QOpenGLWidget):
                         curve_data.append([p[0], p[1], p[2]] + list(col))
                     self.curve_draws.append((ri, n, first, len(pts), col))
         # referenced sets (FBX / Alembic / USD): static textured meshes
-        self.set_pick = []
-        for si, st in enumerate(self.app.scene.sets):
+        if kept:
+            self.mesh_gpu += kept
+        else:
+            self.set_pick = []
+        for si, st in enumerate(() if kept else self.app.scene.sets):
             try:
                 meshes = self._load_set(st["path"])
             except Exception as e:
@@ -688,7 +717,7 @@ class Viewport(QOpenGLWidget):
         if mv:
             tr = mv["tracks"].get(name)
             if tr:
-                i = int(round(self.app.scene.frame)) - int(mv["start"])
+                i = int(round(inst.wt(self.app.scene.frame))) - int(mv["start"])
                 return bool(tr[min(max(i, 0), len(tr) - 1)])
         if m.get("layer_hidden"):
             return False
@@ -710,7 +739,7 @@ class Viewport(QOpenGLWidget):
         vis = g.get("vis")
         if vis is not None:
             ts, vv = vis
-            t = float(self.app.scene.frame) / float(self.app.scene.fps or 24.0)
+            t = float(scene_time(self.app.scene, self.app.scene.frame)) / float(self.app.scene.fps or 24.0)
             i = int(np.clip(np.searchsorted(ts, t + 1e-6) - 1, 0, len(ts) - 1))
             return bool(vv[i])
         return True
@@ -720,9 +749,11 @@ class Viewport(QOpenGLWidget):
         sets = self.app.scene.sets
         if g["set"] >= len(sets):
             return _IDENT
-        ov = sets[g["set"]].get("overrides", {}).get(g["path"])
+        st = sets[g["set"]]
+        ov = st.get("overrides", {}).get(g["path"])
         anim = g.get("anim")
-        if not ov and anim is None:
+        place = st.get("matrix")              # a GPU cache / USD stage: where its node is in the Maya shot
+        if not ov and anim is None and place is None:
             return _IDENT
         M = np.identity(4)
         if ov:
@@ -731,10 +762,12 @@ class Viewport(QOpenGLWidget):
         if anim is not None:          # animated prop (Alembic): override first, then the baked motion
             ts, D = anim
             sc = self.app.scene
-            t = float(sc.frame) / float(sc.fps or 24.0)
+            t = float(scene_time(sc, sc.frame)) / float(sc.fps or 24.0)
             i = int(np.clip(np.searchsorted(ts, t), 1, len(ts) - 1))
             f = float(np.clip((t - ts[i - 1]) / max(ts[i] - ts[i - 1], 1e-12), 0.0, 1.0))
             M = M @ (D[i - 1] * (1.0 - f) + D[i] * f)
+        if place is not None:
+            M = M @ np.asarray(place, float).reshape(4, 4)
         return M
 
     def _set_mesh(self, si, path):
@@ -742,6 +775,12 @@ class Viewport(QOpenGLWidget):
             if g.get("static") and g["set"] == si and g["path"] == path:
                 return g
         return None
+
+    def _set_meshes(self, si, path):
+        """The meshes of a set object, of a group of it, or of the whole set (path "")."""
+        pre = path.rstrip("/") + "/"
+        return [g for g in self.mesh_gpu if g.get("static") and g["set"] == si
+                and (not path or g["path"] == path or g["path"].startswith(pre))]
 
     def _load_set(self, path):
         cache = _SET_CACHE                       # shared by every pane: a set file is read once
@@ -773,6 +812,7 @@ class Viewport(QOpenGLWidget):
         pos = np.ascontiguousarray(P[remap], np.float32); nrm = np.ascontiguousarray(N[remap], np.float32)
         from ..io.sets import mesh_pivot
         hit = m["_render"] = {"pos": pos, "nrm": nrm, "ruv": np.asarray(ruv, np.float32), "idx": idx, "groups": groups,
+                              "remap": remap, "src_tris": tris, "tri_face": m.get("tri_face"),
                               "bbox": _box_corners(P.min(0), P.max(0)), "pivot": mesh_pivot(P)}
         return hit
 
@@ -804,6 +844,7 @@ class Viewport(QOpenGLWidget):
         gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, idx.nbytes, idx, gl.GL_STATIC_DRAW)
         gl.glBindVertexArray(0)
         self.mesh_gpu.append({"vao": vao, "vbo": vbo, "ebo": ebo, "dvbo": dvbo, "count": idx.size, "ri": -1, "mi": mi,
+                              "wire_src": (pr["src_tris"], pr["tri_face"], pr["remap"]),
                               "set": si, "static": True, "bbox": pr["bbox"], "color": [0.7, 0.7, 0.7], "groups": groups, "materials": mats,
                               "base_dirs": [base_dir] + ([os.path.dirname(self.app.scene.sets[si]["source"])]
                                                          if si < len(self.app.scene.sets) and self.app.scene.sets[si].get("source") else []),
@@ -870,6 +911,7 @@ class Viewport(QOpenGLWidget):
         never move keep a constant identity row, so a frame only rewrites what changes."""
         sets = self.app.scene.sets
         key = (id(self.mesh_gpu), len(self.mesh_gpu), tuple(len(st.get("overrides", {})) for st in sets),
+               tuple(st.get("matrix") is not None for st in sets),
                tuple(len(snaps[g["ri"]]["mesh"][g["mi"]]) if not g.get("static") and not g.get("dynamic") else 0
                      for g in self.mesh_gpu if not g.get("static")))
         lay = getattr(self, "_pal_layout", None)
@@ -881,7 +923,7 @@ class Viewport(QOpenGLWidget):
             if g.get("static"):
                 bases[(g["ri"], g["mi"], g.get("set"))] = base
                 ov = sets[g["set"]].get("overrides", {}).get(g["path"]) if g["set"] < len(sets) else None
-                if ov or g.get("anim") is not None:
+                if ov or g.get("anim") is not None or (g["set"] < len(sets) and sets[g["set"]].get("matrix") is not None):
                     var_static.append((base, g))
                 rows.append(_IDENT_ROW)
                 base += 1
@@ -1074,17 +1116,59 @@ class Viewport(QOpenGLWidget):
             _rUniform1i(l_base, bases[(g["ri"], g["mi"], g.get("set"))])
             _rBindVertexArray(g["vao"])
             if mode == 5:
-                _rUniform1f(l_mid, 0.0 if g.get("static") else float(k + 1))
+                _rUniform1f(l_mid, float(k + 1))
+            if self.wire and mode == 0 and color is None:      # wireframe: the polygons' edges, no diagonals
+                ne = self._wire_ebo(g)
+                if ne:
+                    if cur[0] != 0:
+                        _rUniform1i(l_tex, 0)
+                    cur = (0, cur[1], cur[2], 0, 0, None, None, None)
+                    c = g["color"]
+                    _rUniform4f(l_col, c[0], c[1], c[2], alpha)
+                    gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, g["wire_ebo"])
+                    _rDrawElements(gl.GL_LINES, ne, UINT, None)
+                    gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, g["ebo"])
+                    continue
             if g.get("groups") and color is None and mode == 0:
                 cur = self._draw_groups(p, g, self._group_states(g), cur, alpha)
                 continue
             c = color or g["color"]
+            if color is None and mode == 0 and self.app.scene.mat_assign:
+                ov = g.get("_ovc")
+                if ov is None or ov[0] != self.app.scene.mat_rev:
+                    av = self._assigned_view(g)
+                    ov = g["_ovc"] = (self.app.scene.mat_rev, av["color"] if av else None)
+                c = ov[1] or c
             if cur[0] != 0:
                 _rUniform1i(l_tex, 0)
             cur = (0, cur[1], cur[2], 0, 0, None, None, None)
             _rUniform4f(l_col, c[0], c[1], c[2], alpha)
             _rDrawElements(TRI, g["count"], UINT, None)
         _rBindVertexArray(0)
+
+    def _wire_ebo(self, g):
+        """Line index buffer of a mesh's polygon edges, built the first time the wireframe shows it."""
+        if "wire_n" in g:
+            return g["wire_n"]
+        from .wireedges import render_edges
+        try:
+            if g.get("static"):
+                tris, tf, remap = g.get("wire_src") or (None, None, None)
+            else:
+                m = self.app.scene.rigs[g["ri"]].rig.meshes[g["mi"]]
+                tris, tf, remap = m["tris"], m.get("tri_face"), g.get("remap")
+            if tris is None:
+                g["wire_n"] = 0
+                return 0
+            E = np.ascontiguousarray(render_edges(tris, tf, remap).reshape(-1), np.uint32)
+        except Exception:
+            g["wire_n"] = 0
+            return 0
+        ebo = gl.glGenBuffers(1)
+        gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, ebo)
+        gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, E.nbytes, E, gl.GL_STATIC_DRAW)
+        g["wire_ebo"], g["wire_n"] = ebo, int(E.size)
+        return g["wire_n"]
 
     # ------------------------------------------------------------------ scene lights
     def _scene_lights(self):
@@ -1130,18 +1214,49 @@ class Viewport(QOpenGLWidget):
     def _cull(self, vis, snaps, vp, count=False):
         """vis with the objects outside the view frustum of vp turned off. Set objects test their box (moved by
         their override / Alembic motion), deformed meshes the box of the frame's points (kept with the cached
-        frame). Objects without a box (GPU-skinned v1 meshes) are always drawn."""
+        frame). Objects without a box (GPU-skinned v1 meshes) are always drawn.
+        The result is kept for the frame: the lit pass, the depth / normal passes and picking share the camera."""
+        scene = self.app.scene
+        mkey = (id(snaps), id(vis), np.asarray(vp, np.float32).tobytes(), scene.frame, len(scene.pending),
+                id(self.mesh_gpu), len(self.mesh_gpu))
+        memo = getattr(self, "_cull_memo", None)
+        if memo is not None and memo[0] == mkey and memo[1][0] is snaps and not (self.drag and "set" in self.drag):
+            return memo[1][1]
+        res = self._cull_now(vis, snaps, vp, count)
+        self._cull_memo = (mkey, (snaps, res))
+        return res
+
+    def _static_boxes(self):
+        """World boxes of the set objects {k: (8, 4)}: they only move with their overrides / Alembic motion, so
+        they are kept while a control is dragged and otherwise refreshed at most every half second."""
+        sc = self.app.scene
+        anim = any(g.get("anim") is not None for g in self.mesh_gpu if g.get("static"))
+        key = (id(self.mesh_gpu), len(self.mesh_gpu), sc.frame if anim else None)
+        memo = getattr(self, "_sbox_memo", None)
+        now = time.perf_counter()
+        if memo is not None and memo[0] == key and (self.drag is not None and "set" not in self.drag
+                                                    or now - memo[1] < 0.5):
+            return memo[2]
+        out = {}
+        for k, g in enumerate(self.mesh_gpu):
+            if g.get("static") and g.get("bbox") is not None:
+                M = self.set_matrix(g)
+                out[k] = g["bbox"] if M is _IDENT else g["bbox"] @ M
+        self._sbox_memo = (key, now, out)
+        return out
+
+    def _cull_now(self, vis, snaps, vp, count=False):
         ks, boxes = [], []
         live = {ri for ri, _c in self.app.scene.pending}   # the character being edited: always drawn
+        sboxes = self._static_boxes()
         for k, g in enumerate(self.mesh_gpu):
             if not vis[k]:
                 continue
             if g.get("static"):
-                bb = g.get("bbox")
+                bb = sboxes.get(k)
                 if bb is None:
                     continue
-                M = self.set_matrix(g)
-                boxes.append(bb if M is _IDENT else bb @ M)
+                boxes.append(bb)
                 ks.append(k)
             elif g.get("dynamic") and g["ri"] not in live and g["ri"] < len(snaps) and snaps[g["ri"]] is not None:
                 sn = snaps[g["ri"]]
@@ -1170,21 +1285,55 @@ class Viewport(QOpenGLWidget):
             self.cull_stats = (sum(1 for v in vis if v), sum(1 for v in vis if v) + int(out.sum()))
         return vis
 
+    def mat_target(self, g):
+        """Hypershade target of a GPU mesh: ["set", namespace, path] or ["rig", namespace, mesh name]."""
+        sc = self.app.scene
+        if g.get("static"):
+            st = sc.sets[g["set"]] if 0 <= g.get("set", -1) < len(sc.sets) else None
+            return ["set", st.get("name", ""), g.get("path")] if st is not None else None
+        if 0 <= g.get("ri", -1) < len(sc.rigs):
+            inst = sc.rigs[g["ri"]]
+            ms = inst.rig.meshes
+            return ["rig", inst.namespace, ms[g["mi"]].get("name")] if g["mi"] < len(ms) else None
+        return None
+
+    def _assigned_view(self, g):
+        """The material assigned to the whole mesh in the Hypershade (its viewport look), or None."""
+        sc = self.app.scene
+        if not getattr(sc, "mat_assign", None):
+            return None
+        from ..core import materials as mt
+        t = self.mat_target(g)
+        whole = mt.assigned(sc, t)[0] if t else None
+        m = mt.get(sc, whole) if whole else None
+        return mt.look(sc, m, g.get("base_dirs") or ()) if m is not None else None
+
     def _group_states(self, g):
-        """Draw list built once per mesh: (first, count, uniform state) per material group."""
+        """Draw list built once per mesh: (first, count, uniform state) per material group (the Hypershade's
+        assignments and edits included)."""
+        from ..core import materials as mt
+        sc = self.app.scene
+        dk = (self.show_textures, getattr(sc, "mat_rev", 0))
         dl = g.get("_dl")
-        if dl is None or dl[0] != self.show_textures:
+        if dl is None or dl[0] != dk:
             items = []
-            for grp in g["groups"]:
+            over = self._assigned_view(g)
+            groups = g["groups"]
+            ns = (self.mat_target(g) or (None, None))[1]
+            if over is not None and groups:              # one material on the whole mesh
+                tile = groups[0][3]
+                groups = [(0, g["count"], -1, tile)]
+            for grp in groups:
                 first, count, mat, tile = grp[:4]
                 md, dirs = (g["materials"][mat] if 0 <= mat < len(g["materials"]) else {}), g["base_dirs"]
+                md = over if over is not None else mt.resolve(sc, md, ns, dirs or ())
                 c = md.get("color") or g["color"]
                 tid = self.textures.for_material(md, tile, dirs) if self.show_textures else 0
                 # Maya VP2 shades physically based materials (standardSurface) much darker than lambert/blinn
                 pbr = bool(md.get("pbr"))
                 items.append((ctypes.c_void_p(first * 4), count, (1 if tid else 0, float(md.get("weight", 1.0) or 1.0), pbr, tid,
                                              tile if tid else 0, c[0], c[1], c[2])))
-            dl = g["_dl"] = (self.show_textures, items)
+            dl = g["_dl"] = (dk, items)
         return dl[1]
 
     def _draw_groups(self, p, g, items, cur, alpha):
@@ -1214,6 +1363,16 @@ class Viewport(QOpenGLWidget):
         return cur
 
     def paintGL(self):
+        c = self.scene_cam
+        if c is not None and getattr(c, "native", False) and not c.alive():      # deleted, or undone
+            self.scene_cam = None
+        try:
+            self._paint()
+        finally:
+            if self.scene_cam is not None and getattr(self.scene_cam, "native", False):
+                self.scene_cam.sync(None)
+
+    def _paint(self):
         t0 = time.perf_counter()
         if getattr(self.app, "_loading", False):       # the scene is being read in the background
             gl.glClearColor(*self.bg_color, 1.0)
@@ -1226,8 +1385,10 @@ class Viewport(QOpenGLWidget):
         gl.glDisable(gl.GL_BLEND); gl.glDisable(gl.GL_CULL_FACE); gl.glDisable(gl.GL_SCISSOR_TEST)
         gl.glDisable(gl.GL_STENCIL_TEST); gl.glEnable(gl.GL_MULTISAMPLE)
         scene = self.app.scene
-        vp = self.view_proj()
         snaps = scene.snapshot(scene.frame, live=self.drag is not None) if scene.rigs else []
+        if self.scene_cam is not None and getattr(self.scene_cam, "native", False):
+            self.scene_cam.sync(snaps)
+        vp = self.view_proj()
         if self.stroke is not None:
             snaps = self._stroke_snaps(snaps)
         self.snaps = snaps
@@ -1235,7 +1396,6 @@ class Viewport(QOpenGLWidget):
         target = dof if dof else self.defaultFramebufferObject()
         if dof:
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, dof)
-            gl.glDisable(gl.GL_MULTISAMPLE)
         L = self.lighting if (self.lit and self.show_mesh and snaps and self.mesh_gpu and not self.silhouette) else None
         center = radius = None
         if L is not None:
@@ -1279,6 +1439,7 @@ class Viewport(QOpenGLWidget):
         raw = max(rad / 4.0, 1e-3)
         mag = 10 ** math.floor(math.log10(raw))
         cell = next(m * mag for m in (1, 2, 5, 10) if raw <= m * mag)
+        self._grid_cell = cell                                 # X snaps to it (move tool, curve tools)
         self._set_mat(self.line_prog, "model", np.identity(4))
         if getattr(self, "show_grid", True) and not self.silhouette:
             g = self._grid_lines.copy()
@@ -1290,11 +1451,7 @@ class Viewport(QOpenGLWidget):
                 g[:, [0, 1]] = g[:, [1, 0]]
             self._draw_dyn(g, gl.GL_LINES, (1, 1, 1, 1), vertex_color=True)
         if self.show_mesh and getattr(self.app.scene, "models", None):
-            if self.wire:
-                gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
-            self.model_tools.draw(vp)                   # polygon / NURBS models made in toolanim
-            if self.wire:
-                gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
+            self.model_tools.draw(vp)                   # polygon / NURBS models made in toolanim (wire: their edges)
         if self.tool in ("cvcurve", "epcurve"):
             from . import curvetool
             gl.glUseProgram(self.line_prog)
@@ -1316,6 +1473,12 @@ class Viewport(QOpenGLWidget):
                 self._draw_ghosts(vp)
             if self.show_mesh:
                 self._draw_selected_geometry(vp)
+                from ..mayacompat import graphwrap
+                if graphwrap.COLORS or getattr(self.app, "rig_vtx", False):
+                    from . import rigverts
+                    gl.glUseProgram(self.line_prog)
+                    self._set_mat(self.line_prog, "viewProj", vp)
+                    rigverts.draw(self)
             if self.tool == "skinpaint" and self.show_mesh:
                 from . import skinpaint
                 gl.glUseProgram(self.line_prog)
@@ -1333,7 +1496,7 @@ class Viewport(QOpenGLWidget):
             self._set_mat(self.line_prog, "viewProj", vp)
             if self.show_joints:
                 self._draw_joints(snaps)
-            if self.show_curves:
+            if self.show_curves and not (self._geo_on() and prefs.get("geo/hideControls")):
                 self._draw_curves(snaps)
             if self.show_trails:
                 self._draw_trails()
@@ -1344,8 +1507,14 @@ class Viewport(QOpenGLWidget):
     def _scene_bounds(self, snaps):
         # grid size / shadow frustum: the scene extent, refreshed at most once a second (scrubbing and
         # dragging must not scan every mesh on every frame)
-        key = (len(snaps), tuple(r.visible for r in self.app.scene.rigs))
         now = time.perf_counter()
+        if self._bounds[1] is not None and now - getattr(self, "_bounds_t", 0.0) < 1.0 \
+                and getattr(self, "_bounds_n", None) == (len(snaps), id(self.mesh_gpu)):
+            return self._bounds[1]                              # (the key below costs a few ms with big sets)
+        self._bounds_n = (len(snaps), id(self.mesh_gpu))
+        key = (len(snaps), tuple(r.visible for r in self.app.scene.rigs), id(self.mesh_gpu), len(self.mesh_gpu or ()),
+               tuple((st.get("visible", True), repr(st.get("matrix"))) for st in self.app.scene.sets),
+               len(getattr(self.app.scene, "models", None) or ()))
         if self._bounds[1] is not None and self._bounds[0] == key and now - getattr(self, "_bounds_t", 0.0) < 1.0:
             return self._bounds[1]
         self._bounds_t = now
@@ -1358,6 +1527,24 @@ class Viewport(QOpenGLWidget):
                 if pts is None or len(pts) == 0 or pts.ndim != 2:
                     continue
                 lo = np.minimum(lo, pts.min(0)); hi = np.maximum(hi, pts.max(0))
+        sets = self.app.scene.sets                              # sets / props / caches, where they are drawn
+        for g in self.mesh_gpu or []:
+            if not g.get("static") or g.get("bbox") is None or g.get("set", -1) >= len(sets) \
+                    or not sets[g["set"]].get("visible", True):
+                continue
+            B = np.asarray(g["bbox"], float)
+            B = B.reshape(8, -1)[:, :3] if B.size in (24, 32) else B.reshape(-1, 3)
+            B = (np.c_[B, np.ones(len(B))] @ self.set_matrix(g))[:, :3]
+            lo = np.minimum(lo, B.min(0)); hi = np.maximum(hi, B.max(0))
+        mt = getattr(self, "model_tools", None)                 # objects made in toolanim
+        for m in getattr(self.app.scene, "models", None) or []:
+            try:
+                P = np.asarray(m["mesh"]["points"], float)
+                if len(P) and mt is not None:
+                    W = (np.c_[P, np.ones(len(P))] @ mt.world(m["name"]))[:, :3]
+                    lo = np.minimum(lo, W.min(0)); hi = np.maximum(hi, W.max(0))
+            except Exception:
+                pass
         if not np.all(np.isfinite(lo)):
             lo, hi = np.array([-10.0, 0, -10]), np.array([10.0, 20, 10])
         center = (lo + hi) * 0.5
@@ -1438,8 +1625,14 @@ class Viewport(QOpenGLWidget):
             self._cb_src[ri] = ctrl
             changed.append(ri)
         sel = self.app.selection
-        vis = tuple(r.visible for r in self.app.scene.rigs)
+        scene_rigs = self.app.scene.rigs
+        vis = tuple(r.visible for r in scene_rigs)
         cvis = self._curve_visibility(snaps)
+        if self.scene_cam is not None and getattr(self.scene_cam, "native", False):     # not its own icon
+            cvis = np.array(cvis, bool)
+            for k, d in enumerate(self.curve_draws):
+                if d[1].name == self.scene_cam.name and getattr(scene_rigs[d[0]].rig, "is_cam_rig", False):
+                    cvis[k] = False
         key = (tuple(sel), vis, hash(cvis.tobytes()))
         if not hasattr(self, "cb_vao"):
             self.cb_vao = gl.glGenVertexArrays(1)
@@ -1701,7 +1894,7 @@ class Viewport(QOpenGLWidget):
             P = (np.c_[np.asarray(m["mesh"]["points"], float)[vs], np.ones(len(vs))] @ M)[:, :3]
             c = P.mean(0)
             return c, np.identity(3), np.linalg.norm(self.cam.eye() - c) * 0.12 * self.manip_scale
-        if self.set_sel is not None and not self.app.selection:
+        if self.set_sel is not None and not self.app.selection and self.set_dressing:
             g = self._set_mesh(*self.set_sel)
             if g is None:
                 return None
@@ -1712,6 +1905,8 @@ class Viewport(QOpenGLWidget):
         if not self.app.selection:
             return None
         ri, name = self.app.selection[-1]
+        if self.app._attrs_only(ri, name):                 # a mesh with sliders: nothing to move
+            return None
         snaps = snaps or self.snaps
         if not snaps:
             return None
@@ -1719,6 +1914,10 @@ class Viewport(QOpenGLWidget):
         if m is None:
             return None
         c = m[3, :3].copy()
+        c = self._rot_pivot_world(ri, name, m)
+        cp = getattr(self, "custom_pivots", {}).get((ri, name))
+        if cp is not None:                                   # D on a control: Maya's custom pivot
+            c = (np.r_[cp, 1.0] @ m)[:3]
         if self.space == "gimbal" and self.tool == "rotate":
             axes = self.gimbal_axes(ri, name)
         elif self.space in ("local", "gimbal") or self.tool == "scale":     # scale is always in object space
@@ -1727,6 +1926,21 @@ class Viewport(QOpenGLWidget):
             axes = np.identity(3)
         size = np.linalg.norm(self.cam.eye() - c) * 0.12 * self.manip_scale
         return c, axes, size
+
+    def _rot_pivot_world(self, ri, name, m):
+        """World position of a node's rotate pivot (Maya: the manipulator sits on it)."""
+        node_ = self.app.scene.rigs[ri].rig.nodes.get(name) if ri < len(self.app.scene.rigs) else None
+        rp = getattr(node_, "values", {}).get("rotatePivot") if node_ is not None else None
+        if rp is not None and any(abs(float(x)) > 1e-9 for x in rp):
+            return (np.r_[np.asarray(rp, float), 1.0] @ m)[:3]
+        return np.asarray(m)[3, :3].copy()
+
+    def reset_custom_pivot(self):
+        """Maya: Reset the custom pivot of the selected controls (the manipulator goes back to their pivot)."""
+        cps = getattr(self, "custom_pivots", {})
+        for key in list(self.app.selection) or list(cps):
+            cps.pop(tuple(key), None)
+        self.update()
 
     def gimbal_axes(self, ri, name):
         """Maya gimbal: the true Euler axes of the control. For rotate order abc (R = Ra Rb Rc, row vectors)
@@ -1995,6 +2209,26 @@ class Viewport(QOpenGLWidget):
         st = d["rot"]
         gf = d["gf"]
         m = np.array([pos.x(), pos.y()])
+        if d["axis"] == 4 and st.get("grab") is not None:
+            c = gf[0]
+            o, r = self._mouse_ray(pos)
+            n = self.cam.eye() - c
+            # the grabbed point moves on a sphere around the joint: where the mouse ray meets it, on the same side
+            r_ = r / max(np.linalg.norm(r), 1e-9)
+            R2 = float(np.dot(st["grab"] - c, st["grab"] - c))
+            tb = float(np.dot(c - o, r_))
+            d2 = float(np.dot(c - o, c - o)) - tb * tb
+            h = math.sqrt(max(R2 - d2, 0.0))
+            q = o + r_ * (tb - h if float(np.dot(st["grab"] - c, n)) >= 0 else tb + h)
+            a, b = st["grab"] - c, q - c
+            a = a / max(np.linalg.norm(a), 1e-9); b = b / max(np.linalg.norm(b), 1e-9)
+            w = np.cross(a, b)
+            s = float(np.linalg.norm(w))
+            if s > 1e-7:
+                st["D"] = mu.axis_angle_mat(w / s, math.atan2(s, float(np.dot(a, b))))[:3, :3]
+            else:
+                st["D"] = np.identity(3)
+            return st["D"], 0.0
         if d["axis"] == 4:
             # trackball: the drag direction on screen turns the control around the perpendicular screen axis
             dm = m - st["last"]
@@ -2023,6 +2257,123 @@ class Viewport(QOpenGLWidget):
         return mu.axis_angle_mat(ax, ang)[:3, :3], ang
 
     # ------------------------------------------------------------------ picking
+    # ------------------------------------------------------------------ animate on the geometry (Rumba, Presto)
+    def _geo_on(self):
+        return bool(getattr(self.app, "geo_anim", False)) and not self.silhouette
+
+    def _geo_map(self):
+        """Pick ids and depth of the meshes as on screen, read once per view and pose (hovering only looks them up)."""
+        key = (id(self.snaps), self.app.scene.frame, len(self.app.scene.pending), self.width(), self.height(),
+               np.asarray(self.view_proj(), np.float32).tobytes(), id(self.mesh_gpu))
+        memo = getattr(self, "_geo_memo", None)
+        if memo is not None and memo[0] == key:
+            return memo[1]
+        d = self.mesh_depth()                          # fills the pick buffer too
+        if d is None:
+            return None
+        self.makeCurrent()
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.pick_fbo[0])
+        w, h = self.pick_fbo[1]
+        px = np.frombuffer(gl.glReadPixels(0, 0, w, h, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE), np.uint8).reshape(h, w, 4)[::-1]
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
+        self.doneCurrent()
+        self._geo_memo = (key, (px, d))
+        return self._geo_memo[1]
+
+    def _geo_pid(self, pos):
+        m = self._geo_map()
+        if m is None:
+            return 0, None
+        px, depth = m
+        dpr = self.devicePixelRatioF()
+        x, y = int(pos.x() * dpr), int(pos.y() * dpr)
+        if not (0 <= y < px.shape[0] and 0 <= x < px.shape[1]):
+            return 0, None
+        r, g, b = (int(v) for v in px[y, x, :3])
+        pid = r + g * 256 + b * 65536
+        if not 0 < pid <= len(self.pick_targets):
+            return 0, None
+        ndc = np.array([2 * (x + 0.5) / px.shape[1] - 1, 1 - 2 * (y + 0.5) / px.shape[0], 2 * float(depth[y, x]) - 1, 1.0])
+        p = ndc @ np.linalg.inv(np.asarray(self.view_proj(), float))
+        return pid, p[:3] / p[3]
+
+    def geo_hit(self, pos):
+        """(rig index, control, "translate" | "rotate" | None, world point) of the skin under the mouse, or None."""
+        from ..core import geopick
+        pid, p = self._geo_pid(pos)
+        if not pid:
+            return None
+        ri, n = self.pick_targets[pid - 1]
+        rig = self.app.scene.rigs[ri].rig
+        joint, best = None, None
+        self.app.geo_clicked = None                     # the mesh under the mouse: its materials are the ones shown
+        for mi, P in enumerate(self.snaps[ri].get("mesh") or ()):
+            pk = rig.meshes[mi].get("pick") if mi < len(rig.meshes) else None
+            if not pk or pk.get("inf") is None or n.name not in pk["names"]:
+                continue
+            P = np.asarray(P)
+            if P.ndim != 2 or len(P) != len(pk["inf"]):
+                continue
+            d2 = ((P[:, :3] - p) ** 2).sum(1)
+            k = int(np.argmin(d2))
+            if best is None or d2[k] < best:
+                best = float(d2[k]); joint = geopick.vertex_joint(rig, mi, k)
+                self.app.geo_clicked = (ri, mi)
+        ctl, how = geopick.resolve(self.app.scene, ri, joint, n.name, lambda c: self.control_visible(ri, c))
+        return ri, ctl, how, p
+
+    def _geo_press(self, pos, mods):
+        """Click on the skin: select what moves it; dragging poses it right away."""
+        hit = self.geo_hit(pos)
+        if hit is None:
+            return False
+        ri, ctl, how, p = hit
+        self.set_sel = None
+        if (ri, ctl) not in self.app.selection or mods:
+            self.app.select([(ri, ctl)], mods)
+        if mods:
+            return True
+        from ..core import geopick
+        inst = self.app.scene.rigs[ri]
+        if self.tool == "translate" and geopick.channels(inst, ctl, "t"):
+            how = "translate"                          # W / E decide when the control can do it; Q: the rig decides
+        elif self.tool == "rotate" and geopick.channels(inst, ctl, "r"):
+            how = "rotate"
+        self._geo_pending = (how, QtCore.QPointF(pos), p)
+        self.update()
+        return True
+
+    def _geo_begin(self):
+        how, pos, p = self._geo_pending
+        self._geo_pending = None
+        if how is None:
+            return
+        self._geo_tool = self.tool
+        self.tool = how
+        if self.gizmo_frame() is None:
+            self.tool = self._geo_tool
+            self._geo_tool = None
+            return
+        self._begin_drag(3 if how == "translate" else 4, pos)
+        if how == "rotate" and self.drag:
+            c = self.drag["gf"][0]
+            # the grabbed point follows the mouse around the joint, unless it is right on it (then: trackball)
+            sp, _ = self.project(np.array([c, p]))
+            if np.linalg.norm(sp[1] - sp[0]) > 14:
+                self.drag["rot"]["grab"] = np.asarray(p, float)
+
+    def _geo_hover(self, pos):
+        pid = self._geo_pid(pos)[0] if prefs.get("geo/highlight") else 0
+        if pid != self.hover_pid:
+            self.hover_pid = pid
+            self.redraw()
+
+    def leaveEvent(self, e):
+        if self.hover_pid:
+            self.hover_pid = 0
+            self.redraw()
+        super().leaveEvent(e)
+
     def pick_curve(self, pos, radius=8.0):
         """Control under the cursor: the closest curve segment within `radius` pixels. Uses the control buffer of the
         last frame drawn (every visible control of every rig), projected and measured at once."""
@@ -2201,7 +2552,7 @@ class Viewport(QOpenGLWidget):
         pid = int(px[0]) + int(px[1]) * 256 + int(px[2]) * 65536
         if pid >= SET_PID:
             k = pid - SET_PID
-            if self.set_dressing and k < len(self.set_pick):
+            if k < len(self.set_pick):
                 return ("set",) + tuple(self.set_pick[k]), pid
             return None, 0
         if 0 < pid <= len(self.pick_targets):
@@ -2210,7 +2561,9 @@ class Viewport(QOpenGLWidget):
         return None, 0
 
     def pick_geometry(self, pos):
-        """Rig mesh under the cursor -> (rig index, mesh index) or None (Maya: clicking geometry)."""
+        """Rig mesh under the cursor -> (rig index, mesh index) or None (Maya: clicking geometry). An object of a
+        set under the cursor is left in self.picked_set: (set index, object path)."""
+        self.picked_set = None
         if not self.mesh_gpu or not self.snaps:
             return None
         self.pick_mesh(pos)                          # makes sure the pick buffer exists at this size
@@ -2235,13 +2588,16 @@ class Viewport(QOpenGLWidget):
             g = self.mesh_gpu[k - 1]
             if not g.get("static"):
                 return (g["ri"], g["mi"])
+            self.picked_set = (g["set"], g["path"])
         return None
 
     def _draw_selected_geometry(self, vp):
         """Selected meshes: Maya's green wireframe over the shaded mesh."""
         sel = set(getattr(self.app, "geo_selection", []) or [])
-        if not sel or not self.snaps:
+        env = {id(g) for g in self._set_meshes(*self.set_sel)} if self.set_sel is not None else set()
+        if not (sel or env) or (not self.snaps and self.app.scene.rigs):
             return
+        vis = self._mesh_visibility()
         p = self.mesh_prog
         gl.glUseProgram(p)
         bases = self._upload_palettes(self.snaps)
@@ -2254,10 +2610,10 @@ class Viewport(QOpenGLWidget):
         gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
         gl.glEnable(gl.GL_POLYGON_OFFSET_LINE); gl.glPolygonOffset(-1.0, -1.0)
         gl.glDepthFunc(gl.GL_LEQUAL)
-        for g in self.mesh_gpu:
-            if g.get("static") or (g["ri"], g["mi"]) not in sel:
+        for k, g in enumerate(self.mesh_gpu):
+            if (id(g) not in env or not vis[k]) if g.get("static") else (g["ri"], g["mi"]) not in sel:
                 continue
-            gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"], None)])
+            gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"], g.get("set"))])
             gl.glBindVertexArray(g["vao"])
             gl.glDrawElements(gl.GL_TRIANGLES, g["count"], gl.GL_UNSIGNED_INT, None)
         gl.glBindVertexArray(0)
@@ -2318,24 +2674,92 @@ class Viewport(QOpenGLWidget):
         return keep
 
     # ------------------------------------------------------------------ overlay
+    def _draw_frustums(self, painter):
+        """Cameras made here: their Frustum Display Controls (near / far clip, frustum), as lines."""
+        from . import scenecam
+        from ..core import cameramodel as cm
+        s = self.app.scene
+        inst = s.cam_rig()
+        if inst is None or not inst.visible or not self.snaps:
+            return
+        snap = self.snaps[s.rigs.index(inst)]
+        VP = self.view_proj()
+        asp = scenecam.res_aspect(s)
+        painter.setPen(QtGui.QPen(QtGui.QColor(110, 190, 120), 1.0))
+        for nm, q in (snap.get("params") or {}).items():
+            on = [q["displayCameraNearClip"], q["displayCameraFarClip"], q["displayCameraFrustum"]]
+            if not any(on) or self.scene_cam is not None and self.scene_cam.name == nm:
+                continue
+            p = cm.params(q)
+            cx, cy, w, h = cm.resolution_gate(p, asp, shake=True)
+            f = p["focalLength"] / max(p["cameraScale"], 1e-6)
+            W = np.asarray(snap["ctrl"][nm], float)
+            R = W[:3, :3] / np.maximum(np.linalg.norm(W[:3, :3], axis=1), 1e-9)[:, None]
+            rings = []
+            for d in (p["nearClipPlane"], p["farClipPlane"]):
+                k = 1.0 if p["orthographic"] else d / f
+                rings.append(np.array([[(cx + sx * w / 2) * k, (cy + sy * h / 2) * k, -d]
+                                       for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]) @ R + W[3, :3])
+            segs = []
+            for ring, o in zip(rings, on):
+                if o:
+                    segs += [(ring[i], ring[(i + 1) % 4]) for i in range(4)]
+            if on[2]:
+                segs += [(rings[0][i], rings[1][i]) for i in range(4)]
+            for a, b in segs:                             # cut at this view's near plane
+                A, B = np.r_[a, 1.0] @ VP, np.r_[b, 1.0] @ VP
+                e = 1e-4
+                if A[3] <= e and B[3] <= e:
+                    continue
+                if A[3] <= e:
+                    A = A + (B - A) * ((e - A[3]) / (B[3] - A[3]))
+                elif B[3] <= e:
+                    B = B + (A - B) * ((e - B[3]) / (A[3] - B[3]))
+                pts = [QtCore.QPointF((c[0] / c[3] * 0.5 + 0.5) * self.width(), (0.5 - c[1] / c[3] * 0.5) * self.height())
+                       for c in (A, B)]
+                if max(abs(x) for q_ in pts for x in (q_.x(), q_.y())) < 1e6:
+                    painter.drawLine(*pts)
+
     def _draw_gates(self, painter):
         """Maya film gate / resolution gate / gate mask over the view."""
-        if not (self.show_film_gate or self.show_res_gate or self.gate_mask):
+        cams = getattr(self.app.scene, "cams", None)
+        if cams:
+            self._draw_frustums(painter)
+        p = self.cam.params()                             # what the camera itself asks to show (its Display Options)
+        film_on = self.show_film_gate or bool(p["displayFilmGate"])
+        res_on = self.show_res_gate or bool(p["displayResolution"])
+        safe = [k for a, k in (("displaySafeAction", 0.9), ("displaySafeTitle", 0.8)) if p[a]]
+        if not (film_on or res_on or self.gate_mask or safe or p["displayFieldChart"]):
             return
         W, H = self.width(), self.height()
         film, res = self.cam.gates(W / max(1.0, H), W, H)
-        main = res if (self.show_res_gate or not self.show_film_gate) else film
-        if self.gate_mask:
+        main = res if (res_on or not film_on) else film
+        own = getattr(self.scene_cam, "native", False) and (film_on or res_on)
+        if self.gate_mask or own and p["displayGateMask"]:
             x, y, w, h = main
             col = QtGui.QColor.fromRgbF(*self.gate_mask_color, self.gate_mask_opacity)
+            if own and not self.gate_mask:
+                col = QtGui.QColor.fromRgbF(*[max(0.0, min(1.0, float(p["displayGateMask" + k]))) for k in
+                                              ("ColorR", "ColorG", "ColorB", "Opacity")])
             path = QtGui.QPainterPath(); path.addRect(QtCore.QRectF(0, 0, W, H))
             inner = QtGui.QPainterPath(); inner.addRect(QtCore.QRectF(x, y, w, h))
             painter.fillPath(path.subtracted(inner), col)
-        if self.show_film_gate:
+        x, y, w, h = res
+        painter.setBrush(QtCore.Qt.NoBrush)
+        painter.setPen(QtGui.QPen(QtGui.QColor(200, 200, 200), 1.0))
+        for k in safe:
+            painter.drawRect(QtCore.QRectF(x + w * (1 - k) / 2, y + h * (1 - k) / 2, w * k, h * k))
+        if p["displayFieldChart"]:                        # 12 fields to each side of the centre
+            painter.setPen(QtGui.QPen(QtGui.QColor(170, 170, 170, 150), 1.0))
+            for i in range(25):
+                a = i / 24.0
+                painter.drawLine(QtCore.QPointF(x + w * a, y), QtCore.QPointF(x + w * a, y + h))
+                painter.drawLine(QtCore.QPointF(x, y + h * a), QtCore.QPointF(x + w, y + h * a))
+        if film_on:
             painter.setPen(QtGui.QPen(QtGui.QColor(120, 120, 120), 1.0))
             painter.setBrush(QtCore.Qt.NoBrush)
             painter.drawRect(QtCore.QRectF(*film))
-        if self.show_res_gate:
+        if res_on:
             painter.setPen(QtGui.QPen(QtGui.QColor(225, 225, 225), 1.0))
             painter.setBrush(QtCore.Qt.NoBrush)
             painter.drawRect(QtCore.QRectF(*res))
@@ -2370,51 +2794,8 @@ class Viewport(QOpenGLWidget):
             return False
 
     # ------------------------------------------------------------------ depth of field
-    DOF_VS = """
-#version 330 core
-const vec2 P[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-out vec2 uv;
-void main() { uv = P[gl_VertexID] * 0.5 + 0.5; gl_Position = vec4(P[gl_VertexID], 0.0, 1.0); }
-"""
-    DOF_FS = """
-#version 330 core
-in vec2 uv;
-out vec4 frag;
-uniform sampler2D colorTex;
-uniform sampler2D depthTex;
-uniform vec2 texel;
-uniform float nearP, farP, focalCm, fstop, focus, sensorCm, widthPx, maxR;
-float linz(float d) { float z = d * 2.0 - 1.0; return 2.0 * nearP * farP / (farP + nearP - z * (farP - nearP)); }
-float coc(float z) {
-    float s = max(focus, focalCm * 1.01);
-    float c = abs(focalCm * focalCm * (z - s) / (fstop * max(z, 1e-4) * (s - focalCm)));
-    return min(c / sensorCm * widthPx * 0.5, maxR);       // radius in pixels
-}
-void main() {
-    float z0 = linz(texture(depthTex, uv).r);
-    float r0 = coc(z0);
-    vec4 acc = vec4(texture(colorTex, uv).rgb, 1.0);
-    if (r0 > 0.5) {
-        const int N = 48;
-        float ga = 2.39996323;
-        for (int i = 1; i < N; i++) {
-            float rr = sqrt(float(i) / float(N));
-            vec2 o = vec2(cos(float(i) * ga), sin(float(i) * ga)) * rr;
-            float dist = rr * r0;
-            vec2 suv = uv + o * r0 * texel;
-            float zs = linz(texture(depthTex, suv).r);
-            float rs = coc(zs);
-            // in front: blurs over us by its own size; behind: only within our blur
-            float w = zs < z0 ? clamp(rs - dist + 1.0, 0.0, 1.0) : clamp(r0 - dist + 1.0, 0.0, 1.0);
-            acc += vec4(texture(colorTex, suv).rgb * w, w);
-        }
-    }
-    frag = vec4(acc.rgb / max(acc.a, 1e-4), 1.0);
-}
-"""
-
     def _dof_on(self):
-        if not self.show_dof or self.silhouette:
+        if not self.show_dof or self.silhouette or getattr(self.cam, "ortho", False):
             return False
         try:
             return bool(self.cam.params()["depthOfField"])
@@ -2424,79 +2805,19 @@ void main() {
     def _dof_target(self):
         if not self._dof_on():
             return 0
-        dpr = self.devicePixelRatioF()
-        w, h = max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr))
-        st = getattr(self, "_dof", None)
-        if st is None or st["size"] != (w, h):
-            if st is not None:
-                gl.glDeleteFramebuffers(1, [st["fbo"]]); gl.glDeleteTextures(2, [st["col"], st["dep"]])
-            col = gl.glGenTextures(1)
-            gl.glBindTexture(gl.GL_TEXTURE_2D, col)
-            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, w, h, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, None)
-            for k, v in ((gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR), (gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR),
-                         (gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE), (gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)):
-                gl.glTexParameteri(gl.GL_TEXTURE_2D, k, v)
-            dep = gl.glGenTextures(1)
-            gl.glBindTexture(gl.GL_TEXTURE_2D, dep)
-            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_DEPTH_COMPONENT24, w, h, 0, gl.GL_DEPTH_COMPONENT, gl.GL_FLOAT, None)
-            for k, v in ((gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST), (gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST),
-                         (gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE), (gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)):
-                gl.glTexParameteri(gl.GL_TEXTURE_2D, k, v)
-            fbo = gl.glGenFramebuffers(1)
-            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo)
-            gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, col, 0)
-            gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_DEPTH_ATTACHMENT, gl.GL_TEXTURE_2D, dep, 0)
-            ok = gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) == gl.GL_FRAMEBUFFER_COMPLETE
+        from . import dof
+        try:
+            return dof.target(self)
+        except Exception as e:                  # a graphics card that cannot do it: the viewport goes on without
+            print("depth of field not available:", e)
+            self.show_dof = False
+            self._dof = None
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
-            if not ok:
-                self.show_dof = False
-                return 0
-            if not hasattr(self, "_dof_prog"):
-                self._dof_prog = _compile(self.DOF_VS, self.DOF_FS)
-                self._dof_vao = gl.glGenVertexArrays(1)
-            st = self._dof = {"fbo": fbo, "col": col, "dep": dep, "size": (w, h)}
-        return st["fbo"]
+            return 0
 
     def _dof_composite(self):
-        st = self._dof
-        w, h = st["size"]
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
-        gl.glViewport(0, 0, w, h)
-        gl.glEnable(gl.GL_MULTISAMPLE)
-        gl.glDisable(gl.GL_DEPTH_TEST)
-        p = self._dof_prog
-        gl.glUseProgram(p)
-        gl.glActiveTexture(gl.GL_TEXTURE0); gl.glBindTexture(gl.GL_TEXTURE_2D, st["col"])
-        gl.glActiveTexture(gl.GL_TEXTURE1); gl.glBindTexture(gl.GL_TEXTURE_2D, st["dep"])
-        gl.glActiveTexture(gl.GL_TEXTURE0)
-        cp = self.cam.params()
-        reg = self.cam.region(self.width() / max(1.0, self.height()))
-        u = lambda n: gl.glGetUniformLocation(p, n)
-        gl.glUniform1i(u("colorTex"), 0); gl.glUniform1i(u("depthTex"), 1)
-        gl.glUniform2f(u("texel"), 1.0 / w, 1.0 / h)
-        near = max(cp["nearClipPlane"], 1e-4); far = max(cp["farClipPlane"], near * 10)
-        gl.glUniform1f(u("nearP"), near); gl.glUniform1f(u("farP"), far)
-        gl.glUniform1f(u("focalCm"), cp["focalLength"] / 10.0)
-        gl.glUniform1f(u("fstop"), max(cp["fStop"], 0.1))
-        focus = cp["focusDistance"] * cp["focusRegionScale"]
-        if self.scene_cam is None and not self.cam.overrides().get("focusDistance"):
-            focus = float(self.cam.dist)       # free perspective: what you orbit / dolly to stays sharp
-        gl.glUniform1f(u("focus"), focus)
-        gl.glUniform1f(u("sensorCm"), reg[2] / 10.0)
-        gl.glUniform1f(u("widthPx"), float(w))
-        gl.glUniform1f(u("maxR"), 40.0)
-        gl.glBindVertexArray(self._dof_vao)
-        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3)
-        gl.glBindVertexArray(0)
-        gl.glEnable(gl.GL_DEPTH_TEST)
-        # the depth of the scene for controls / manipulators drawn on top
-        gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, st["fbo"])
-        gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, self.defaultFramebufferObject())
-        try:
-            gl.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.GL_DEPTH_BUFFER_BIT, gl.GL_NEAREST)
-        except Exception:
-            pass
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
+        from . import dof
+        dof.composite(self)
 
     def _draw_overlay(self, t0):
         gp = QtGui.QPainter(self)
@@ -2518,7 +2839,8 @@ void main() {
         if self.scene_cam is not None and not getattr(self, "hide_overlay", False):
             pg = QtGui.QPainter(self)
             pg.setPen(QtGui.QColor(255, 220, 120))
-            pg.drawText(12, 40, "camera: %s   (Alt+drag leaves the shot camera)" % self.scene_cam.name)
+            pg.drawText(12, 40, "camera: %s   (%s)" % (self.scene_cam.name, "Alt+drag moves it" if getattr(
+                self.scene_cam, "native", False) else "Alt+drag leaves the shot camera"))
             pg.end()
         if getattr(self, "hide_overlay", False):
             return
@@ -2580,6 +2902,11 @@ void main() {
             if curvetool.wants_key(self, e):          # Enter / Backspace / Esc / X belong to the curve tool
                 e.accept()
                 return True
+        if e.type() == QtCore.QEvent.ShortcutOverride and self.tool in ("select", "translate", "rotate", "scale") \
+                and not e.modifiers() and e.key() in (QtCore.Qt.Key_V, QtCore.Qt.Key_D, QtCore.Qt.Key_Insert,
+                                                      QtCore.Qt.Key_X, QtCore.Qt.Key_C):
+            e.accept()                # Maya: hold V points / X grid / C curves to snap, hold D / Insert = edit pivot
+            return True
         return super().event(e)
 
     def keyPressEvent(self, e):
@@ -2597,7 +2924,30 @@ void main() {
         if e.key() == QtCore.Qt.Key_K and not e.isAutoRepeat() and not e.modifiers():
             self._kscrub = {"x": None, "moved": False, "f0": self.app.scene.frame}
             return
+        snaps_k = {QtCore.Qt.Key_V: ("snap_points", "Snap to points: vertices and pivots under the cursor"),
+                   QtCore.Qt.Key_X: ("snap_grid", "Snap to grid"),
+                   QtCore.Qt.Key_C: ("snap_curve", "Snap to curves: control and NURBS curves under the cursor")}
+        if e.key() in snaps_k and not e.modifiers() and self.tool in ("select", "translate", "rotate", "scale"):
+            if not e.isAutoRepeat():
+                at, msg = snaps_k[e.key()]
+                setattr(self, at, True)
+                self._status(msg)
+            return
+        if e.key() in (QtCore.Qt.Key_D, QtCore.Qt.Key_Insert) and not e.modifiers():
+            if not e.isAutoRepeat():
+                if e.key() == QtCore.Qt.Key_Insert:   # Maya: Insert toggles, D is held
+                    self.pivot_mode = not getattr(self, "pivot_mode", False)
+                else:
+                    self.pivot_mode = True
+                self._status("Edit pivot: move the manipulator, the object stays" if self.pivot_mode else "")
+                self.update()
+            return
         super().keyPressEvent(e)
+
+    def _status(self, msg):
+        st = getattr(self.app, "status", None)
+        if st is not None:
+            st.showMessage(msg, 3000) if msg else st.clearMessage()
 
     def _panzoom_press(self, e):
         if not self._bslash:
@@ -2636,6 +2986,15 @@ void main() {
                 self.app.step(1)
             self._kscrub = None
             return
+        rel = {QtCore.Qt.Key_V: "snap_points", QtCore.Qt.Key_X: "snap_grid", QtCore.Qt.Key_C: "snap_curve"}
+        if e.key() in rel and not e.isAutoRepeat() and getattr(self, rel[e.key()], False):
+            setattr(self, rel[e.key()], False)
+            return
+        if e.key() == QtCore.Qt.Key_D and not e.isAutoRepeat():
+            self.pivot_mode = False
+            self._status("")
+            self.update()
+            return
         super().keyReleaseEvent(e)
 
     def mousePressEvent(self, e):
@@ -2646,6 +3005,11 @@ void main() {
             self._kscrub["f0"] = self.app.scene.frame
             return
         if self._panzoom_press(e):           # \ + drag: 2D pan / zoom of the camera (Maya)
+            return
+        if getattr(self, "_dof_pick", False) and e.button() == QtCore.Qt.LeftButton and not (mods & QtCore.Qt.AltModifier):
+            from . import dof
+            self._dof_pick = False           # depth of field: focus on what is clicked
+            dof.focus_at(self, e.position())
             return
         from . import grease
         if grease.press(self, e):            # grease pencil: draw / erase on the current frame
@@ -2685,6 +3049,9 @@ void main() {
                     return
                 self._begin_drag(axis, e.position())
                 return
+            if e.button() == QtCore.Qt.LeftButton and self._geo_on() and not self.set_dressing \
+                    and getattr(self.app, "model_mode", "object") == "object" and self._geo_press(e.position(), mods):
+                return
             if e.button() == QtCore.Qt.LeftButton:
                 self.marquee = [e.position(), e.position()]
 
@@ -2704,6 +3071,19 @@ void main() {
         d = pos - self.last_mouse
         self.last_mouse = pos
         btn = e.buttons()
+        if e.modifiers() & QtCore.Qt.AltModifier and btn and getattr(self.scene_cam, "native", False):
+            if not self._cam_nav:                         # Maya: looking through a camera, navigating moves it
+                self._cam_nav = True
+                self.app.scene.checkpoint()
+            self.scene_cam._width = self.width()
+            if btn & QtCore.Qt.LeftButton:
+                self.scene_cam.navigate("tumble", d.x(), d.y())
+            elif btn & QtCore.Qt.MiddleButton:
+                self.scene_cam.navigate("track", d.x(), d.y())
+            elif btn & QtCore.Qt.RightButton:
+                self.scene_cam.navigate("dolly", 1 - (d.x() - d.y()) * 0.005, 0)
+            self.app.pose_changed(False)
+            return
         if e.modifiers() & QtCore.Qt.AltModifier and btn and self.scene_cam is not None:
             # leave the locked shot camera: continue from its point of view in the perspective camera
             self._persp_from_scene_cam()
@@ -2744,6 +3124,10 @@ void main() {
             else:
                 self.update()
             return
+        if getattr(self, "_geo_pending", None) is not None:
+            if (pos - self._geo_pending[1]).manhattanLength() < 4:
+                return
+            self._geo_begin()
         pend = getattr(self, "_pending_drag", None)
         if pend is not None:
             if (pos - pend[1]).manhattanLength() < 4:
@@ -2762,8 +3146,22 @@ void main() {
             if ax != self.hover_axis:
                 self.hover_axis = ax
                 self.redraw()
+            if self._geo_on() and not getattr(self.app, "playing", False):
+                self._geo_hover(pos if ax is None else QtCore.QPointF(-1, -1))
+            elif self.hover_pid:
+                self.hover_pid = 0
+                self.redraw()
+
+    _cam_nav = False             # navigating a camera made here (it moves)
+    _cam_wheel = 0.0
 
     def mouseReleaseEvent(self, e):
+        if self._cam_nav:
+            self._cam_nav = False
+            self.app.pose_changed(True)
+            self.app._cam_changed()
+            return
+        self._geo_pending = None
         if self._pz is not None:
             self._pz = None
             return
@@ -2794,6 +3192,13 @@ void main() {
         if self.drag:
             self._end_drag()
             return
+        if self.marquee and getattr(self.app, "rig_vtx", False):        # F9 on a character's mesh
+            from . import rigverts
+            a, b = self.marquee
+            self.marquee = None
+            rigverts.select(self, a, b, e.modifiers())
+            self.update()
+            return
         if self.marquee and getattr(self.app, "model_comp", None) and getattr(self.app, "model_mode", "object") != "object":
             a, b = self.marquee
             self.marquee = None
@@ -2811,11 +3216,19 @@ void main() {
                     hit = self.pick_joint(a)
                 if hit is not None:
                     self.set_sel = None
+                    self.app.geo_clicked = self.pick_geometry(a) if self.snaps and self.show_mesh else None
                     self.app.select([hit], mods)
                     self.update()
                     return
                 geo = self.pick_geometry(a)
+                env = self.picked_set
+                if env is not None and mods:              # Shift / Ctrl on the environment: the selection stays
+                    return
+                self.set_sel = None
+                self.app.geo_clicked = geo
                 self.app.select_geometry([geo] if geo else [], mods)
+                if env is not None:
+                    self.app.select_set(*env)
                 self.update()
                 return
             if (b - a).manhattanLength() < 4:
@@ -2832,17 +3245,18 @@ void main() {
                     if hit and hit[0] != "set" and not mask["curves"]:
                         hit = None                        # clicking a body picks its control: a curve pick
                 if hit and hit[0] == "set":
-                    self.set_sel = (hit[1], hit[2])
-                    self.app.select([], QtCore.Qt.NoModifier)
-                    self.app.status.showMessage("Set object: %s" % hit[2], 3000)
+                    if not mods:                          # Shift / Ctrl on the environment: the selection stays
+                        self.app.select_set(hit[1], hit[2])
                 else:
                     self.set_sel = None
+                    # a body picks its control: remember the mesh, its materials are what the editors show
+                    self.app.geo_clicked = self.pick_geometry(a) if hit and self.snaps and self.show_mesh else None
                     self.app.select([hit] if hit else [], mods)
             else:
                 rect = QtCore.QRectF(a, b).normalized()
                 hits = []
                 for ri, n in self.pick_targets:
-                    if not self.mask_allows(n):
+                    if not self.mask_allows(n) or self.app._attrs_only(ri, n.name):
                         continue
                     m = self.snaps[ri]["ctrl"].get(n.name)
                     if m is None or not self.app.scene.rigs[ri].visible or not self.control_visible(ri, n.name):
@@ -2876,6 +3290,11 @@ void main() {
         self._sculpt_end()
         scene = self.app.scene
         scene.checkpoint()
+        models = self._sculpt_models()
+        if models:                                         # a selected polygon model: its own points are sculpted
+            self.stroke = {"last": pos, "invert": invert, "models": models}
+            self._sculpt_model_apply(pos)
+            return
         self.stroke = {"last": pos, "invert": invert, "depth": self.mesh_depth(), "f": int(round(scene.frame)),
                        "rigs": {}, "meshes": {}, "bbox": {}, "show": {}, "changed": set()}
         self._sculpt_apply(pos)
@@ -2886,6 +3305,76 @@ void main() {
         if st and st.get("changed"):
             # sculpt keys interpolate: every frame of the touched rigs can change
             self.app.scene.invalidate(rigs=sorted(st["changed"]))
+
+    def _sculpt_models(self):
+        """Selected polygon models ready for the brush (a character's sculpt duplicate, any polygon object)."""
+        from ..core.sculpt import MeshTopo
+        out = []
+        s = self.app.scene
+        for ri, name in self.app.selection:
+            m = s.model(name) if s.rigs[ri] is s.model_rig() else None
+            if m is None or m.get("nurbs") or not m["mesh"]["faces"]:
+                continue
+            T = np.array([[f[0], f[k], f[k + 1]] for f in m["mesh"]["faces"] for k in range(1, len(f) - 1)], np.int64)
+            P = np.array(m["mesh"]["points"], float).reshape(-1, 3)
+            M = self.model_tools.world(name)
+            out.append({"m": m, "topo": MeshTopo(T, len(P)), "M": M, "Mi": np.linalg.inv(M),
+                        "P": (np.c_[P, np.ones(len(P))] @ M)[:, :3]})
+        return out
+
+    def _sculpt_model_apply(self, pos):
+        """The sculpt brush on polygon models: Maya's sculpt tools on a mesh (world space, the points facing us)."""
+        st = self.stroke
+        VP = self.view_proj(); iVP = np.linalg.inv(VP)
+        W, H = max(1, self.width()), max(1, self.height())
+        R, typ = float(self.brush["radius"]), self.brush["type"]
+        s = float(self.brush["strength"]) * (-1.0 if st["invert"] else 1.0)
+        tan_half = 1.0 / max(abs(float(self.cam.proj(W / H)[1, 1])), 1e-6)
+        eye = np.asarray(self.cam.eye(), float)
+        dx, dy = pos.x() - st["last"].x(), pos.y() - st["last"].y()
+        st["last"] = pos
+        if typ == "erase":
+            self.app.status.showMessage("Erase works on the sculpt layer of a character, not on a model: use Smooth", 4000)
+            return
+        touched = False
+        for e in st["models"]:
+            P = e["P"]
+            hom = P @ VP[:3] + VP[3]
+            w_ = np.where(hom[:, 3] > 1e-6, hom[:, 3], np.inf)
+            ndc = hom[:, :3] / w_[:, None]
+            d2 = ((ndc[:, 0] * 0.5 + 0.5) * W - pos.x()) ** 2 + ((0.5 - ndc[:, 1] * 0.5) * H - pos.y()) ** 2
+            idx = np.nonzero((hom[:, 3] > 1e-6) & (d2 < R * R))[0]
+            if not len(idx):
+                continue
+            N = e["topo"].normals(P)
+            idx = idx[(N[idx] * (eye - P[idx])).sum(1) > 0]
+            if not len(idx):
+                continue
+            w = (1.0 - d2[idx] / (R * R)) ** 2
+            amount = 2.0 * float(np.linalg.norm(P[idx] - eye, axis=1).mean()) * tan_half / H * R * 0.08
+            if typ == "push":
+                avg = (N[idx] * w[:, None]).sum(0)
+                dW = np.outer(w, avg / max(np.linalg.norm(avg), 1e-12)) * s * amount
+            elif typ == "inflate":
+                dW = N[idx] * (w * s * amount)[:, None]
+            elif typ == "smooth":
+                dW = (e["topo"].ring_mean(P, idx) - P[idx]) * np.clip(abs(s) * w * 1.5, 0, 1)[:, None]
+            else:                                          # grab
+                a = np.c_[ndc[idx], np.ones(len(idx))]
+                b = a + np.array([dx / W * 2.0, -dy / H * 2.0, 0.0, 0.0])
+                a = a @ iVP; b = b @ iVP
+                dW = (b[:, :3] / b[:, 3:4] - a[:, :3] / a[:, 3:4]) * w[:, None]
+            P[idx] += dW
+            local = (np.c_[P[idx], np.ones(len(idx))] @ e["Mi"])[:, :3].tolist()
+            pts = e["m"]["mesh"]["points"]
+            for i, p in zip(idx.tolist(), local):
+                pts[i] = p
+            e["m"]["rev"] = e["m"].get("rev", 0) + 1
+            e["m"].pop("params", None)
+            touched = True
+        if touched:
+            self.poseEdited.emit(False)
+        self.update()
 
     def _stroke_mesh(self, ri, mi, P_shown):
         """Stroke data of one mesh: surface without the sculpt layer, its frames / normals, the shown points."""
@@ -2910,6 +3399,8 @@ void main() {
         st = self.stroke
         if st is None:
             return
+        if st.get("models"):
+            return self._sculpt_model_apply(pos)
         f = st["f"]
         snaps = scene.snapshot(f)          # cached frame (the stroke's own meshes replace the touched ones)
         VP = self.view_proj()
@@ -2927,6 +3418,7 @@ void main() {
         px, py = pos.x(), pos.y()
         touched = False
         for ri, inst in enumerate(scene.rigs):
+            f = int(round(inst.wt(st["f"])))          # sculpt keys live in the character's time (time warp)
             if not inst.visible or ri >= len(snaps) or snaps[ri] is None:
                 continue
             wgt = float(inst.sculpt_weight) if inst.sculpt_on else 0.0
@@ -3192,6 +3684,14 @@ void main() {
             ov["zoom"] = max(0.01, self.cam.params()["zoom"] * (0.9 if e.angleDelta().y() > 0 else 1.1))
             self.update()
             return
+        if getattr(self.scene_cam, "native", False):
+            now = time.perf_counter()
+            if now - self._cam_wheel > 1.0:               # a run of wheel notches is one undo step
+                self.app.scene.checkpoint()
+            self._cam_wheel = now
+            self.scene_cam.navigate("dolly", 0.9 if e.angleDelta().y() > 0 else 1.1, 0)
+            self.app.pose_changed(True)
+            return
         if self.scene_cam is not None:
             self._persp_from_scene_cam()
         self._dolly(0.9 if e.angleDelta().y() > 0 else 1.1)
@@ -3222,10 +3722,12 @@ void main() {
                 M = self.model_tools.world(comp["name"], self.snaps)
                 return (np.c_[np.asarray(m["mesh"]["points"], float)[vs], np.ones(len(vs))] @ M)[:, :3]
         if self.set_sel is not None and not self.app.selection:
-            g = self._set_mesh(*self.set_sel)
-            if g is not None:
+            pts = []
+            for g in self._set_meshes(*self.set_sel):
                 B = np.asarray(g["bbox"], float).reshape(-1, 3)
-                return (np.c_[B, np.ones(len(B))] @ self.set_matrix(g))[:, :3]
+                pts.append((np.c_[B, np.ones(len(B))] @ self.set_matrix(g))[:, :3])
+            if pts:
+                return np.concatenate(pts)
         if not self.snaps or not self.app.selection:
             return None
         pts = []
@@ -3244,22 +3746,31 @@ void main() {
                     pts.append((np.c_[sp, np.ones(len(sp))] @ m)[:, :3])
         return np.vstack(pts) if pts else None
 
+    def _frame_cam(self, c, dist):
+        """F looking through a camera made here: the camera moves back or forward, without turning."""
+        self.app.scene.checkpoint()
+        self.scene_cam.frame(np.asarray(c, float), max(self.MIN_DOLLY, float(dist)))
+        self.app.pose_changed(True)
+
     def frame_selection(self):
         """F (Maya): frame exactly what is selected, keeping the view direction; nothing selected frames all."""
         if not self.snaps and self.app.scene.rigs:
             self.snaps = self.app.scene.snapshot(self.app.scene.frame)
         pts = self._selection_points()
         if pts is None or not len(pts):
-            if not (self.mesh_gpu or self.snaps):
+            if not (self.mesh_gpu or self.snaps or getattr(self.app.scene, "models", None)):
+                return
+            c, r, _ = self._scene_bounds(self.snaps or [])
+            if getattr(self.scene_cam, "native", False):
+                self._frame_cam(c, r * 1.15 / math.tan(math.radians(self.cam.fov / 2)))
                 return
             if self.scene_cam is not None:
                 self._persp_from_scene_cam()
-            c, r, _ = self._scene_bounds(self.snaps or [])
             self.cam.target = np.array(c, float)
             self.cam.dist = max(self.MIN_DOLLY, r * 1.15 / math.tan(math.radians(self.cam.fov / 2)))
             self.redraw()
             return
-        if self.scene_cam is not None:       # the locked shot camera does not move: continue in persp
+        if self.scene_cam is not None and not getattr(self.scene_cam, "native", False):       # the locked shot camera does not move: continue in persp
             self._persp_from_scene_cam()
         lo, hi = pts.min(0), pts.max(0)
         c = (lo + hi) * 0.5
@@ -3268,6 +3779,9 @@ void main() {
         fov = math.radians(self.cam.fov)
         aspect = getattr(self.cam, "_aspect", 16 / 9.0) or 1.0
         half = min(fov, 2 * math.atan(math.tan(fov / 2) * aspect)) / 2 if aspect < 1 else fov / 2
+        if getattr(self.scene_cam, "native", False):
+            self._frame_cam(c, r * 1.1 / math.sin(half))
+            return
         self.cam.target = c
         self.cam.dist = max(self.MIN_DOLLY, r * 1.1 / math.sin(half))
         self.redraw()
@@ -3345,11 +3859,196 @@ void main() {
         self.drag = {"axis": axis, "start": np.array([pos.x(), pos.y()]), "gf": gf, "items": items}
         if self.tool == "rotate":
             self.drag["rot"] = self._rotation_start(axis, pos, gf)
+            cps = getattr(self, "custom_pivots", {})
+            prim = tuple(self.app.selection[-1]) if self.app.selection else None
+            if prim in cps and len(items) <= 24 and not getattr(self, "pivot_mode", False):
+                self.drag["cpiv_c"] = gf[0]            # rotate about the custom pivot: translate follows
+                for it in items:
+                    it["J"] = self._translate_jacobian(it)
+                    it["rp0"] = self._rot_pivot_world(it["ri"], it["node"].name, it["world"])
+        if self.tool in ("translate", "rotate", "scale") and getattr(self, "pivot_mode", False):
+            self.tool_before_pivot = self.tool
+            if len(items) == 1 and self._pivot_editable(items[0]):
+                self.drag["pivot"] = True                # D: the manipulator moves the pivot, the object stays
+                self.drag["p0"] = self._move_point(axis, pos, gf)
+                self.drag["piv_name"] = items[0]["node"].name
+                self.drag["piv0"] = self.app.scene.model(items[0]["node"].name).get("pivot") or [0.0, 0.0, 0.0]
+                self.tool = "translate"
+                return
+            if items:                                 # rig controls: Maya custom pivot (the rig is not changed)
+                self.drag["cpivot"] = True
+                self.drag["p0"] = self._move_point(axis, pos, gf)
+                self.tool = "translate"
+                return
         if self.tool == "translate":
             self.drag["p0"] = self._move_point(axis, pos, gf)
             if len(items) <= 24:
                 for it in items:
                     it["J"] = self._translate_jacobian(it)
+
+    # ------------------------------------------------------------------ V snap / D pivot (Maya)
+    def _rig_mesh_points(self, ri, sn):
+        """Deformed world vertices of a character's meshes (engine rigs give points, others skin palettes)."""
+        rig = self.app.scene.rigs[ri].rig
+        out = []
+        for mi, P in enumerate(sn.get("mesh", []) or []):
+            P = np.asarray(P) if P is not None else None
+            if P is None or not len(P):
+                continue
+            if P.ndim == 2 and P.shape[1] == 3:
+                out.append(P[:: max(1, len(P) // 60000)])
+                continue
+            m = rig.meshes[mi] if mi < len(rig.meshes) else None
+            if m is None or P.ndim != 3 or m.get("points") is None:
+                continue
+            V = np.asarray(m["points"], float)
+            step = max(1, len(V) // 60000)
+            V = V[::step]
+            Vh = np.c_[V, np.ones(len(V))]
+            if "wIdx" in m and len(P) > 1:
+                idx = np.asarray(m["wIdx"]).astype(int)[::step]
+                w = np.asarray(m["wVal"], float)[::step]
+                W = np.zeros((len(V), 3))
+                for j in range(idx.shape[1]):
+                    W += w[:, j:j + 1] * np.einsum("ni,nij->nj", Vh, P[np.clip(idx[:, j], 0, len(P) - 1)])[:, :3]
+                out.append(W)
+            else:
+                out.append((Vh @ P[0])[:, :3])
+        return out
+
+    def _snap_points_world(self):
+        """World points V snaps to: mesh vertices (characters, models, sets) and control / object pivots."""
+        key = (id(self.snaps), self.app.scene.frame, len(self.app.scene.models or ()))
+        memo = getattr(self, "_snap_memo", None)
+        if memo is not None and memo[0] == key:
+            return memo[1]
+        pts = []
+        moving = {(it["ri"], it["node"].name) for it in (self.drag or {}).get("items", [])}
+        for ri, sn in enumerate(self.snaps or []):
+            if sn is None or ri >= len(self.app.scene.rigs) or not self.app.scene.rigs[ri].visible:
+                continue
+            for nm, M in (sn.get("ctrl") or {}).items():
+                if (ri, nm) not in moving:
+                    pts.append(np.asarray(M)[3, :3][None])
+            if any(r == ri for r, _n in moving) and not getattr(self.app.scene.rigs[ri].rig, "is_model_rig", False):
+                continue                               # the character being moved does not snap to itself
+            try:
+                pts += self._rig_mesh_points(ri, sn)
+            except Exception:
+                pass
+        mt = getattr(self, "model_tools", None)
+        mr = self.app.scene.model_rig()
+        mri = self.app.scene.rigs.index(mr) if mr is not None else -1
+        for m in self.app.scene.models or []:
+            if (mri, m["name"]) in moving or mt is None:
+                continue
+            P = np.asarray(m["mesh"]["points"], float)
+            if len(P):
+                pts.append((np.c_[P, np.ones(len(P))] @ mt.world(m["name"]))[:, :3])
+        for g in self.mesh_gpu or []:
+            if g.get("static") and g.get("bbox") is not None and g.get("set", -1) < len(self.app.scene.sets):
+                B = np.asarray(g["bbox"], float).reshape(8, -1)[:, :3]
+                pts.append((np.c_[B, np.ones(8)] @ self.set_matrix(g))[:, :3])
+        W = np.concatenate(pts) if pts else np.zeros((0, 3))
+        self._snap_memo = (key, W)
+        return W
+
+    def _curve_points_world(self):
+        """Points along the control curves and NURBS curves (C snap), densified so a snap can land mid-span."""
+        segs = []
+        moving = {(it["ri"], it["node"].name) for it in (self.drag or {}).get("items", [])}
+        for ri, inst in enumerate(self.app.scene.rigs):
+            if not inst.visible:
+                continue
+            for n in inst.rig.nodes.values():
+                if (ri, n.name) in moving:
+                    continue
+                sn = self.snaps[ri] if self.snaps and ri < len(self.snaps) and self.snaps[ri] else {}
+                M = (sn.get("ctrl") or {}).get(n.name)
+                if M is None and hasattr(n, "out"):
+                    M = n.out.get("worldMatrix")
+                for shp in getattr(n, "shapes", ()) or ():
+                    pts = shp.get("points") or []
+                    if len(pts) < 2 or M is None:
+                        continue
+                    P = np.asarray(pts, float)[:, :3]
+                    segs.append((np.c_[P, np.ones(len(P))] @ np.asarray(M))[:, :3])
+        mt = getattr(self, "model_tools", None)
+        for m in self.app.scene.models or []:
+            if m.get("nurbs") and mt is not None and m["nurbs"].get("kind", "curve") == "curve":
+                P = np.asarray(m["mesh"]["points"], float)
+                if len(P) > 1:
+                    segs.append((np.c_[P, np.ones(len(P))] @ mt.world(m["name"]))[:, :3])
+        out = []
+        for P in segs:
+            a, b = P[:-1], P[1:]
+            t = np.linspace(0, 1, 9)[:-1]
+            out.append((a[:, None, :] + (b - a)[:, None, :] * t[None, :, None]).reshape(-1, 3))
+            out.append(P[-1:])
+        return np.concatenate(out) if out else np.zeros((0, 3))
+
+    def _grid_snap(self, p):
+        cell = float(getattr(self, "_grid_cell", None) or 1.0)
+        return np.round(np.asarray(p, float) / cell) * cell
+
+    def _snap_target(self, pos, radius=30.0):
+        """Closest snap point to the cursor on screen (within radius px), in front of the camera: vertices and
+        pivots (V) or curves (C)."""
+        W = []
+        if getattr(self, "snap_points", False):
+            W.append(self._snap_points_world())
+        if getattr(self, "snap_curve", False):
+            W.append(self._curve_points_world())
+        W = np.concatenate(W) if W else np.zeros((0, 3))
+        if not len(W):
+            return None
+        sp, ok = self.project(W)
+        d = np.hypot(sp[:, 0] - pos.x(), sp[:, 1] - pos.y())
+        d = np.where(ok, d, np.inf)
+        k = int(np.argmin(d))
+        return W[k].copy() if d[k] <= radius else None
+
+    def _pivot_editable(self, it):
+        mr = self.app.scene.model_rig()
+        return mr is not None and self.app.scene.rigs[it["ri"]] is mr and self.app.scene.model(it["node"].name) is not None
+
+    def _drag_pivot(self, pos):
+        """D: the pivot follows the manipulator (snaps with V); the object does not move (Maya keeps it in place
+        with rotatePivotTranslate)."""
+        d = self.drag
+        c, axes, size = d["gf"]
+        snap = self._snap_target(pos)
+        p1 = snap if snap is not None else self._move_point(d["axis"], pos, d["gf"])
+        if p1 is None or d.get("p0") is None:
+            return
+        target = p1 if snap is not None else c + (p1 - d["p0"])
+        if snap is None and getattr(self, "snap_grid", False):
+            target = self._grid_snap(target)
+        name = d["piv_name"]
+        W = self.model_tools.world(name)
+        local = np.r_[target, 1.0] @ np.linalg.inv(W)
+        self.app.scene.set_model_pivot(name, local[:3].tolist())
+        self.update()
+
+    def _drag_custom_pivot(self, pos):
+        """D on a rig control: the manipulator's pivot moves (stored in the control's space, so it follows it)."""
+        d = self.drag
+        c, axes, size = d["gf"]
+        snap = self._snap_target(pos)
+        p1 = snap if snap is not None else self._move_point(d["axis"], pos, d["gf"])
+        if p1 is None or d.get("p0") is None:
+            return
+        target = p1 if snap is not None else c + (p1 - d["p0"])
+        if snap is None and getattr(self, "snap_grid", False):
+            target = self._grid_snap(target)
+        ri, name = self.app.selection[-1]
+        M = self.snaps[ri]["ctrl"].get(name)
+        if M is None:
+            return
+        if not hasattr(self, "custom_pivots"):
+            self.custom_pivots = {}
+        self.custom_pivots[(ri, name)] = (np.r_[target, 1.0] @ np.linalg.inv(np.asarray(M, float)))[:3]
+        self.update()
 
     def _mouse_ray(self, pos):
         W, H = max(1, self.width()), max(1, self.height())
@@ -3446,7 +4145,7 @@ void main() {
         P = P0.copy()
         P[vs] = (np.c_[W1, np.ones(len(vs))] @ iM)[:, :3]
         mdl = self.app.scene.model(d["comps"])
-        mdl["mesh"] = {"points": P.tolist(), "faces": mdl["mesh"]["faces"]}
+        mdl["mesh"] = dict(mdl["mesh"], points=P.tolist())          # faces / UVs unchanged
         mdl["rev"] = mdl.get("rev", 0) + 1
         self.update()
 
@@ -3482,9 +4181,23 @@ void main() {
             self.poseEdited.emit(False)
             self.update()
             return
+        if self.tool == "translate" and d.get("pivot"):
+            return self._drag_pivot(pos)
+        if self.tool == "translate" and d.get("cpivot"):
+            return self._drag_custom_pivot(pos)
         if self.tool == "translate":
             p1 = self._move_point(d["axis"], pos, d["gf"]) if d.get("p0") is not None else None
-            if p1 is not None:
+            snap = self._snap_target(pos)
+            if snap is None and getattr(self, "snap_grid", False) and p1 is not None:
+                snap = self._grid_snap(c + (p1 - d["p0"]))
+            if snap is not None:                       # Maya V / C / X: the pivot lands on the point (along the handle)
+                dw = snap - c
+                if d["axis"] in (0, 1, 2):
+                    u = ax / max(np.linalg.norm(ax), 1e-9); dw = u * float(np.dot(dw, u))
+                elif d["axis"] in (5, 6, 7):
+                    n_ = axes[d["axis"] - 5] / max(np.linalg.norm(axes[d["axis"] - 5]), 1e-9)
+                    dw = dw - n_ * float(np.dot(dw, n_))
+            elif p1 is not None:
                 dw = p1 - d["p0"]
             else:                                           # fall back to the screen projection of the axis
                 sp, _ = self.project(np.array([c, c + ax * size]))
@@ -3511,6 +4224,7 @@ void main() {
                 for it in d["items"]:
                     if k in it["chans"]:
                         scene.set_value(it["ri"], it["chans"][k], it["vals"][k] + ang)
+                self._custom_pivot_follow(D)
                 self.poseEdited.emit(False)
                 self.update()
                 return
@@ -3527,10 +4241,44 @@ void main() {
                 for i, k in enumerate(("rx", "ry", "rz")):
                     if k in it["chans"]:
                         scene.set_value(it["ri"], it["chans"][k], float(e[i]))
+            self._custom_pivot_follow(D)
         self.poseEdited.emit(False)
         self.update()
 
+    def _custom_pivot_follow(self, D):
+        """Rotating about a custom pivot: each control's own pivot swings around it, so its translate follows."""
+        d = self.drag
+        c = d.get("cpiv_c")
+        if c is None:
+            return
+        scene = self.app.scene
+        for it in d["items"]:
+            J = it.get("J")
+            if J is None or "rp0" not in it:
+                continue
+            cols = [j for j, k in enumerate(("tx", "ty", "tz")) if k in it["chans"]]
+            if not cols:
+                continue
+            dw = (c + (it["rp0"] - c) @ D) - it["rp0"]
+            sol = np.linalg.lstsq(J[:, cols], dw, rcond=None)[0]
+            for j, col in enumerate(cols):
+                k = ("tx", "ty", "tz")[col]
+                scene.set_value(it["ri"], it["chans"][k], it["vals"][k] + sol[j])
+
     def _end_drag(self):
+        if getattr(self, "_geo_tool", None) is not None:          # a drag on the geometry: the tool stays as it was
+            self.tool, self._geo_tool = self._geo_tool, None
+        if self.drag is not None and self.drag.get("cpivot"):
+            self.tool = getattr(self, "tool_before_pivot", self.tool)
+            self.drag = None
+            self.update()
+            return
+        if self.drag is not None and self.drag.get("pivot"):
+            self.tool = getattr(self, "tool_before_pivot", self.tool)
+            self.drag = None
+            self.app.pose_changed(True)
+            self.update()
+            return
         if self.drag is not None and "comps" in self.drag:
             self.drag = None
             self.update()

@@ -6,17 +6,20 @@ Mouse (as in Maya):
   LMB drag inside the range ... move its keys (whole frames; keys under them are replaced, like Maya)
   LMB drag on a range end ..... scale its keys around the other end
   MMB drag .................... change time keeping the current pose (then S keys it there)
-  RMB ......................... Set Key, Cut / Copy / Paste / Delete, Snap, tangents, playback range
+  RMB ......................... Set Key, Cut / Copy / Paste / Delete, Snap, key colour, tangents, playback range
+Whole frames by default; holding Ctrl while dragging gives sub-frames (Preferences > Time Slider can make it the
+default: then Ctrl gives whole frames). Keys of time-warped channels show where they play.
 Keys shown: the channels selected in the Channel Box, else every channel of the selected controls.
 """
 import math
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import theme
+from . import prefs, theme
 
 # colours come from the palette (Windows > Settings/Preferences > Color Settings > Animation); Maya defaults:
 # key tick (204, 40, 40), key on the current frame (255, 120, 120), selected range band (190, 50, 50, 90)
+TICKS = {None: ("tl_key", "tl_key_cur"), "green": ("tl_key_green", None), "yellow": ("tl_key_yellow", None)}
 TANGENTS = ("auto", "spline", "clamped", "linear", "flat", "step")
 
 
@@ -26,12 +29,22 @@ class Timeline(QtWidgets.QWidget):
     def __init__(self, app):
         super().__init__()
         self.app = app
-        self.setMinimumHeight(46)
+        self.setMinimumHeight(prefs.get("time/height"))
+        prefs.changed.connect(self._pref)
         self.setMouseTracking(True)
         self.dragging = False
         self.range = None          # (first, last) selected frames, inclusive
         self._op = None            # current drag: dict(kind=scrub|select|move|scale-l|scale-r|hold, ...)
         self.clipboard = None      # {(ri, cid): [(dt, value, itype, otype, islope, oslope, broken)]}
+
+    def _pref(self, key):
+        if key == "time/height":
+            h = prefs.get(key)
+            self.setMinimumHeight(h)
+            for w in (self.parentWidget(), self.parentWidget() and self.parentWidget().parentWidget()):
+                if w is not None:
+                    w.setMinimumHeight(h + 2)
+        self.update()
 
     # ------------------------------------------------------------------ mapping
     # Maya: frame f is the cell [f, f + 1); its tick, number, key and the current-frame block start at the
@@ -65,6 +78,15 @@ class Timeline(QtWidgets.QWidget):
             f += 1
         return int(max(s.start, min(s.end, f)))
 
+    def _tf(self, x, mods=QtCore.Qt.NoModifier):
+        """Frame under x: whole, or with tenths when sub-frames are on (Ctrl swaps them)."""
+        sub = bool(mods & QtCore.Qt.ControlModifier) == bool(prefs.get("time/snap"))
+        if not sub:
+            return self._rf(x)
+        s = self.app.scene
+        f = round(max(s.start, min(s.end, self._f(x))), 1)
+        return int(f) if f == int(f) else f
+
     # ------------------------------------------------------------------ targets
     def targets(self):
         """(rig index, channel id) pairs whose keys the slider shows and edits."""
@@ -86,10 +108,25 @@ class Timeline(QtWidgets.QWidget):
                 yield ri, cid, c
 
     def key_times(self):
-        ts = set()
-        for _ri, _cid, c in self._curves():
-            ts.update(k.t for k in c.keys)
-        return sorted(ts)
+        return sorted(self.key_ticks())
+
+    def _at(self, ri, cid, t):
+        """Where a key shows (a time warp moves it)."""
+        return self.app.scene.rigs[ri].unwt(t, cid)
+
+    def key_ticks(self):
+        """{frame: colour} of the keys shown; with several colours on a frame yellow wins, then green."""
+        ts = {}
+        rigs = self.app.scene.rigs
+        for ri, cid, c in self._curves():
+            r = rigs[ri]
+            for k in c.keys:
+                t = k.t if r.warp is None else r.unwt(k.t, cid)
+                if k.tick and ts.get(t) != "yellow":
+                    ts[t] = k.tick
+                else:
+                    ts.setdefault(t, None)
+        return ts
 
     def _span(self):
         """Frames the edit commands act on: the selected range, else the current frame."""
@@ -120,16 +157,17 @@ class Timeline(QtWidgets.QWidget):
             if (self.width() - 20) / (span / cand) > 40:
                 step = cand
                 break
+        numbers = []
         p.setPen(TICK)
         for f in range(s.start, s.end + 1):
             x = self._cell(f)[0] + 0.5
             if (f - s.start) % step == 0 or f == s.end:
                 p.drawLine(QtCore.QPointF(x, h - 14), QtCore.QPointF(x, h - 3))
-                p.setPen(NUM)
-                p.drawText(QtCore.QPointF(x + 2, h - 16), str(f))
-                p.setPen(TICK)
+                numbers.append((x + 2, str(f)))
             elif step <= 5 or f % max(1, step // 5) == 0:
                 p.drawLine(QtCore.QPointF(x, h - 8), QtCore.QPointF(x, h - 3))
+        if not prefs.get("time/numbersOnTop"):
+            self._draw_numbers(p, numbers, h, NUM, None)
         self._draw_audio(p, s, h)
         for bm in getattr(s, "bookmarks", []) or []:                # time slider bookmarks
             c = QtGui.QColor(*bm.get("color", (90, 140, 220)))
@@ -158,26 +196,58 @@ class Timeline(QtWidgets.QWidget):
             self._draw_handles(p, x0, x1, h, RANGE_EDGE)
         # key ticks (Maya): they fill their frame's cell when zoomed in, a 2 px line when zoomed out; whole pixels
         cur = s.frame
-        for t in self.key_times():
+        width = prefs.get("time/keyWidth")
+        under = []
+        for t, tick in sorted(self.key_ticks().items()) if prefs.get("time/keyTicks") else ():
             if abs(t - round(t)) < 1e-6:
                 x0, x1 = self._cell(int(round(t)))
                 kw = x1 - x0 - 1 if x1 - x0 >= 4 else 2
             else:                                                   # a key between frames: a thin line there
                 x0, kw = int(round(self._x(t))), 2
-            p.fillRect(QtCore.QRect(x0, 2, max(2, kw), h - 6), KEY_CUR if abs(t - cur) < 1e-6 else KEY)
+            if width:
+                kw = min(kw, width)
+            here = abs(t - cur) < 1e-6
+            if tick:
+                col = theme.qcolor(TICKS[tick][0])
+                col = col.lighter(135) if here else col
+            else:
+                col = KEY_CUR if here else KEY
+            kw = max(2, kw)
+            p.fillRect(QtCore.QRect(x0, 2, kw, h - 6), col)
+            under.append((x0, x0 + kw))
+        if prefs.get("time/numbersOnTop"):
+            self._draw_numbers(p, numbers, h, NUM, under)
         x0, x1 = self._cell(int(cur))                               # current frame block + number
         x, bw = x0, max(3, x1 - x0)
         p.fillRect(QtCore.QRect(x, 0, bw, h), theme.qcolor("tl_cursor", 120))
+        if cur != int(cur):                                         # between frames: the exact place
+            p.fillRect(QtCore.QRect(int(round(self._x(cur))), 0, 2, h), theme.qcolor("tl_cursor"))
         p.setPen(QtGui.QColor(240, 240, 240) if theme.qcolor("tl_cursor").lightness() < 100 else QtGui.QColor(20, 20, 20))
         f_ = p.font(); f_.setBold(True); p.setFont(f_)
-        p.drawText(QtCore.QPointF(x + bw + 3, 13), str(int(cur)))
+        p.drawText(QtCore.QPointF(x + bw + 3, 13), "%g" % cur)
         if self.range and self.range[0] != self.range[1]:          # range frame numbers
             p.setPen(QtGui.QColor(255, 220, 220))
             f_.setBold(False); p.setFont(f_)
-            p.drawText(QtCore.QPointF(self._x(self.range[0]) + 2, h - 26), str(self.range[0]))
-            t = str(self.range[1])
+            p.drawText(QtCore.QPointF(self._x(self.range[0]) + 2, h - 26), "%g" % self.range[0])
+            t = "%g" % self.range[1]
             p.drawText(QtCore.QPointF(self._x(self.range[1] + 1) - 4 - p.fontMetrics().horizontalAdvance(t), h - 26), t)
         p.end()
+
+    def _draw_numbers(self, p, numbers, h, col, under):
+        """Frame numbers. under: the key marks they sit on; there the number gets a dark outline to stay readable."""
+        fm = p.fontMetrics()
+        p.setPen(col)
+        for x, t in numbers:
+            w = fm.horizontalAdvance(t)
+            if under and any(a < x + w and b > x for a, b in under):
+                path = QtGui.QPainterPath()
+                path.addText(QtCore.QPointF(x, h - 16), p.font(), t)
+                p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+                p.strokePath(path, QtGui.QPen(QtGui.QColor(0, 0, 0, 210), 3, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+                p.fillPath(path, QtGui.QColor(255, 255, 255))
+                p.setRenderHint(QtGui.QPainter.Antialiasing, False)
+            else:
+                p.drawText(QtCore.QPointF(x, h - 16), t)
 
     def _draw_handles(self, p, x0, x1, h, edge):
         """Maya range handles: arrows at both ends (scale), a double arrow in the middle (move)."""
@@ -250,7 +320,7 @@ class Timeline(QtWidgets.QWidget):
         self.range = None
         self._op = {"kind": "scrub"}
         self._last_scrub = None
-        self._scrub(x)
+        self._scrub(x, mods)
 
     def mouseDoubleClickEvent(self, e):
         if e.button() == QtCore.Qt.LeftButton:
@@ -269,16 +339,16 @@ class Timeline(QtWidgets.QWidget):
             return
         k = op["kind"]
         if k == "scrub":
-            self._scrub(x)
+            self._scrub(x, e.modifiers())
         elif k == "select":
             f = self._rf(x)
             a = op["anchor"]
             self.range = (min(a, f), max(a, f))
             self.update()
         elif k == "hold":
-            self._hold_to(self._rf(x))
+            self._hold_to(self._tf(x, e.modifiers()))
         elif k in ("move", "scale-l", "scale-r"):
-            self._drag_edit(x)
+            self._drag_edit(x, e.modifiers())
 
     def mouseReleaseEvent(self, e):
         op = self._op
@@ -291,12 +361,12 @@ class Timeline(QtWidgets.QWidget):
             self.app.scene.invalidate()
         elif op["kind"] == "hold":
             self.app.pose_changed(False)
-            self.app.status.showMessage("Pose carried to frame %d: press S to key it" % int(self.app.scene.frame), 4000)
+            self.app.status.showMessage("Pose carried to frame %g: press S to key it" % self.app.scene.frame, 4000)
         self.update()
 
-    def _scrub(self, x):
-        f = self._rf(x)
-        if f == int(self.app.scene.frame) and getattr(self, "_last_scrub", None) == f:
+    def _scrub(self, x, mods=QtCore.Qt.NoModifier):
+        f = self._tf(x, mods)
+        if f == self.app.scene.frame and getattr(self, "_last_scrub", None) == f:
             return                                    # same frame: nothing to evaluate again (steadier scrub)
         self._last_scrub = f
         self.frameChanged.emit(f)
@@ -308,7 +378,7 @@ class Timeline(QtWidgets.QWidget):
 
     def _hold_to(self, f):
         s = self.app.scene
-        if int(f) != int(s.frame):
+        if f != s.frame:
             self.app.goto(f)
         for (ri, cid), v in self._op["values"].items():
             if abs(s.rigs[ri].channel_value(cid, s.frame) - v) > 1e-9:
@@ -324,18 +394,22 @@ class Timeline(QtWidgets.QWidget):
         a, b = self.range
         orig = []
         for ri, cid, c in self._curves():
-            inside = [(k, k.t) for k in c.keys if a - 1e-6 <= k.t <= b + 1e-6]
-            outside = [k for k in c.keys if not (a - 1e-6 <= k.t <= b + 1e-6)]
+            at = [(k, self._at(ri, cid, k.t)) for k in c.keys]
+            last = b + (0.999 if b == int(b) else 0.0)               # the cell of the last frame, sub-frames included
+            inside = [(k, t) for k, t in at if a - 1e-6 <= t <= last]
+            outside = [k for k, t in at if not (a - 1e-6 <= t <= last)]
             if inside:
-                orig.append((ri, c, inside, outside))
+                orig.append((ri, cid, c, inside, outside))
         self._op = {"kind": kind, "x0": x, "range0": (a, b), "orig": orig, "rigs": sorted({o[0] for o in orig})}
 
-    def _drag_edit(self, x):
+    def _drag_edit(self, x, mods=QtCore.Qt.NoModifier):
         op = self._op
+        sub = bool(mods & QtCore.Qt.ControlModifier) == bool(prefs.get("time/snap"))
+        rnd = (lambda t: round(t, 1)) if sub else (lambda t: int(round(t)))
         a, b = op["range0"]
         fpx = max(1e-6, self._frame_px())
         if op["kind"] == "move":
-            d = int(round((x - op["x0"]) / fpx))
+            d = rnd((x - op["x0"]) / fpx)
             fn = lambda t: t + d
             na, nb = a + d, b + d
         else:
@@ -351,11 +425,12 @@ class Timeline(QtWidgets.QWidget):
                 return
             fac = (end1 - piv) / (end0 - piv)
             fn = lambda t: piv + (t - piv) * fac
-            na, nb = sorted((int(round(fn(a))), int(round(fn(b)))))
-        for ri, c, inside, outside in op["orig"]:
+            na, nb = sorted((rnd(fn(a)), rnd(fn(b))))
+        rigs = self.app.scene.rigs
+        for ri, cid, c, inside, outside in op["orig"]:
             moved = {}
             for k, t0 in inside:
-                k.t = float(int(round(fn(t0))))
+                k.t = float(rigs[ri].wt(rnd(fn(t0)), cid))
                 moved[k.t] = k                         # two keys on one frame: the later one wins
             keep = [k for k in outside if k.t not in moved]
             c.keys = keep + list(moved.values())
@@ -385,12 +460,34 @@ class Timeline(QtWidgets.QWidget):
         a, b = self._span()
         clip = {}
         for ri, cid, c in self._curves():
-            ks = [(k.t - a, k.v, k.itype, k.otype, k.islope, k.oslope, k.broken)
-                  for k in c.keys if a - 1e-6 <= k.t <= b + 1e-6]
+            ks = [(self._at(ri, cid, k.t) - a, k.v, k.itype, k.otype, k.islope, k.oslope, k.broken, k.tick)
+                  for k in self._within(ri, cid, c, a, b)]
             if ks:
                 clip[(ri, cid)] = ks
         self.clipboard = clip or self.clipboard
         return len(clip)
+
+    def _within(self, ri, cid, c, a, b):
+        """Keys of a curve that show in [a, b]; a whole frame includes its sub-frames when it is a range end."""
+        hi = b + (0.999 if self.range and b == int(b) else 1e-6)
+        return [k for k in c.keys if a - 1e-6 <= self._at(ri, cid, k.t) <= hi]
+
+    def color_keys(self, tick):
+        """Colour of the keys of the selected range (or the current frame): None red, "green", "yellow". Maya gets
+        them as breakdown (green) and special (yellow) keys."""
+        s = self.app.scene
+        s.checkpoint()
+        a, b = self._span()
+        n = 0
+        for ri, cid, c in self._curves():
+            for k in self._within(ri, cid, c, a, b):
+                k.tick = tick
+                n += 1
+                c.rev += 1
+        self._finish()
+        if not n:
+            self.app.status.showMessage("No keys here: select controls with keys on this frame or Shift + drag a range", 4000)
+        return n
 
     def delete_keys(self):
         a, b = self._span()
@@ -399,7 +496,8 @@ class Timeline(QtWidgets.QWidget):
         rigs = set()
         for ri, cid, c in self._curves():
             n = len(c.keys)
-            c.keys = [k for k in c.keys if not (a - 1e-6 <= k.t <= b + 1e-6)]
+            gone = {id(k) for k in self._within(ri, cid, c, a, b)}
+            c.keys = [k for k in c.keys if id(k) not in gone]
             if len(c.keys) != n:
                 c._sync(); c.recompute(); rigs.add(ri)
         self._finish(rigs)
@@ -425,14 +523,15 @@ class Timeline(QtWidgets.QWidget):
             c = inst.curves.get(cid)
             if c is None:
                 c = inst.curves[cid] = AnimCurve()
+            at = {id(k): inst.unwt(k.t, cid) for k in c.keys}
             if insert:
                 for k in c.keys:
-                    if k.t >= f - 1e-6:
-                        k.t += length + 1
+                    if at[id(k)] >= f - 1e-6:
+                        k.t = float(inst.wt(at[id(k)] + length + 1, cid))
             else:
-                c.keys = [k for k in c.keys if not (f - 1e-6 <= k.t <= f + length + 1e-6)]
-            for dt, v, it, ot, isl, osl, br in ks:
-                c.keys.append(Key(f + dt, v, it, ot, isl, osl, br))
+                c.keys = [k for k in c.keys if not (f - 1e-6 <= at[id(k)] <= f + length + 1e-6)]
+            for dt, v, it, ot, isl, osl, br, tick in ks:
+                c.keys.append(Key(inst.wt(f + dt, cid), v, it, ot, isl, osl, br, tick=tick))
             c._sync(); c.recompute()
             rigs.add(ri)
         self._finish(rigs)
@@ -445,8 +544,9 @@ class Timeline(QtWidgets.QWidget):
         for ri, cid, c in self._curves():
             byt = {}
             for k in c.keys:
-                if a - 1e-6 <= k.t <= b + 1e-6:
-                    k.t = float(round(k.t))
+                t = self._at(ri, cid, k.t)
+                if a - 1e-6 <= t <= b + 0.999:
+                    k.t = float(s.rigs[ri].wt(int(round(t)), cid))
                 byt[k.t] = k
             c.keys = list(byt.values())
             c._sync(); c.recompute(); rigs.add(ri)
@@ -459,7 +559,7 @@ class Timeline(QtWidgets.QWidget):
         rigs = set()
         for ri, cid, c in self._curves():
             for k in c.keys:
-                if a - 1e-6 <= k.t <= b + 1e-6:
+                if a - 1e-6 <= self._at(ri, cid, k.t) <= b + 0.999:
                     k.itype = k.otype = tangent
             c.recompute(); c.rev += 1; rigs.add(ri)
         self._finish(rigs)
@@ -467,7 +567,7 @@ class Timeline(QtWidgets.QWidget):
     def range_to_playback(self):
         if self.range and self.range[1] > self.range[0]:
             s = self.app.scene
-            s.start, s.end = self.range
+            s.start, s.end = int(self.range[0]), int(self.range[1])
             for w, v in (("start_spin", s.start), ("end_spin", s.end)):
                 sp = getattr(self.app, w, None)
                 if sp is not None:
@@ -485,8 +585,14 @@ class Timeline(QtWidgets.QWidget):
         pa = m.addAction("Paste", self.paste_keys); pa.setEnabled(bool(self.clipboard))
         pi = m.addAction("Paste Insert", lambda: self.paste_keys(True)); pi.setEnabled(bool(self.clipboard))
         m.addAction("Delete", self.delete_keys)
-        m.addAction("Snap", self.snap_keys)
+        m.addAction("Snap (keys to whole frames)", self.snap_keys)
         m.addSeparator()
+        cm = m.addMenu("Key Color")
+        for tick, label in ((None, "Red (key)"), ("green", "Green (Maya breakdown)"), ("yellow", "Yellow (Maya special)")):
+            px = QtGui.QPixmap(12, 12); px.fill(theme.qcolor(TICKS[tick][0]))
+            cm.addAction(QtGui.QIcon(px), label, lambda t=tick: self.color_keys(t))
+        if hasattr(self.app, "timewarp_menu"):
+            self.app.timewarp_menu(m.addMenu("Time Warp"))
         tm = m.addMenu("Tangents")
         for t in TANGENTS:
             tm.addAction(t.capitalize() if t != "step" else "Stepped", lambda t=t: self.set_tangents(t))
@@ -494,4 +600,7 @@ class Timeline(QtWidgets.QWidget):
         m.addAction("Select All", lambda: (setattr(self, "range", (self.app.scene.start, self.app.scene.end)), self.update()))
         sr = m.addAction("Set Range to Selection", self.range_to_playback)
         sr.setEnabled(bool(self.range and self.range[1] > self.range[0]))
+        if hasattr(self.app, "open_preferences"):
+            m.addSeparator()
+            m.addAction("Preferences…", lambda: self.app.open_preferences("Time Slider"))
         m.exec(pos)

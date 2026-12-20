@@ -67,6 +67,14 @@ def _icon(kind, size=22, color=QtGui.QColor(215, 215, 215)):
         p.drawRect(QtCore.QRectF(s * 0.16, s * 0.34, s * 0.5, s * 0.36))
         p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(s * 0.66, s * 0.46), QtCore.QPointF(s * 0.86, s * 0.34),
                                        QtCore.QPointF(s * 0.86, s * 0.7), QtCore.QPointF(s * 0.66, s * 0.58)]))
+    elif kind == "camattr":               # Maya: Camera Attribute Editor (a camera over an attribute list)
+        p.drawRect(QtCore.QRectF(s * 0.12, s * 0.16, s * 0.4, s * 0.28))
+        p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(s * 0.52, s * 0.25), QtCore.QPointF(s * 0.68, s * 0.16),
+                                       QtCore.QPointF(s * 0.68, s * 0.44), QtCore.QPointF(s * 0.52, s * 0.35)]))
+        for k in range(3):
+            y = s * (0.58 + 0.13 * k)
+            p.drawLine(QtCore.QPointF(s * 0.14, y), QtCore.QPointF(s * 0.3, y))
+            p.drawLine(QtCore.QPointF(s * 0.38, y), QtCore.QPointF(s * 0.86, y))
     elif kind == "filmgate":
         p.drawRect(QtCore.QRectF(s * 0.14, s * 0.26, s * 0.72, s * 0.48))
         p.drawRect(QtCore.QRectF(s * 0.26, s * 0.36, s * 0.48, s * 0.28))
@@ -295,24 +303,27 @@ class ViewportPanel(QtWidgets.QWidget):
                 menu.addAction(a)
             return a
 
+        # Maya panel menus: View (camera, framing, camera settings), Shading, Lighting, Show, Panels
         view = self.menu.addMenu("View")
-        view.addAction("Frame selection\tF", viewport.frame_selection)
-        view.addAction("Frame all\tA", lambda: app.frame_all())
-        view.addSeparator()
-        self.cam_menu = view.addMenu("Look through")
+        self.cam_menu = view.addMenu("Select Camera")
         self.cam_menu.aboutToShow.connect(lambda: app._fill_cam_menu(self.cam_menu))
-        view.addAction("Default perspective", lambda: app.look_through(-1))
+        view.addAction("Default Perspective", lambda: app.look_through(-1))
+        view.addAction("Camera Attribute Editor...", lambda: app.camera_attributes())
         view.addSeparator()
-        toggle("selvis", "Select visible only (box selection ignores hidden controls)", "select_visible", "selvis", view)
+        view.addAction("Frame All\tA", lambda: app.frame_all())
+        view.addAction("Frame Selection\tF", viewport.frame_selection)
+        view.addSeparator()
+        self.cam_settings = view.addMenu("Camera Settings")      # filled below with the gate / pan-zoom toggles
         shading = self.menu.addMenu("Shading")
-        toggle("lit", "Lighting", "lit", "lit", shading)
-        toggle("shadows", "Shadows", "shadows", "shadows", shading)
-        toggle("ao", "Ambient occlusion", "ssao", "ao", shading)
-        shading.addSeparator()
-        toggle("mayalight", "Maya default lighting (like a playblast)", "maya_lighting", None, shading)
-        toggle("alllights", "Use All Lights (scene lights, 7)", "use_all_lights", None, shading)
-        shading.addSeparator()
-        toggle("xray", "X-Ray controls (see controls through the geometry)", "xray_controls", "xray", shading)
+        toggle("xray", "X-Ray Controls (see controls through the geometry)", "xray_controls", "xray", shading)
+        toggle("selvis", "Select Visible Only (box selection ignores hidden controls)", "select_visible", "selvis", shading)
+        lighting = self.menu.addMenu("Lighting")
+        toggle("lit", "Lighting", "lit", "lit", lighting)
+        toggle("mayalight", "Use Default Lighting (like a playblast)", "maya_lighting", None, lighting)
+        toggle("alllights", "Use All Lights (7)", "use_all_lights", None, lighting)
+        lighting.addSeparator()
+        toggle("shadows", "Shadows", "shadows", "shadows", lighting)
+        toggle("ao", "Screen Space Ambient Occlusion", "ssao", "ao", lighting)
         show = self.menu.addMenu("Show")
         show.addAction("All", lambda: self._show_all(True))
         show.addAction("None", lambda: self._show_all(False))
@@ -340,49 +351,63 @@ class ViewportPanel(QtWidgets.QWidget):
                 lt.aboutToShow.connect(lambda: app._fill_cam_menu(lt))
                 panels.addAction("Default perspective", lambda: app.look_through(-1))
         panels.aboutToShow.connect(fill_panels)
-        for mn in (view, shading, show):
+        for mn in (view, shading, lighting, show):
             mn.aboutToShow.connect(lambda: getattr(app, "panes", None) and app.panes.set_active(getattr(self, "slot", 0)))
 
-        # icon bar: camera, frame, show toggles, shading toggles
-        cam_b = QtWidgets.QToolButton(); cam_b.setIcon(_icon("camera", 18)); cam_b.setToolTip("Look through camera")
-        cam_b.setPopupMode(QtWidgets.QToolButton.InstantPopup)
-        cm = QtWidgets.QMenu(cam_b); cm.aboutToShow.connect(lambda: app._fill_cam_menu(cm)); cam_b.setMenu(cm)
-        il.addWidget(cam_b)
-        fb = QtWidgets.QToolButton(); fb.setIcon(_icon("frame", 18)); fb.setToolTip("Frame selection (F)")
-        fb.clicked.connect(viewport.frame_selection); il.addWidget(fb)
-        ca = QtWidgets.QToolButton(); ca.setText("Cam"); ca.setToolTip("Camera Attributes: focal length, film back, film fit, "
-                                                                        "overscan, 2D pan/zoom, depth of field, resolution")
-        ca.clicked.connect(lambda: app.camera_attributes()); il.addWidget(ca)
-        # Maya panel toolbar: gates, 2D pan/zoom, depth of field
-        for key, label, attr, icon in (("filmgate", "Film gate", "show_film_gate", "filmgate"),
-                                       ("resgate", "Resolution gate", "show_res_gate", "resgate"),
-                                       ("gatemask", "Gate mask", "gate_mask", "gatemask"),
+        # camera display toggles (Maya: View > Camera Settings and the panel toolbar)
+        for key, label, attr, icon in (("filmgate", "Film Gate", "show_film_gate", "filmgate"),
+                                       ("resgate", "Resolution Gate", "show_res_gate", "resgate"),
+                                       ("gatemask", "Gate Mask", "gate_mask", "gatemask"),
                                        ("panzoom", "2D Pan/Zoom (\\ + middle drag pans, \\ + left drag zooms)", "pan_zoom_ui", "panzoom"),
-                                       ("dof", "Depth of field", "show_dof", "dof")):
+                                       ("dof", "Depth of Field", "show_dof", "dof")):
             a = QtGui.QAction(_icon(icon, 18), label, self, checkable=True, checked=bool(getattr(viewport, attr)))
             a.toggled.connect(lambda v, at=attr: viewport.set_camera_display(at, v))
             self.acts[key] = a
-            b = QtWidgets.QToolButton(); b.setDefaultAction(a); b.setFocusPolicy(QtCore.Qt.NoFocus); il.addWidget(b)
-        self.cam_label = QtWidgets.QLabel(" persp ")
+            self.cam_settings.addAction(a)
+
+        # icon bar in Maya's order: camera | gates and grid | lighting | x-ray | what is shown | animation aids
+        def btn(key):
+            b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts[key]); b.setFocusPolicy(QtCore.Qt.NoFocus)
+            b.setAutoRaise(True)
+            il.addWidget(b)
+            return b
+
+        def divider():
+            ln = QtWidgets.QFrame(); ln.setObjectName("vpDivider"); ln.setFrameShape(QtWidgets.QFrame.VLine)
+            ln.setFixedWidth(9); ln.setStyleSheet("QFrame#vpDivider { color: #555; margin: 3px 4px; }")
+            il.addWidget(ln)
+
+        cam_b = QtWidgets.QToolButton(); cam_b.setIcon(_icon("camera", 18)); cam_b.setToolTip("Select Camera (look through)")
+        cam_b.setPopupMode(QtWidgets.QToolButton.InstantPopup); cam_b.setAutoRaise(True)
+        cm = QtWidgets.QMenu(cam_b); cm.aboutToShow.connect(lambda: app._fill_cam_menu(cm)); cam_b.setMenu(cm)
+        il.addWidget(cam_b)
+        ca = QtWidgets.QToolButton(); ca.setIcon(_icon("camattr", 18)); ca.setAutoRaise(True)
+        ca.setToolTip("Camera Attribute Editor: focal length, film back, film fit, overscan, 2D pan/zoom, "
+                      "depth of field, resolution")
+        ca.clicked.connect(lambda: app.camera_attributes()); il.addWidget(ca)
+        btn("panzoom")
+        divider()
+        for key in ("grid", "filmgate", "resgate", "gatemask"):
+            btn(key)
+        divider()
+        for key in ("lit", "shadows", "ao", "dof"):
+            b = btn(key)
+        from . import dof
+        dm = QtWidgets.QMenu(b); dm.aboutToShow.connect(lambda: dof.fill_menu(dm, self.vp))
+        b.setMenu(dm); b.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup); b.setMinimumWidth(42)     # the arrow: focus and amount
+        divider()
+        for key in ("xray", "selvis"):
+            btn(key)
+        divider()
+        for key in ("controls", "joints", "mesh", "sets"):
+            btn(key)
+        divider()
+        for key in ("ghosts", "trails"):
+            btn(key)
+        il.addStretch(1)
+        self.cam_label = QtWidgets.QLabel(" persp ")             # the camera this panel looks through
         self.cam_label.setStyleSheet("color: #e8c070; font-size: 11px;")
         il.addWidget(self.cam_label)
-        il.addSpacing(10)
-        for key in ("controls", "joints", "mesh", "sets", "grid"):
-            b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts[key]); b.setFocusPolicy(QtCore.Qt.NoFocus)
-            il.addWidget(b)
-        il.addSpacing(10)
-        for key in ("lit", "shadows", "ao"):
-            b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts[key]); b.setFocusPolicy(QtCore.Qt.NoFocus)
-            il.addWidget(b)
-        il.addSpacing(10)
-        for key in ("xray", "selvis"):
-            b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts[key]); b.setFocusPolicy(QtCore.Qt.NoFocus)
-            il.addWidget(b)
-        il.addSpacing(10)
-        for key in ("ghosts", "trails"):
-            b = QtWidgets.QToolButton(); b.setDefaultAction(self.acts[key]); b.setFocusPolicy(QtCore.Qt.NoFocus)
-            il.addWidget(b)
-        il.addStretch(1)
         viewport.markingMenu.connect(self.marking_menu)
         self.sync()
 

@@ -10,6 +10,8 @@ the title to float it. The layout is saved on exit; Windows > Reset layout resto
 """
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import DragInt, DragSpin
+
 LAYOUT_VERSION = 3          # bumped when the default layout changes (saved layouts are reset once)
 import os as _os
 SETTINGS = ("toolanim", _os.environ.get("RITMO_LAYOUT_PROFILE", "toolanim"))   # tests use their own profile
@@ -250,6 +252,10 @@ def build_top(app):
             app.mask_buttons[key] = b
         st.addWidget(b)
     _sep(st)
+    app.geo_anim_btn = _sicon("geo_anim", "Animate on Geometry (Ctrl+G): drag the character's skin instead of its controls",
+                              lambda on: app.set_geo_anim(on), checkable=True)
+    st.addWidget(app.geo_anim_btn)
+    _sep(st)
     spacer = QtWidgets.QWidget(); spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
     st.addWidget(spacer)
     # input line: select by name
@@ -357,6 +363,13 @@ def add_shelf_button(app, shelf, label, code, tooltip=""):
 
 
 # ----------------------------------------------------------------------------- bottom: time, range, command
+class _FrameBox(QtWidgets.QDoubleSpinBox):
+    """Current time: 12, or 12.5 between frames."""
+
+    def textFromValue(self, v):
+        return "%g" % round(v, 3)
+
+
 def _time_slider(app):
     s = app.scene
     # Time Slider: full width under every panel, like Maya
@@ -366,11 +379,11 @@ def _time_slider(app):
     lay.setContentsMargins(2, 0, 2, 0)
     lay.setSpacing(2)
     lay.addWidget(app.timeline, 1)
-    app.cur_spin = QtWidgets.QDoubleSpinBox()
-    app.cur_spin.setDecimals(0); app.cur_spin.setRange(-100000, 100000); app.cur_spin.setMinimumWidth(64); app.cur_spin.setObjectName("noArrows"); app.cur_spin.setAlignment(QtCore.Qt.AlignCenter)
-    app.cur_spin.setToolTip("Current time")
+    app.cur_spin = _FrameBox()
+    app.cur_spin.setDecimals(3); app.cur_spin.setRange(-100000, 100000); app.cur_spin.setMinimumWidth(64); app.cur_spin.setObjectName("noArrows"); app.cur_spin.setAlignment(QtCore.Qt.AlignCenter)
+    app.cur_spin.setToolTip("Current time (12.5 goes between frames)")
     app.cur_spin.setValue(s.frame)
-    app.cur_spin.editingFinished.connect(lambda: app.goto(int(app.cur_spin.value())))
+    app.cur_spin.editingFinished.connect(lambda: app.goto(app.cur_spin.value()))
     lay.addWidget(app.cur_spin)
     for txt, fn, tip in (("⏮", lambda: app.goto(app.scene.start), "Go to start of playback range (Alt+Shift+V)"),
                          ("◀|", lambda: app.step(-1), "Step back one frame (Alt+,)"),
@@ -382,7 +395,7 @@ def _time_slider(app):
         b = _btn(txt, tip, fn, 40)
         b.setObjectName("playButton")
         lay.addWidget(b)
-    w.setMinimumHeight(48)
+    w.setMinimumHeight(app.timeline.minimumHeight() + 2)
     ts.addWidget(w)
 
 
@@ -396,7 +409,7 @@ def _range_slider(app):
     lay.setSpacing(3)
 
     def spin(v, tip):
-        b = QtWidgets.QSpinBox(); b.setRange(-100000, 100000); b.setValue(v); b.setMinimumWidth(64); b.setToolTip(tip); b.setObjectName("noArrows")
+        b = DragInt(); b.setRange(-100000, 100000); b.setValue(v); b.setMinimumWidth(64); b.setToolTip(tip); b.setObjectName("noArrows")
         b.setAlignment(QtCore.Qt.AlignCenter)
         return b
     app.anim_start = spin(s.start, "Animation start")
@@ -409,7 +422,7 @@ def _range_slider(app):
     lay.addWidget(app.range_slider, 1)
     for b in (app.end_spin, app.anim_end):
         lay.addWidget(b)
-    app.fps_spin = QtWidgets.QDoubleSpinBox(); app.fps_spin.setRange(1, 240); app.fps_spin.setValue(s.fps)
+    app.fps_spin = DragSpin(); app.fps_spin.setRange(1, 240); app.fps_spin.setValue(s.fps)
     app.fps_spin.setSuffix(" fps"); app.fps_spin.setFixedWidth(84)
     app.fps_spin.valueChanged.connect(lambda v: setattr(app.scene, "fps", v))
     lay.addWidget(app.fps_spin)
@@ -417,17 +430,20 @@ def _range_slider(app):
     app.eval_combo.setToolTip("Evaluation mode (Maya): Parallel = characters in parallel threads + incremental "
                               "evaluation; DG = one after the other, every node every time")
     app.eval_combo.currentIndexChanged.connect(lambda i: app.set_evaluation(mode="parallel" if i == 0 else "dg"))
-    lay.addWidget(app.eval_combo)
+    app.eval_combo.setParent(w); app.eval_combo.hide()                # Preferences > Evaluation
     app.cache_btn = QtWidgets.QToolButton(); app.cache_btn.setText("Cache"); app.cache_btn.setCheckable(True)
     app.cache_btn.setToolTip("Cached Playback (Maya): frames are evaluated in the background and played from memory")
     app.cache_btn.toggled.connect(lambda on: app.set_evaluation(cached=on))
-    lay.addWidget(app.cache_btn)
+    app.cache_btn.setParent(w); app.cache_btn.hide()
     app.autokey_act = QtGui.QAction("Auto key", app, checkable=True, checked=True)
     app.autokey_act.setToolTip("Auto key (Maya: the key button at the right of the range slider)")
     app.autokey_act.toggled.connect(lambda v: setattr(app, "autokey", v))
     ak = QtWidgets.QToolButton(); ak.setDefaultAction(app.autokey_act); ak.setObjectName("autoKeyButton")
     ak.setFocusPolicy(QtCore.Qt.NoFocus)
     lay.addWidget(ak)
+    gear = _sicon("prefs", "Preferences (Maya: the button at the end of the range slider)", lambda: app.open_preferences())
+    gear.setObjectName("prefsButton")
+    lay.addWidget(gear)
 
     def ranges_changed():
         # the animation range always contains the playback range (Maya)
@@ -435,6 +451,7 @@ def _range_slider(app):
             app.anim_start.setValue(app.start_spin.value())
         if app.anim_end.value() < app.end_spin.value():
             app.anim_end.setValue(app.end_spin.value())
+        app.scene.anim_range = (app.anim_start.value(), app.anim_end.value())
         app.range_slider.update()
     app.start_spin.valueChanged.connect(app._range_changed)
     app.end_spin.valueChanged.connect(app._range_changed)

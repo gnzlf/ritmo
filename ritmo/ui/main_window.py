@@ -8,6 +8,7 @@ import numpy as np
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import DragInt, DragSpin
 from ..core.scene import Scene
 from .viewport import Viewport
 from .panels import Timeline, ChannelBox, Outliner, GraphEditor
@@ -71,9 +72,8 @@ class MainWindow(QtWidgets.QMainWindow):
         ae_dock = self._dock("Attribute Editor", self.attr_editor, QtCore.Qt.RightDockWidgetArea)
         self.tabifyDockWidget(cb_dock, ae_dock)        # Maya: Channel Box and Attribute Editor tabs on the right
         from .camera_panel import CameraPanel
-        self.camera_panel = CameraPanel(self)
-        cam_dock = self._dock("Camera Attributes", self.camera_panel, QtCore.Qt.RightDockWidgetArea)
-        self.tabifyDockWidget(cb_dock, cam_dock)
+        self.camera_panel = CameraPanel(self)          # shown inside the Attribute Editor (Maya: camera AE)
+        self._ae_camera = None                         # None, or the camera the Attribute Editor shows (-1 = persp)
         cb_dock.raise_()
         from .layer_editor import AnimLayerEditor, DisplayLayerEditor
         self.layers_panel = AnimLayerEditor(self)      # Maya Layer Editor: Anim tab
@@ -133,7 +133,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabifyDockWidget(gd, nd)
         nd.hide()
         gd.raise_()
-        cam_dock.hide()
         ctrl_dock.raise_()
         from . import mayalayout
         mayalayout.build_bottom(self)       # Maya: time slider, range slider, command line across the bottom
@@ -177,9 +176,9 @@ class MainWindow(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(300, lambda: animkey_host.load_into_shelf(self, quiet=True))
             if os.environ.get("RITMO_NO_UPDATE_CHECK") != "1":
                 QtCore.QTimer.singleShot(6000, lambda: animkey_host.check_async(self, manual=False))
-        sec = int(os.environ.get("RITMO_AUTOSAVE", "300"))
-        if sec > 0:
-            self.autosave_timer.start(sec * 1000)
+        from . import prefs
+        self._set_autosave()
+        prefs.changed.connect(lambda k: self._set_autosave() if k == "files/autosave" else self.viewport.update())
         mayalayout.restore(self)            # the layout the user left (panels moved, tabbed, floated)
         from .. import api
         api.attach(app=self)                # scripting API: `import toolanim as ta`
@@ -191,8 +190,40 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ----------------------------------------------------------------- colours
     def open_color_settings(self):
-        from .color_settings import ColorSettings
-        return ColorSettings.show_for(self)
+        return self.open_preferences("Colors").colors
+
+    def open_preferences(self, page=None):
+        """Every setting in one window (the gear beside the range slider)."""
+        from .preferences import Preferences
+        return Preferences.show_for(self, page)
+
+    def _set_autosave(self):
+        from . import prefs
+        env = os.environ.get("RITMO_AUTOSAVE")
+        sec = int(env) if env else prefs.get("files/autosave") * 60
+        self.autosave_timer.stop()
+        if sec > 0:
+            self.autosave_timer.start(sec * 1000)
+
+    # ----------------------------------------------------------------- animate on the geometry
+    geo_anim = False
+
+    def set_geo_anim(self, on):
+        """Pose the character by its skin (Rumba, Presto): click / drag the mesh, the control is found for you."""
+        self.geo_anim = bool(on)
+        self.geo_anim_act.blockSignals(True); self.geo_anim_act.setChecked(self.geo_anim); self.geo_anim_act.blockSignals(False)
+        b = getattr(self, "geo_anim_btn", None)
+        if b is not None and b.isChecked() != self.geo_anim:
+            b.blockSignals(True); b.setChecked(self.geo_anim); b.blockSignals(False)
+        for v in getattr(self, "all_viewports", [self.viewport]):
+            v.hover_pid = 0
+            v.update()
+        self.status.showMessage("Animate on Geometry: drag the character's skin (Q decides move / turn, W moves, E turns)"
+                                if on else "Animate with the controls", 5000)
+
+    def timewarp_menu(self, menu):
+        from . import timewarp_ui
+        timewarp_ui.fill(self, menu)
 
     def _on_theme_changed(self):
         """Windows > Settings/Preferences > Color Settings changed the palette: repaint what draws itself."""
@@ -304,6 +335,13 @@ class MainWindow(QtWidgets.QMainWindow):
         for typ, label in (("ambient", "Ambient Light"), ("directional", "Directional Light"),
                            ("point", "Point Light"), ("spot", "Spot Light")):
             act(lm, label, lambda _=False, t=typ: self.create_light(t))
+        cmn = cr.addMenu("Cameras")                   # Maya: Create > Cameras
+        act(cmn, "Camera", lambda: self.create_camera("camera"))
+        act(cmn, "Camera and Aim", lambda: self.create_camera("aim"))
+        act(cmn, "Camera, Aim, and Up", lambda: self.create_camera("up"))
+        cmn.addSeparator()
+        act(cmn, "Create Camera from View", lambda: self.create_camera("camera", from_view=True))
+        act(cmn, "Delete Selected Cameras", self.delete_selected_cameras)
         se = mb.addMenu("&Select")
         act(se, "All Controls", self.select_all, "Ctrl+Shift+A")
         act(se, "Controls of the Selected Characters", self.select_character_controls)
@@ -317,6 +355,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.geo_select_act = act(se, "Select Geometry (click meshes instead of controls)", self.toggle_geo_select)
         self.geo_select_act.setCheckable(True)
 
+        self.geo_anim_act = act(se, "Animate on Geometry (drag the skin, no controls)", lambda on=False: self.set_geo_anim(on), "Ctrl+G")
+        self.geo_anim_act.setCheckable(True)
+
         mo = mb.addMenu("&Modify")
         act(mo, "Select Tool", lambda: self.set_tool("select"), "Q")
         act(mo, "Move Tool", lambda: self.set_tool("translate"), "W")
@@ -325,12 +366,27 @@ class MainWindow(QtWidgets.QMainWindow):
         act(mo, "Next Tool", lambda: self.cycle_tool(1), "T")
         act(mo, "Previous Tool", lambda: self.cycle_tool(-1), "Shift+T")
         mo.addSeparator()
-        act(mo, "Toggle World / Object Space", self.toggle_space, "X")
+        act(mo, "Toggle World / Object Space", self.toggle_space, "Alt+X")     # Maya: hold X snaps to the grid
+        act(mo, "Reset Custom Pivot", lambda: self.viewport.reset_custom_pivot())
         act(mo, "Manipulator Bigger", lambda: self.viewport.manip_size(1.25), "=", self.vpanel)
         act(mo, "Manipulator Smaller", lambda: self.viewport.manip_size(0.8), "-", self.vpanel)
         mo.addSeparator()
         self.dressing_act = act(mo, "Set Dressing (move objects of referenced sets)", self.toggle_set_dressing, "Ctrl+Shift+D")
         self.dressing_act.setCheckable(True)
+
+        uvmenu = mb.addMenu("&UV")                    # Maya Modeling: UV menu
+        act(uvmenu, "UV Editor", self.open_uv_editor)
+        uvmenu.addSeparator()
+        uvp = uvmenu.addMenu("Planar")
+        act(uvp, "Best Plane", lambda: self.uv_op("planar", "best"))
+        for _ax in "xyz":
+            act(uvp, "%s Axis" % _ax.upper(), lambda _ax=_ax: self.uv_op("planar", _ax))
+        act(uvmenu, "Cylindrical", lambda: self.uv_op("cylindrical"))
+        act(uvmenu, "Spherical", lambda: self.uv_op("spherical"))
+        act(uvmenu, "Automatic", lambda: self.uv_op("automatic"))
+        uvmenu.addSeparator()
+        act(uvmenu, "Unfold", lambda: self.uv_op("unfold"))
+        act(uvmenu, "Layout", lambda: self.uv_op("layout"))
 
         v = mb.addMenu("&Display")
         vp_ctx = self.vpanel
@@ -348,8 +404,7 @@ class MainWindow(QtWidgets.QMainWindow):
         _cv = QtCore.QSettings("toolanim", "toolanim").value("viewport/frustumCulling", True)
         self.viewport.frustum_culling = str(_cv).lower() not in ("false", "0")
         self.cull_act.setChecked(self.viewport.frustum_culling)
-        self.cull_act.toggled.connect(self.set_frustum_culling)
-        v.addAction(self.cull_act)
+        self.cull_act.toggled.connect(self.set_frustum_culling)      # (shown in Preferences > Viewport)
         v.addSeparator()
         act(v, "Show / Hide Controls", self.toggle_controls, "Alt+A")
         act(v, "Show / Hide Joints", lambda: self.vpanel.acts["joints"].toggle())
@@ -381,6 +436,7 @@ class MainWindow(QtWidgets.QMainWindow):
         me = wn.addMenu("Modeling Editors")
         act(me, "Tool Settings", lambda: self.toggle_dock("Tool Settings", True))
         act(me, "Sculpt Tool Settings", lambda: self.toggle_dock("Sculpt", True))
+        act(me, "UV Editor", self.open_uv_editor)
         ae = wn.addMenu("Animation Editors")
         act(ae, "Graph Editor", lambda: self.toggle_dock("Graph Editor", True))
         act(ae, "Dope Sheet", lambda: self.toggle_dock("Dope Sheet", True))
@@ -407,20 +463,17 @@ class MainWindow(QtWidgets.QMainWindow):
         act(wn, "Channel Box / Layer Editor", lambda: self.toggle_dock("Channel Box", True))
         act(wn, "Outliner", lambda: self.toggle_dock("Outliner", True))
         act(wn, "Node Editor", self.open_node_editor)
+        act(wn, "Hypershade (materials: lambert, aiStandardSurface)", self.open_hypershade)
         wn.addSeparator()
         sp = wn.addMenu("Settings/Preferences")        # Maya: Windows > Settings/Preferences
+        act(sp, "Preferences…", lambda: self.open_preferences())
         act(sp, "Hotkey Editor (shortcuts)…", lambda: extras.ShortcutsManager(self).exec())
         self.color_settings_action = act(sp, "Color Settings…", self.open_color_settings)
-        tm = sp.addMenu("Color Preset")
-        for name in theme.PRESETS:
-            act(tm, name, lambda _=False, n=name: theme.apply_preset(n))
-        fr = sp.addMenu("File References")             # Maya: Preferences > File References
         from . import channelbox_menu as _cbm
-        self.ref_lock_action = fr.addAction("Allow Locking and Unlocking Edits on Referenced Attributes")
+        self.ref_lock_action = QtGui.QAction("Allow Locking and Unlocking Edits on Referenced Attributes", self)   # Preferences
         self.ref_lock_action.setCheckable(True)
         self.ref_lock_action.setChecked(_cbm.allow_ref_lock_edits())
         self.ref_lock_action.toggled.connect(_cbm.set_allow_ref_lock_edits)
-        fr.aboutToShow.connect(lambda: self.ref_lock_action.setChecked(_cbm.allow_ref_lock_edits()))
 
         k = mb.addMenu("&Key")
         act(k, "Set Key", lambda: self.key_selected(), "S")
@@ -431,6 +484,11 @@ class MainWindow(QtWidgets.QMainWindow):
         k.addSeparator()
         act(k, "Insert Time (1 frame)", lambda: self.shift_time(1), "Ins")
         act(k, "Remove Time (1 frame)", lambda: self.shift_time(-1), "Shift+Ins")
+        twm = k.addMenu("Time Warp")
+        twm.aboutToShow.connect(lambda: self.timewarp_menu(twm))
+        kc = k.addMenu("Key Color (time slider)")
+        for tick, label in ((None, "Red (key)"), ("green", "Green (Maya breakdown)"), ("yellow", "Yellow (Maya special)")):
+            act(kc, label, lambda _=False, t=tick: self.timeline.color_keys(t))
         act(k, "Euler Filter", self.euler_filter_selected)
         act(k, "Rotate Order Switch…", self.rotate_order_dialog)
         act(k, "Space Switch (keep world position)…", self.space_switch_dialog, "Ctrl+Shift+W")
@@ -452,18 +510,15 @@ class MainWindow(QtWidgets.QMainWindow):
         act(k, "Bake Active Layer into Base", lambda: self.layers_panel.merge("bake"))
 
         n = mb.addMenu("&Playback")
-        em = n.addMenu("Evaluation Mode (Maya)")
         grp = QtGui.QActionGroup(self)
         self.eval_acts = {}
         for key, label in (("parallel", "Parallel (characters in parallel, incremental)"), ("dg", "DG (serial, every node)")):
             a = QtGui.QAction(label, self, checkable=True)
             a.triggered.connect(lambda _=False, k=key: self.set_evaluation(mode=k))
-            grp.addAction(a); em.addAction(a)
+            grp.addAction(a)                         # (shown in Preferences > Evaluation)
             self.eval_acts[key] = a
         self.cache_act = QtGui.QAction("Cached Playback", self, checkable=True)
         self.cache_act.triggered.connect(lambda on: self.set_evaluation(cached=on))
-        n.addAction(self.cache_act)
-        n.addSeparator()
         act(n, "Play / Stop (Alt+V; the space bar is the hotbox / pane maximize, like Maya)", self.toggle_play)
         act(n, "Play / Stop (Maya)", self.toggle_play, "Alt+V")
         act(n, "Go to Start (Maya)", lambda: self.goto(self.scene.start), "Alt+Shift+V")
@@ -613,7 +668,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def set_selection(self, sel, from_outliner=False):
         self._inspected = None
+        if from_outliner:
+            self.geo_clicked = None
+        if sel or not from_outliner:
+            self._ae_camera = None                     # selecting anything else leaves the camera's AE
         self.selection = list(dict.fromkeys(sel))
+        for v in getattr(self, "all_viewports", None) or [self.viewport]:
+            v.set_sel = None
         if self.selection:
             self._last_sel_kind = "ctrl"
         if not from_outliner:
@@ -621,6 +682,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "picker"):
             self.picker.sync()
         self.refresh_panels()
+        self._sync_hypershade()
         self.maya_event("SelectionChanged")
 
     def maya_event(self, name, *args):
@@ -643,7 +705,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                           "Maya commands asked for by scripts that toolanim does not have yet:\n\n" + txt)
 
     def select_all(self):
-        self.set_selection([(ri, n.name) for ri, inst in enumerate(self.scene.rigs) for n in inst.rig.controls])
+        self.set_selection([(ri, n.name) for ri, inst in enumerate(self.scene.rigs) for n in inst.rig.controls
+                            if not getattr(inst.rig, "is_warp_rig", False)])
 
     # ----------------------------------------------------------------- refresh
     def refresh_panels(self):
@@ -726,6 +789,19 @@ class MainWindow(QtWidgets.QMainWindow):
             self.scene._rig_state(r)
 
     # ----------------------------------------------------------------- time
+    def set_ranges(self, start, end, anim=None):
+        """Playback and animation range at once: one field at a time would clip the others (and the scene) halfway."""
+        start, end = int(start), max(int(start) + 1, int(end))
+        a0, a1 = anim or (start, end)
+        a0, a1 = min(int(a0), start), max(int(a1), end)
+        frame = self.scene.frame
+        for sp, v in ((self.anim_start, a0), (self.anim_end, a1), (self.start_spin, start), (self.end_spin, end)):
+            sp.blockSignals(True); sp.setValue(v); sp.blockSignals(False)
+        self._range_changed()
+        self.scene.anim_range = (a0, a1)
+        self.scene.frame = max(start, min(end, frame))
+        self.range_slider.update()
+
     def _range_changed(self):
         self.scene.start = self.start_spin.value()
         self.scene.end = max(self.scene.start + 1, self.end_spin.value())
@@ -775,39 +851,79 @@ class MainWindow(QtWidgets.QMainWindow):
     def isolate_select(self):
         """Maya isolate select: only the characters of the selection stay visible (again: everything back)."""
         iso = getattr(self, "_isolate", None)
+        mr = self.scene.model_rig()
         if iso is not None:
             for r, v in zip(self.scene.rigs, iso["rigs"]):
                 r.visible = v
             self.viewport.show_sets = iso["sets"]
+            if mr is not None and "models" in iso:
+                mr.hidden_nodes = set(iso["models"])
+            if iso.get("set_vis") is not None:
+                for st, v in zip(self.scene.sets, iso["set_vis"]):
+                    st["visible"] = v
             self._isolate = None
             self.status.showMessage("Isolate select off", 2000)
         else:
             keep = {ri for ri, _n in self.selection}
-            if not keep:
-                self.status.showMessage("Select a control of the character(s) to isolate", 2500)
+            set_sel = getattr(self.viewport, "set_sel", None)
+            if not keep and set_sel is None:
+                self.status.showMessage("Select a control, an object or a set to isolate", 2500)
                 return
             self._isolate = {"rigs": [r.visible for r in self.scene.rigs], "sets": self.viewport.show_sets}
             for ri, r in enumerate(self.scene.rigs):
                 r.visible = ri in keep
-            self.viewport.show_sets = False
-            self.status.showMessage("Isolate select: %d character(s) — Ctrl+1 again shows everything" % len(keep), 3000)
+            mri = self.scene.rigs.index(mr) if mr is not None else -1
+            if mri in keep:                          # objects made in toolanim: only the selected ones stay
+                self._isolate["models"] = set(getattr(mr, "hidden_nodes", ()) or ())
+                picked = {n for ri, n in self.selection if ri == mri}
+                mr.hidden_nodes = set(self._isolate["models"]) | {m["name"] for m in self.scene.models
+                                                                  if m["name"] not in picked}
+            if set_sel is not None and not keep:     # a referenced set picked in the viewport: only that set
+                self._isolate["set_vis"] = [st.get("visible", True) for st in self.scene.sets]
+                for i, st in enumerate(self.scene.sets):
+                    st["visible"] = i == set_sel[0]
+            else:
+                self.viewport.show_sets = False
+            self.status.showMessage("Isolate select on — Ctrl+1 again shows everything", 3000)
         self.outliner.rebuild()
         self.viewport.update()
 
     def hide_selected(self):
         """Maya Ctrl+H: hide the characters of the selection."""
         ris = sorted({ri for ri, _n in self.selection})
+        env = self.viewport.set_sel if not ris else None
+        if env is not None and env[0] < len(self.scene.sets):      # an object of the environment, or all of it
+            self._hide_set_object(env, True)
+            self._last_hidden = []
+            self._last_hidden_set = env
+            self.set_selection([])
+            self.outliner.rebuild()
+            self.viewport.update()
+            return
         if not ris:
             return
         for ri in ris:
             self.scene.rigs[ri].visible = False
         self._last_hidden = ris
+        self._last_hidden_set = None
         self.set_selection([])
         self.outliner.rebuild()
         self.viewport.update()
 
+    def _hide_set_object(self, env, hide):
+        st = self.scene.sets[env[0]]
+        if not env[1]:
+            st["visible"] = not hide
+            return
+        h = set(st.get("hidden") or ())
+        (h.add if hide else h.discard)(env[1])
+        st["hidden"] = sorted(h)
+
     def show_last_hidden(self):
         """Maya Ctrl+Shift+H: show what Ctrl+H hid last."""
+        env = getattr(self, "_last_hidden_set", None)
+        if env is not None and env[0] < len(self.scene.sets):
+            self._hide_set_object(env, False)
         for ri in getattr(self, "_last_hidden", []):
             if ri < len(self.scene.rigs):
                 self.scene.rigs[ri].visible = True
@@ -827,6 +943,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scene.bookmarks = []
         self.timeline.update()
 
+    def _attrs_only(self, ri, name):
+        """Is it a rig mesh's transform that is only here for the attributes added to it (or a time warp)?"""
+        if ri < len(self.scene.rigs) and getattr(self.scene.rigs[ri].rig, "is_warp_rig", False):
+            return True
+        c = getattr(getattr(self.scene.rigs[ri].rig, "prog", None), "compiler", None) if ri < len(self.scene.rigs) else None
+        return bool(c is not None and c.nodes.get(name, {}).get("attrsOnly"))
+
+    def _mesh_attr_node(self, ri, mi):
+        g = self.scene.rigs[ri].attr_edits.get("graph") or {}
+        if not g.get("attrs"):
+            return None
+        from ..mayacompat.graphwrap import mesh_name
+        x = mesh_name(ri, mi).rpartition(":")[2]
+        return x if x in g["attrs"] and x in self.scene.rigs[ri].rig.nodes else None
+
     def select_geometry(self, items, mods=QtCore.Qt.NoModifier):
         """Rig meshes selected (Maya: clicking geometry): [(rig index, mesh index)]. Shift adds, Ctrl removes."""
         cur = list(getattr(self, "geo_selection", []) or [])
@@ -843,17 +974,59 @@ class MainWindow(QtWidgets.QMainWindow):
             inst = self.scene.rigs[ri]
             m = inst.rig.meshes[mi]
             self.status.showMessage("%s:%s  (%d vertices)" % (inst.namespace, m.get("name", "mesh"), m.get("n", 0)), 4000)
+        # a mesh with attributes added in the shot (sculpt sliders): its transform is in the Channel Box / Graph Editor
+        own = []
+        for ri, mi in sel:
+            x = self._mesh_attr_node(ri, mi)
+            if x:
+                own.append((ri, x))
+        # Maya: a plain click replaces the selection (on nothing: deselects everything, manipulator included)
+        keep = [] if own or not (mods & (QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier)) else \
+            [s for s in self.selection if not self._attrs_only(*s)]
+        if own != self.selection and (own or len(keep) != len(self.selection)):
+            self.selection = own or keep
+            self.refresh_panels()
         if hasattr(self, "outliner"):
             self.outliner.sync()
         if hasattr(self, "attr_editor"):
             self.attr_editor.refresh(force=True)
+        self._sync_hypershade()
         self.viewport.update()
+
+    def select_set(self, si, path="", from_outliner=False):
+        """An object of a referenced set (environment, props), a group of it, or the whole set (path "")."""
+        self.geo_selection = []
+        self.geo_clicked = None
+        self._inspected = None
+        self._ae_camera = None
+        self._last_sel_kind = "ctrl"
+        self.selection = []
+        vps = getattr(self, "all_viewports", None) or [self.viewport]
+        for v in vps:
+            v.set_sel = (si, path)
+        if not from_outliner:
+            self.outliner.sync()
+        if hasattr(self, "picker"):
+            self.picker.sync()
+        self.refresh_panels()
+        self._sync_hypershade()
+        for v in vps:
+            v.update()
+        name = path.split("/")[-1] or self.scene.sets[si].get("name", "set")
+        self.status.showMessage(name if self.viewport.set_dressing else
+                                "%s  (locked: turn on Set Dressing, Ctrl+Shift+D, to move it)" % name, 5000)
+        self.maya_event("SelectionChanged")
+
+    def _sync_hypershade(self):
+        hs = getattr(self, "_hypershade", None)
+        if hs is not None and hs.isVisible():
+            hs.sync_selection()
 
     # ----------------------------------------------------------------- constraints (Constrain menu)
     def _helper_rig(self, ri):
         r = self.scene.rigs[ri].rig
         return getattr(r, "is_deformer_rig", False) or getattr(r, "is_constraint_rig", False) or \
-            getattr(r, "is_light_rig", False) or getattr(r, "is_model_rig", False)
+            getattr(r, "is_light_rig", False) or getattr(r, "is_cam_rig", False) or getattr(r, "is_warp_rig", False) or getattr(r, "is_model_rig", False)
 
     def create_constraint(self, typ):
         """Maya order: select the target(s), then the control to constrain last."""
@@ -1039,8 +1212,8 @@ class MainWindow(QtWidgets.QMainWindow):
         d = QtWidgets.QDialog(self); d.setWindowTitle("Image plane")
         f = QtWidgets.QFormLayout(d)
         depth = QtWidgets.QComboBox(); depth.addItems(["Behind the scene", "In front (with opacity)"])
-        op = QtWidgets.QDoubleSpinBox(); op.setRange(0.05, 1.0); op.setSingleStep(0.05); op.setValue(1.0)
-        off = QtWidgets.QSpinBox(); off.setRange(-100000, 100000)
+        op = DragSpin(); op.setRange(0.05, 1.0); op.setSingleStep(0.05); op.setValue(1.0)
+        off = DragInt(); off.setRange(-100000, 100000)
         cam = QtWidgets.QComboBox(); cam.addItems(["This camera (%s)" % self.viewport.cam.name, "Every camera"])
         f.addRow("Depth", depth); f.addRow("Opacity", op); f.addRow("Frame offset (sequences)", off); f.addRow("Camera", cam)
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
@@ -1179,7 +1352,7 @@ class MainWindow(QtWidgets.QMainWindow):
         os.makedirs(os.path.dirname(out), exist_ok=True)
         prev = self.viewport.scene_cam
         if camera and camera != "persp":
-            idx = next((i for i, c in enumerate(self.scene.cameras) if c["name"] == camera), None)
+            idx = next((i for i, c in enumerate(self.scene.camera_names()) if c == camera), None)
             if idx is not None:
                 self.look_through(idx)
         elif camera == "persp":
@@ -1204,6 +1377,18 @@ class MainWindow(QtWidgets.QMainWindow):
             vp.scene_cam = prev
             vp.update()
         return fmt
+
+    def open_uv_editor(self):
+        from . import uv_editor
+        return uv_editor.open_uv_editor(self)
+
+    def uv_op(self, kind, axis="best"):
+        from . import uv_editor
+        uv_editor.apply_to_selection(self, kind, axis)
+
+    def open_hypershade(self):
+        from . import hypershade
+        return hypershade.open_hypershade(self)
 
     def open_node_editor(self):
         self.toggle_dock("Node Editor", True)
@@ -1242,10 +1427,11 @@ class MainWindow(QtWidgets.QMainWindow):
         super().closeEvent(e)
 
     def goto(self, f):
-        self.scene.set_frame(int(f))
+        f = int(round(f)) if abs(f - round(f)) < 1e-4 else round(float(f), 3)      # sub-frames stay
+        self.scene.set_frame(f)
         self.maya_event("timeChanged")
         if hasattr(self, "cur_spin"):
-            self.cur_spin.blockSignals(True); self.cur_spin.setValue(int(f)); self.cur_spin.blockSignals(False)
+            self.cur_spin.blockSignals(True); self.cur_spin.setValue(f); self.cur_spin.blockSignals(False)
         self.channelbox.refresh()
         if self.camera_panel.isVisible():
             self.camera_panel.refresh()
@@ -1260,6 +1446,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def step(self, d):
         s = self.scene
         f = s.frame + d
+        if s.frame != int(s.frame):                # from a sub-frame: the next / previous whole frame
+            f = int(s.frame) + (1 if d > 0 else 0)
         if f > s.end: f = s.start
         if f < s.start: f = s.end
         self.goto(f)
@@ -1332,19 +1520,50 @@ class MainWindow(QtWidgets.QMainWindow):
     def playblast_dialog(self):
         base = os.path.splitext(self.scene.path)[0] + "_playblast" if self.scene.path else \
             os.path.join(os.path.expanduser("~"), APP_NAME + "_playblast")
-        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Playblast folder", os.path.dirname(base))
+        s = self.scene
+        # Maya Playblast Options: range, size, HUD, MP4 only
+        opt = QtWidgets.QDialog(self); opt.setWindowTitle("Playblast Options")
+        fl = QtWidgets.QFormLayout(opt)
+        st = getattr(self, "_pb_opts", {})
+        folder_e = QtWidgets.QLineEdit(st.get("folder") or os.path.dirname(base))
+        br = QtWidgets.QPushButton("Browse…")
+        br.clicked.connect(lambda: folder_e.setText(QtWidgets.QFileDialog.getExistingDirectory(
+            opt, "Playblast folder", folder_e.text()) or folder_e.text()))
+        row = QtWidgets.QHBoxLayout(); row.addWidget(folder_e, 1); row.addWidget(br)
+        fl.addRow("Folder", row)
+        a_e = DragInt(); a_e.setRange(-100000, 100000); a_e.setValue(s.start)
+        b_e = DragInt(); b_e.setRange(-100000, 100000); b_e.setValue(s.end)
+        rr = QtWidgets.QHBoxLayout(); rr.addWidget(a_e); rr.addWidget(b_e)
+        fl.addRow("Time range", rr)
+        w_e = DragInt(); w_e.setRange(16, 8192); w_e.setValue(st.get("w", 1920))
+        h_e = DragInt(); h_e.setRange(16, 8192); h_e.setValue(st.get("h", 1080))
+        sr = QtWidgets.QHBoxLayout(); sr.addWidget(w_e); sr.addWidget(h_e)
+        fl.addRow("Display size", sr)
+        hud_c = QtWidgets.QCheckBox("Heads-up display (scene, camera, focal length, frame)"); hud_c.setChecked(st.get("hud", True))
+        fl.addRow(hud_c)
+        only_c = QtWidgets.QCheckBox("MP4 only (delete the image frames after encoding)"); only_c.setChecked(st.get("only", True))
+        fl.addRow(only_c)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.button(QtWidgets.QDialogButtonBox.Ok).setText("Playblast")
+        bb.accepted.connect(opt.accept); bb.rejected.connect(opt.reject); fl.addRow(bb)
+        if opt.exec() != QtWidgets.QDialog.Accepted:
+            return
+        folder = folder_e.text().strip()
         if not folder:
             return
-        s = self.scene
-        dlg = QtWidgets.QProgressDialog("Playblast…", "Cancel", 0, s.end - s.start + 1, self)
+        self._pb_opts = {"folder": folder, "w": w_e.value(), "h": h_e.value(), "hud": hud_c.isChecked(),
+                         "only": only_c.isChecked()}
+        a, b = min(a_e.value(), b_e.value()), max(a_e.value(), b_e.value())
+        dlg = QtWidgets.QProgressDialog("Playblast…", "Cancel", 0, b - a + 1, self)
         dlg.setWindowModality(QtCore.Qt.WindowModal); dlg.show()
 
         def prog(i, n):
             dlg.setValue(i); QtWidgets.QApplication.processEvents()
             return not dlg.wasCanceled()
-        out, mp4 = extras.playblast(self, folder, s.start, s.end, progress=prog)
+        out, mp4 = extras.playblast(self, folder, a, b, width=w_e.value(), height=h_e.value(), progress=prog,
+                                    hud=hud_c.isChecked(), keep_frames=not only_c.isChecked())
         dlg.close()
-        msg = ("Playblast: %s" % mp4) if mp4 else ("Playblast frames in %s (install ffmpeg for an MP4)" % out)
+        msg = ("Playblast: %s" % mp4) if mp4 else ("Playblast frames in %s (ffmpeg not found: no MP4)" % out)
         self.status.showMessage(msg, 8000)
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(mp4 or out))
 
@@ -1410,13 +1629,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.update()
 
     def delete_sculpt_key(self):
+        fs = {id(inst): int(round(inst.wt(int(round(self.scene.frame))))) for inst in self.scene.rigs}
         f = int(round(self.scene.frame))
-        if not any(f in keys for inst in self.scene.rigs for keys in inst.sculpt.values()):
+        if not any(fs[id(inst)] in keys for inst in self.scene.rigs for keys in inst.sculpt.values()):
             return
         self.scene.checkpoint()
         for inst in self.scene.rigs:
             for mi in list(inst.sculpt):
-                inst.sculpt[mi].pop(f, None)
+                inst.sculpt[mi].pop(fs[id(inst)], None)
                 if not inst.sculpt[mi]:
                     del inst.sculpt[mi]
         self.scene.invalidate(); self.pose_changed(True)
@@ -1497,6 +1717,9 @@ class MainWindow(QtWidgets.QMainWindow):
         by = {}
         for ri, name in self.selection:
             cids = self.channels_of(ri, name)
+            skip = getattr(self.scene.rigs[ri].rig, "ae_only", None)      # a camera: what the Channel Box shows
+            if skip:
+                cids = [c for c in cids if c not in skip or self.scene.rigs[ri].curves.get(c)]
             if kind:
                 rig = self.scene.rigs[ri].rig
                 plug = {"t": "translate", "r": "rotate", "s": "scale"}[kind]
@@ -1604,7 +1827,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def set_model_mode(self, mode):
         """Maya F8 object / F9 vertex / F10 edge / F11 face on the selected model."""
+        from . import rigverts
         if mode == "object":
+            rigverts.leave(self)
             target = (self.model_comp or {}).get("name")
             self.model_mode = "object"
             self.model_comp = None
@@ -1616,8 +1841,21 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         name = self._model_target()
         if name is None:
+            if mode == "vertex" and self.scene.rigs:          # the characters' meshes: vertices for cluster / softMod
+                geo = list(getattr(self, "geo_selection", []) or [])
+                self.rig_vtx = True
+                self.rig_vtx_mesh = tuple(geo[-1]) if geo else None
+                self.model_mode, self.model_comp = "vertex", None
+                self._sync_selmode()
+                self.selection = []
+                self.refresh_panels()
+                self.status.showMessage("Vertex: click the character's mesh, then click or box select (Shift adds, Ctrl "
+                                        "removes); F8 goes back to the controls", 6000)
+                self.viewport.update()
+                return
             self.status.showMessage("Select a polygon model first (Create > Polygon Primitives)", 4000)
             return
+        rigverts.leave(self)
         if self.scene.model(name).get("nurbs") and mode != "vertex":
             self.status.showMessage("NURBS: F9 shows the Control Vertices (no edges / faces)", 4000)
             mode = "vertex"
@@ -1711,6 +1949,87 @@ class MainWindow(QtWidgets.QMainWindow):
         self.set_selection([(self.scene.rigs.index(lr), name)])
         self.status.showMessage("%s: move / rotate it, intensity and colour in the Channel Box (7: Use All Lights)" % name, 5000)
         return name
+
+    # ----------------------------------------------------------------- cameras (Create > Cameras)
+    def create_camera(self, typ="camera", from_view=False, name=None, look=None):
+        """Maya Create > Cameras. from_view: where the panel looks from, and the panel looks through it."""
+        vp = self.viewport
+        d = float(getattr(vp.cam, "dist", 100.0))
+        t = r = params = aim = None
+        if from_view:
+            from ..core import mathutil as mu
+            from ..core.constraints import _euler_near
+            W = np.asarray(vp.cam.world(), float)
+            t = W[3, :3].tolist()
+            r = np.degrees(_euler_near(mu.normalize_rows(W[:3, :3].copy()), 0, [0.0, 0.0, 0.0])).tolist()
+            p = vp.cam.params()
+            params = {a: p[a] for a in ("focalLength", "horizontalFilmAperture", "verticalFilmAperture", "filmFit",
+                                        "horizontalFilmOffset", "verticalFilmOffset", "lensSqueezeRatio")}
+            params["centerOfInterest"] = d
+            params["farClipPlane"] = max(10000.0, d * 200)
+        elif typ != "camera":
+            t = [0.0, 0.0, 5.0 * max(1.0, d * 0.04)]
+            params, aim = {}, [0.0, 0.0, 0.0]
+        nm = self.scene.add_camera(typ, t=t, r=r, name=name, params=params, icon=max(1.0, d * 0.04), aim=aim)
+        self._after_cameras(nm)
+        if from_view if look is None else look:
+            self.look_through(self.scene.camera_names().index(nm))
+        self.status.showMessage("%s: look through it (View > Look Through) and navigate to place it; its attributes are in "
+                                "the Attribute Editor" % nm, 6000)
+        return nm
+
+    def _after_cameras(self, name=None):
+        self._chan_cache = {}
+        self.viewport.rebuild(); self.outliner.rebuild()
+        inst = self.scene.cam_rig()
+        if name and inst is not None and name in inst.rig.nodes:
+            self.set_selection([(self.scene.rigs.index(inst), name)])
+        else:
+            self.set_selection([x for x in self.selection if x[0] < len(self.scene.rigs)
+                                and x[1] in self.scene.rigs[x[0]].rig.nodes])
+        self.pose_changed(True)
+        self.attr_editor.refresh(force=True)
+        self._cam_changed()
+
+    def editable_camera(self, i):
+        """A camera read from a file -> a camera of the scene with the same motion and attributes, as keys."""
+        from ..core import cams
+        src = self._scene_camera(i) if 0 <= i < len(self.scene.cameras) else None
+        if src is None:
+            return None
+        ov = {a: v for a, v in src.overrides().items() if not a.startswith("_")}
+        nm = cams.from_samples(self.scene, src.name.split(":")[-1].split("|")[-1] + "_edit", src.samples,
+                               lambda f: (src.at(f)[0], dict(src.at(f)[1], **ov)))
+        self.scene.cam(nm)["icon"] = max(1.0, float(getattr(self.viewport.persp, "dist", 100.0)) * 0.04)
+        self.scene.rebuild_cam_rig()
+        self._after_cameras(nm)
+        self.look_through(self.scene.camera_names().index(nm))
+        self.status.showMessage("%s: an editable copy of %s" % (nm, src.name), 5000)
+        return nm
+
+    def rename_camera(self, name, new):
+        shown = [v for v in self.all_viewports if getattr(v.scene_cam, "native", False) and v.scene_cam.name == name]
+        new = self.scene.rename_camera(name, new)
+        for v in shown:
+            v.scene_cam.name = new
+        self._after_cameras(new)
+        return new
+
+    def delete_camera(self, name):
+        for v in self.all_viewports:
+            if getattr(v.scene_cam, "native", False) and v.scene_cam.name == name:
+                v.look_through(None)
+        self.selection = []
+        self.scene.delete_camera(name)
+        self._after_cameras()
+
+    def delete_selected_cameras(self):
+        inst = self.scene.cam_rig()
+        names = [n for ri, n in self.selection if inst is not None and self.scene.rigs[ri] is inst and self.scene.cam(n)]
+        if not names:
+            self.status.showMessage("Select the cameras to delete (the ones made here)", 4000)
+        for n in names:
+            self.delete_camera(n)
 
     def set_use_all_lights(self, on):
         for v in getattr(self, "all_viewports", [self.viewport]):
@@ -1831,12 +2150,22 @@ class MainWindow(QtWidgets.QMainWindow):
         if len(s.rigs) != nrigs_before:
             self._chan_cache = {}
             self.viewport.rebuild(); self.outliner.rebuild()
+        if self.scene.cams or getattr(self, "_cams_shown", None):     # a camera can have changed its name or its nodes
+            names = [(c["name"], c.get("type")) for c in self.scene.cams]
+            if names != getattr(self, "_cams_shown", None):
+                self._cams_shown = names
+                self._chan_cache = {}
+                self.viewport.rebuild(); self.outliner.rebuild()
+        self._cam_changed()
         self.layers_panel.rebuild(); self.layer_editor.rebuild()
         if hasattr(self, "crowd_panel"):
             ids = {a["id"] for a in (self.scene.crowd or {}).get("agents", [])}
             self.crowd_sel = [i for i in getattr(self, "crowd_sel", []) if i in ids]
             self.crowd_panel.refresh()
             self.crowd_graph.rebuild()
+        hs = getattr(self, "_hypershade", None)
+        if hs is not None and hs.isVisible():
+            hs.graph.rebuild(); hs._graph_changed()
         self.viewport._vis_key = None; self.viewport._vis_base_key = None; self.viewport._cb_data_key = None
         self.pose_changed(True)
 
@@ -1879,7 +2208,7 @@ class MainWindow(QtWidgets.QMainWindow):
         pref = [i for i, c in enumerate(attrs) if any(k in c.lower() for k in ("follow", "space", "global", "parent"))]
         if pref:
             box.setCurrentIndex(pref[0])
-        val = QtWidgets.QDoubleSpinBox(); val.setRange(-1e6, 1e6); val.setDecimals(3)
+        val = DragSpin(); val.setRange(-1e6, 1e6); val.setDecimals(3)
         cur = QtWidgets.QLabel()
 
         def upd(i):
@@ -1975,6 +2304,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_panels()
 
     def _after_load(self):
+        from ..mayacompat import graphcmds
+        graphcmds.reset()
+        self.rig_vtx, self.rig_vtx_mesh = False, None
         self.maya_event("SceneOpened")
         self._chan_cache = {}
         self.selection = []
@@ -1990,12 +2322,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.crowd_graph.rebuild()
             if getattr(self.scene, "crowd", None) and self.scene.crowd.get("agents"):
                 self.crowd_panel.ensure_baked()
-        self.anim_start.setValue(self.scene.start)
-        self.anim_end.setValue(self.scene.end)
-        self.start_spin.setValue(self.scene.start)
-        self.end_spin.setValue(self.scene.end)
-        self.anim_start.setValue(self.scene.start)
-        self.anim_end.setValue(self.scene.end)
+        self.set_ranges(self.scene.start, self.scene.end, self.scene.anim_range)
         self.fps_spin.setValue(self.scene.fps)
         self.grease_panel.refresh()
         self.ref_editor.rebuild()
@@ -2022,6 +2349,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not rebuild:          # the caller rebuilds the viewport once for several sets
             return st
         self.viewport.rebuild()
+        self.outliner.rebuild()                 # Maya: whatever is referenced or imported shows in the outliner
         n = sum(1 for g in self.viewport.mesh_gpu if g.get("set") == len(self.scene.sets) - 1)
         self.status.showMessage("Referenced %s: %d meshes in %.1fs" % (st["name"], n, time.time() - t0), 5000)
 
@@ -2075,6 +2403,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for c in cams:
             self.scene.cameras.append({"path": os.path.abspath(path), "name": c["name"]})
         self._cam_cache = {}
+        self.outliner.rebuild()
         if cams:
             self.look_through(len(self.scene.cameras) - len(cams))
         self.status.showMessage("Imported %d camera(s) from %s" % (len(cams), os.path.basename(path)), 5000)
@@ -2082,6 +2411,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _scene_camera(self, i):
         from .scenecam import SceneCamera
         from ..io.sets import load_cameras
+        if i >= len(self.scene.cameras):                          # made here: a node of the scene
+            from .scenecam import NodeCamera
+            k = i - len(self.scene.cameras)
+            return NodeCamera(self, self.scene.cams[k]["name"]) if k < len(self.scene.cams) else None
         cache = self.__dict__.setdefault("_cam_cache", {})
         ent = self.scene.cameras[i]
         if ent["path"] not in cache:
@@ -2101,9 +2434,22 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "camera_panel"):
             self.camera_panel.refresh()
 
-    def camera_attributes(self):
-        """Show the Camera Attributes of the camera the viewport looks through (Maya: camera Attribute Editor)."""
-        self.toggle_dock("Camera Attributes", True)
+    def camera_attributes(self, index=None):
+        """Maya: the camera's Attribute Editor. index: a scene camera (Outliner), None: the one the viewport
+        looks through."""
+        if index is None:
+            sc = self.viewport.scene_cam
+            index = next((i for i, c in enumerate(self.scene.camera_names()) if sc is not None and c == sc.name), -1)
+        if index >= len(self.scene.cameras):                      # made here: it is selected, like any node
+            self._after_cameras(self.scene.camera_names()[index])
+            index = None
+        self._ae_camera = index
+        self._inspected = None
+        from . import mayalayout
+        ae = mayalayout.docks(self).get("Attribute Editor")
+        if ae is not None:
+            ae.show(); ae.raise_()
+        self.attr_editor.refresh(force=True)
         self.camera_panel.refresh()
 
     def _fill_cam_menu(self, menu=None):
@@ -2111,10 +2457,13 @@ class MainWindow(QtWidgets.QMainWindow):
         m.clear()
         a = m.addAction("Perspective"); a.setCheckable(True); a.setChecked(self.viewport.scene_cam is None)
         a.triggered.connect(lambda: self.look_through(None))
-        for i, c in enumerate(self.scene.cameras):
-            a = m.addAction(c["name"]); a.setCheckable(True)
-            a.setChecked(self.viewport.scene_cam is not None and self.viewport.scene_cam.name == c["name"])
+        for i, nm in enumerate(self.scene.camera_names()):
+            a = m.addAction(nm); a.setCheckable(True)
+            a.setChecked(self.viewport.scene_cam is not None and self.viewport.scene_cam.name == nm)
             a.triggered.connect(lambda _=None, i=i: self.look_through(i))
+        m.addSeparator()
+        m.addAction("New Camera", lambda: self.create_camera("camera", look=True))
+        m.addAction("Create Camera from View", lambda: self.create_camera("camera", from_view=True))
 
     def import_maya_shot(self, path=None):
         """Open a Maya animation scene: its referenced rigs (exported once and cached), the animation,
@@ -2144,8 +2493,9 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "Open Maya scene", "Could not read the Maya scene:\n%s" % box["err"])
             return
         res = box["res"]
-        if not res.get("rig_files") and not self.scene.rigs:
-            QtWidgets.QMessageBox.warning(self, "Open Maya scene", "No referenced rig was found in this scene.")
+        if not res.get("rig_files") and not self.scene.rigs and not res.get("sets") and not res.get("props") \
+                and not res.get("cameras"):
+            QtWidgets.QMessageBox.warning(self, "Open Maya scene", "Nothing toolanim can show was found in this scene.")
             return
         loaded = {r.namespace for r in self.scene.rigs}
         srcs = res.get("rig_sources", {})
@@ -2165,13 +2515,23 @@ class MainWindow(QtWidgets.QMainWindow):
             import json as _json
             with open(res["layers"]) as fh:
                 layers = _json.load(fh)
+        if res.get("shading") and os.path.exists(res["shading"]):
+            import json as _json
+            from ..core import shadenet
+            with open(res["shading"], encoding="utf-8") as fh:
+                shadenet.merge_base(self.scene, _json.load(fh))
         nsets0 = len(self.scene.sets)
-        for st in res.get("sets", []):           # referenced sets of the shot, one entry each
-            if os.path.normcase(st["abc"]) not in have:
+        have_m = {(os.path.normcase(st["path"]), repr(st.get("matrix"))) for st in self.scene.sets}
+        for st in res.get("sets", []):     # referenced sets of the shot, GPU caches and USD stages, one entry each
+            if (os.path.normcase(st["abc"]), repr(st.get("matrix"))) not in have_m:
                 self.reference_set(st["abc"], rebuild=False)
                 if self.scene.sets:
                     self.scene.sets[-1]["name"] = st["namespace"] or os.path.basename(st["path"])
                     self.scene.sets[-1]["source"] = st["path"]
+                    if st.get("matrix"):                 # placed where the node is in Maya
+                        self.scene.sets[-1]["matrix"] = list(st["matrix"])
+                    if st.get("kind"):
+                        self.scene.sets[-1]["kind"] = st["kind"]
         if res.get("props"):
             if os.path.normcase(res["props"]) not in have:
                 self.reference_set(res["props"], rebuild=False)
@@ -2183,11 +2543,15 @@ class MainWindow(QtWidgets.QMainWindow):
             st["layers"] = self.scene.shot_layers
         if len(self.scene.sets) > nsets0:
             self.viewport.rebuild()          # once for every set of the shot
+            self.outliner.rebuild()
         self.scene.apply_display_layers(False)
         if layers:
             self.viewport.update()
             if hasattr(self, "layer_editor"):
                 self.layer_editor.rebuild()
+        probs = list(res.get("problems") or []) + ["%s: rig skipped" % ns for ns in res.get("skipped", [])]
+        if probs:
+            self.show_load_problems(probs, os.path.basename(path))
         if res.get("cameras"):
             n0 = len(self.scene.cameras)
             self.import_camera_dialog(res["cameras"])
@@ -2208,8 +2572,6 @@ class MainWindow(QtWidgets.QMainWindow):
         vp = self.viewport
         vp.set_dressing = (not vp.set_dressing) if on is None or isinstance(on, bool) and on == vp.set_dressing else bool(on)
         self.dressing_act.setChecked(vp.set_dressing)
-        if not vp.set_dressing:
-            vp.set_sel = None
         self._sync_select_mask()
         self.status.showMessage("Set dressing %s" % ("ON: click set objects, W/E to move/rotate" if vp.set_dressing else "off"), 4000)
         vp.update()
@@ -2225,6 +2587,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scene.checkpoint()
         st["path"] = os.path.abspath(path)
         self.viewport.rebuild()
+        self.outliner.rebuild()
         found = {g["path"] for g in self.viewport.mesh_gpu if g.get("static") and g["set"] == i}
         lost = [p for p in st.get("overrides", {}) if p not in found]
         msg = "%s -> %s: %d overrides kept" % (st["name"], os.path.basename(path), len(st.get("overrides", {})) - len(lost))
@@ -2310,6 +2673,20 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             self._after_load()
             self.setWindowTitle(APP_NAME + " — " + os.path.basename(path))
+            if getattr(self.scene, "load_problems", None):
+                self.show_load_problems(self.scene.load_problems, os.path.basename(path))
+
+    def show_load_problems(self, problems, what):
+        """Files of the scene this computer does not have: listed, never silently left out."""
+        print("Missing in %s:" % what, *problems, sep="\n  ")
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "Missing files",
+                                    "%s opened, but %d item(s) could not be found on this computer:" % (what, len(problems)),
+                                    QtWidgets.QMessageBox.Ok, self)
+        box.setInformativeText("\n".join("• " + p for p in problems[:12]) + ("\n…" if len(problems) > 12 else ""))
+        box.setDetailedText("\n".join(problems))
+        if os.environ.get("RITMO_NO_DIALOGS") == "1":
+            return
+        box.exec()
 
     def save_scene(self, ask=False, backup=False):
         p = self.scene.path

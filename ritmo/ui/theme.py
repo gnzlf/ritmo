@@ -49,6 +49,8 @@ GROUPS = [
         ("tl_ticks", "Time Slider Ticks", "#1e1e1e"),
         ("tl_key", "Key Ticks", "#cc2828"),
         ("tl_key_cur", "Key on Current Frame", "#ff7878"),
+        ("tl_key_green", "Green Keys (Maya breakdown)", "#3fae4a"),
+        ("tl_key_yellow", "Yellow Keys (Maya special)", "#e0bd1e"),
         ("tl_cursor", "Current Time", "#c8c8c8"),
         ("tl_range_sel", "Selected Range", "#be3232"),
         ("ge_bg", "Graph Editor Background", "#393939"),

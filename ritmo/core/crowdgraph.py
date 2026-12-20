@@ -163,7 +163,7 @@ def default_graph(scene):
 def _is_character(inst):
     r = inst.rig
     return bool(getattr(r, "path", None)) and not any(getattr(r, k, False) for k in (
-        "is_deformer_rig", "is_constraint_rig", "is_light_rig", "is_model_rig"))
+        "is_deformer_rig", "is_constraint_rig", "is_light_rig", "is_cam_rig", "is_warp_rig", "is_model_rig"))
 
 
 def _rig_of(scene, namespace):

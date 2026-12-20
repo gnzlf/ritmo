@@ -9,6 +9,8 @@ import math
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from . import theme
+
 NAME_W = 180
 ROW_H = 18
 HEAD_H = 22
@@ -114,6 +116,12 @@ class DopeSheet(QtWidgets.QWidget):
                 part = any((ri, c, t) in self.sel for c in cs)
                 col = QtGui.QColor(240, 210, 60) if on else (QtGui.QColor(200, 160, 60) if part else
                                                             (QtGui.QColor(20, 20, 20) if kind == "ctrl" else QtGui.QColor(110, 110, 110)))
+                if not on and not part:                  # the key's own colour (time slider > Key Color)
+                    ticks = {k.tick for c in cs for k in [self.app.scene.rigs[ri].curves[c].key_at(t)] if k is not None} \
+                        if any(c in self.app.scene.rigs[ri].curves for c in cs) else set()
+                    tick = "yellow" if "yellow" in ticks else "green" if "green" in ticks else None
+                    if tick:
+                        col = theme.qcolor("tl_key_" + tick)
                 r = 5.0 if kind == "ctrl" else 4.0
                 cy = y + ROW_H / 2
                 p.setPen(QtGui.QPen(QtGui.QColor(150, 150, 150), 1)); p.setBrush(col)

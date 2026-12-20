@@ -6,6 +6,7 @@ pan; wheel: zoom; F: frame the graph. Cook (or Auto Cook) makes the agents.
 """
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import DragInt, DragSpin
 from ..core import crowdgraph as cg
 
 NODE_W = 170
@@ -442,11 +443,11 @@ class CrowdGraphEditor(QtWidgets.QWidget):
             it.update()
             self.changed()
         if typ == "float":
-            w = QtWidgets.QDoubleSpinBox(); w.setRange(-1e7, 1e7); w.setDecimals(3); w.setValue(float(v or 0.0))
+            w = DragSpin(); w.setRange(-1e7, 1e7); w.setDecimals(3); w.setValue(float(v or 0.0))
             w.setKeyboardTracking(False)
             w.valueChanged.connect(lambda x: setv(float(x)))
         elif typ == "int":
-            w = QtWidgets.QSpinBox(); w.setRange(-1000000, 1000000); w.setValue(int(v or 0))
+            w = DragInt(); w.setRange(-1000000, 1000000); w.setValue(int(v or 0))
             w.setKeyboardTracking(False)
             w.valueChanged.connect(lambda x: setv(int(x)))
         elif typ == "bool":

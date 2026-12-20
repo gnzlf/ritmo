@@ -51,8 +51,8 @@ def body():
     w.create_deformer("bend"); app.processEvents()
     dr = s.deformer_rig(); di = s.rigs.index(dr)
     check("bend created and its handle selected", w.selection == [(di, "bend1")])
-    check("outliner lists the deformers", any(w.outliner.tree.topLevelItem(i).text(0).startswith("deformers")
-                                              for i in range(w.outliner.tree.topLevelItemCount())))
+    check("outliner lists the deformer (Maya: no group for them)", any(it.text(0) == "bend1" for it in
+              w.outliner.tree.findItems("*", QtCore.Qt.MatchWildcard | QtCore.Qt.MatchRecursive)))
     cb = w.channelbox; cb.refresh()
     rows = {an: i for i, (_ri, _cid, an) in enumerate(cb.rows)}
     check("channel box shows curvature", "curvature" in rows, str(list(rows)[:14]))

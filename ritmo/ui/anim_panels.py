@@ -3,6 +3,7 @@ import os
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import DragSpin
 from ..core import tools
 
 
@@ -61,7 +62,7 @@ class LayerPanel(QtWidgets.QWidget):
                     self.table.setCellWidget(r, c, None)
                     self.table.setItem(r, c, QtWidgets.QTableWidgetItem(""))
                 continue
-            w = QtWidgets.QDoubleSpinBox()
+            w = DragSpin()
             w.setRange(0.0, 1.0); w.setSingleStep(0.05); w.setValue(m.get("weight", 1.0))
             w.valueChanged.connect(lambda v, li=li: self._set(li, "weight", v))
             self.table.setCellWidget(r, 1, w)

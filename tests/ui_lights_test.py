@@ -26,7 +26,10 @@ def mean_rgb(vp):
     a = np.frombuffer(img.constBits(), np.uint8, img.sizeInBytes()).reshape(img.height(), img.bytesPerLine())[:, :img.width() * 3]
     a = a.reshape(img.height(), img.width(), 3).astype(float)
     h, w_ = a.shape[:2]
-    return a[h // 4: 3 * h // 4, w_ // 3: 2 * w_ // 3].reshape(-1, 3).mean(0)
+    bg = a[2, 2]                                     # the character only: the size of the pane does not matter
+    a = a[h // 4: 3 * h // 4, w_ // 3: 2 * w_ // 3].reshape(-1, 3)
+    on = np.abs(a - bg).sum(1) > 8
+    return a[on].mean(0) if on.any() else bg
 
 
 def run():
@@ -49,8 +52,8 @@ def body():
     name = w.create_light("directional")
     lr = s.light_rig(); li = s.rigs.index(lr)
     check("light created and selected (lights rig)", w.selection == [(li, name)] and vp.use_all_lights)
-    check("outliner lists the lights", any(w.outliner.tree.topLevelItem(i).text(0).startswith("lights")
-                                          for i in range(w.outliner.tree.topLevelItemCount())))
+    tops = [w.outliner.tree.topLevelItem(i).text(0) for i in range(w.outliner.tree.topLevelItemCount())]
+    check("outliner lists the light at the top (Maya)", name in tops and "lights" not in tops, str(tops))
     w.set_selection([]); app.processEvents()
     lit1 = mean_rgb(vp)
     s.set_value(li, name + ".intensity", 0.0); app.processEvents()

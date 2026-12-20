@@ -28,6 +28,29 @@ def _image(path):
     return img.width(), img.height(), data
 
 
+_UDIM_RE = re.compile(r"(?<![0-9])(10[0-9][0-9])(?![0-9])")
+
+
+def udim_pattern(path):
+    """A texture picked as one tile (tex.1001.png, tex_1012.exr) -> tex.<UDIM>.png when it has other tiles
+    beside it (Maya's file node does the same with UV Tiling Mode UDIM)."""
+    if not path or "<UDIM>" in path:
+        return path
+    d, b = os.path.split(path)
+    ms = list(_UDIM_RE.finditer(b))
+    if not ms:
+        return path
+    m = ms[-1]
+    pat = b[:m.start()] + "<UDIM>" + b[m.end():]
+    try:
+        pre, post = pat.split("<UDIM>")
+        n = sum(1 for f in os.listdir(d or ".") if f.startswith(pre) and f.endswith(post)
+                and _UDIM_RE.fullmatch(f[len(pre):len(f) - len(post)] or ""))
+    except OSError:
+        return path
+    return os.path.join(d, pat).replace("\\", "/") if n > 1 else path
+
+
 def udim_tile(u, v):
     return 1001 + int(np.floor(u)) + 10 * int(np.floor(v))
 
@@ -122,6 +145,8 @@ class TextureCache:
         p = resolve_path(mat.get("texture"), base_dirs)
         if not p:
             return 0
+        if tile and tile != 1001 and "<UDIM>" not in p:
+            p = udim_pattern(p)
         if "<UDIM>" in p:
             p = p.replace("<UDIM>", str(tile))
         return self.get(p)

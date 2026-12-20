@@ -18,7 +18,7 @@ OPS = ["COPY", "COPYN", "TRANSFORM", "MULTDIV", "PMA", "REVERSE", "CONDITION", "
        "DECOMPOSE", "COMPOSE", "PICKMATRIX", "BLENDMATRIX", "AIMMATRIX", "QUAT2EULER", "EULER2QUAT", "BLENDWEIGHTED",
        "ANIMCURVE", "PARENTCON", "POINTCON", "ORIENTCON", "SCALECON", "AIMCON", "POLECON", "IKRP", "IKSPLINE",
        "GEOCOPY", "GEOXFORM", "SKIN", "BLENDSHAPE", "CLUSTER", "SOFTMOD", "FFD", "TWEAK", "CFME", "POCI",
-       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV", "TENSION", "TEXDEFORM", "DELTAMUSH", "WRAP", "NONLINEAR", "UVPIN", "UVPINMESH", "FOLLICLEMESH"]
+       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV", "TENSION", "TEXDEFORM", "DELTAMUSH", "WRAP", "NONLINEAR", "UVPIN", "UVPINMESH", "FOLLICLEMESH", "CLUSTERAI", "NEARNORMAL"]
 OP = {n: i for i, n in enumerate(OPS)}
 for _n, _i in OP.items():
     globals()["OP_" + _n] = _i
@@ -290,7 +290,7 @@ def ramp_eval(D, o, n, x):
             if it == 0:
                 return y0
             if it == 2:
-                t = t * t * (3 - 2 * t)
+                t = 0.5 - 0.5 * math.cos(math.pi * t)     # Maya ramp "Smooth" (measured on softMod falloff)
             elif it == 3:
                 # Catmull-Rom with neighbours
                 ym = D[o + 3 * (i - 1) + 1] if i > 0 else y0 - (y1 - y0)
@@ -742,7 +742,10 @@ def op_aimcon(V, a):
         upw = wuv
     else:
         upw = np.zeros(3)
-    if wut == 4:
+    if wut == 4 and len(a) > 15 + 2 * n and a[15 + 2 * n] == 1:      # normalConstraint: least rotation in the parent
+        pr = norm_rows3(pw[:3, :3])
+        rot = rot_between(av, aw @ pr.T)[:3, :3] @ pr
+    elif wut == 4:
         rot = rot_between(av, aw)[:3, :3]
     else:
         L = frame3(av, uv); W = frame3(aw, upw)
@@ -1644,6 +1647,77 @@ def op_locator(V, a):
     setv(V, a[2], xform_pt(getv(V, a[0]), getm(V, a[1])))
 
 
+@njit(cache=True, parallel=True, error_model='numpy')
+def op_cluster_ai(V, G, I, D, a):
+    """Maya cluster with angleInterpolation (checked against Maya 2024): every point goes through the bind
+    (geomMatrix, bindPreMatrix) into the handle's parent space; there the handle's local transform is applied by
+    weight: rotation slerped from identity (shortest way), scale blended, both around the handle's rotate pivot,
+    translation scaled; then back out.
+    gin gout nv env geomM bindPre handleLocal handleParentWorld pivot weights(D or -1) members(I or -1) nmem
+    [falloffCenter falloffRadius curveD ncurve masking]: softMod (same motion, weight times its falloff by the
+    world distance of the point to the centre; masking 0 ignores the painted weights)"""
+    gin = a[0]; gout = a[1]; nv = a[2]; env = V[a[3]]
+    Gm = getm(V, a[4]); Gi = inv4(Gm)
+    # Maya 2024 (measured with a handle parented under groups): the bind, then the handle's local transform by
+    # weight, then the handle's parent world matrix on every point (weight 0 points too)
+    # A softMod does the same only on the points inside its falloff (the others are left alone).
+    L = getm(V, a[6]); PW = getm(V, a[7])
+    pre = mm(Gm, getm(V, a[5]))
+    post = mm(PW, Gi)
+    c = getv(V, a[8])
+    A = L[:3, :3]
+    S = np.zeros(3)
+    R = np.eye(4)
+    for r in range(3):
+        S[r] = math.sqrt(A[r, 0] ** 2 + A[r, 1] ** 2 + A[r, 2] ** 2)
+        for k in range(3):
+            R[r, k] = A[r, k] / S[r] if S[r] > 0 else 0.0
+    q = mat_quat(R)
+    q0 = np.array([0.0, 0.0, 0.0, 1.0])
+    tl = np.zeros(3)
+    for k in range(3):
+        tl[k] = L[3, k] - c[k] + c[0] * A[0, k] + c[1] * A[1, k] + c[2] * A[2, k]
+    wo = a[9]; mo = a[10]; nm = a[11]
+    soft = len(a) > 12
+    fc = np.zeros(3); rad = 0.0; co = 0; nc = 0
+    if soft:
+        fc = getv(V, a[12]); rad = V[a[13]]; co = a[14]; nc = a[15]
+        if a[16] == 0:
+            wo = -1
+    if gin != gout:
+        for i in range(3 * nv):
+            G[gout + i] = G[gin + i]
+    cnt = nm if mo >= 0 else nv
+    for jj in prange(cnt):
+        i = np.int64(I[mo + jj]) if mo >= 0 else np.int64(jj)
+        w = env * (D[wo + i] if wo >= 0 else 1.0)
+        p0 = G[gin + 3 * i]; p1 = G[gin + 3 * i + 1]; p2 = G[gin + 3 * i + 2]
+        if soft:
+            dd = 0.0
+            for k in range(3):
+                wk = p0 * Gm[0, k] + p1 * Gm[1, k] + p2 * Gm[2, k] + Gm[3, k]
+                dd += (wk - fc[k]) ** 2
+            dd = math.sqrt(dd)
+            if rad <= 0 or dd >= rad:
+                continue
+            w = w * (ramp_eval(D, co, nc, dd / rad) if nc > 0 else 1.0 - dd / rad)
+            if w == 0.0:
+                continue
+        x = np.empty(3)
+        for k in range(3):
+            x[k] = p0 * pre[0, k] + p1 * pre[1, k] + p2 * pre[2, k] + pre[3, k]
+        y = x.copy()
+        if w != 0.0:
+            Rk = quat_mat(qslerp2(q0, q, w))
+            d = np.empty(3)
+            for k in range(3):
+                d[k] = (x[k] - c[k]) * (1.0 + (S[k] - 1.0) * w)
+            for k in range(3):
+                y[k] = d[0] * Rk[0, k] + d[1] * Rk[1, k] + d[2] * Rk[2, k] + c[k] + w * tl[k]
+        for k in range(3):
+            G[gout + 3 * i + k] = y[0] * post[0, k] + y[1] * post[1, k] + y[2] * post[2, k] + post[3, k]
+
+
 @njit(cache=True, error_model='numpy')
 def op_clusterhandle(V, a):
     # handle matrix (local), parentWorld -> pre, weighted, post
@@ -1783,6 +1857,38 @@ def _closest_on_tri(p, a, b, c):
     v = vb * den
     w = vc * den
     return a + ab * v + ac * w, 1.0 - v - w, v, w
+
+
+@njit(cache=True, error_model='numpy')
+def op_nearnormal(V, G, I, a):
+    """Normal constraint target: the constrained object's world position plus the normal of the polygon closest to it
+    (measured in Maya 2024: the flat polygon normal, not the smoothed one). gmesh n tris(I) ntris cpim ct crp crt outM
+    triFace(I) meshWorldMatrix"""
+    g = a[0]; to = a[2]; nt = a[3]
+    pw = xform_pt(getv(V, a[5]) + getv(V, a[6]) + getv(V, a[7]), inv4(getm(V, a[4])))
+    Mi = inv4(getm(V, a[10]))                # Maya looks for the closest polygon in the mesh's object space
+    p = xform_pt(pw, Mi)
+    best = 1e300; bt = 0
+    for t in range(nt):
+        i0 = g + 3 * I[to + 3 * t]; i1 = g + 3 * I[to + 3 * t + 1]; i2 = g + 3 * I[to + 3 * t + 2]
+        r = _cp_tri(p[0], p[1], p[2], G[i0], G[i0 + 1], G[i0 + 2], G[i1], G[i1 + 1], G[i1 + 2], G[i2], G[i2 + 1], G[i2 + 2])
+        d = (r[0] - p[0]) ** 2 + (r[1] - p[1]) ** 2 + (r[2] - p[2]) ** 2
+        if d < best:
+            best = d; bt = t
+    fo = a[9]
+    n = np.zeros(3)
+    for t in range(nt):                      # the polygon's normal: the area-weighted sum of its triangles
+        if I[fo + t] != I[fo + bt]:
+            continue
+        i0 = g + 3 * I[to + 3 * t]; i1 = g + 3 * I[to + 3 * t + 1]; i2 = g + 3 * I[to + 3 * t + 2]
+        n += np.cross(np.array([G[i1] - G[i0], G[i1 + 1] - G[i0 + 1], G[i1 + 2] - G[i0 + 2]]),
+                      np.array([G[i2] - G[i0], G[i2 + 1] - G[i0 + 1], G[i2 + 2] - G[i0 + 2]]))
+    l = math.sqrt(np.dot(n, n))              # unit in object space, then to world (Maya keeps that length: it
+    n = np.array([n[0] * Mi[k, 0] + n[1] * Mi[k, 1] + n[2] * Mi[k, 2] for k in range(3)])     # weighs the targets)
+    M = np.eye(4)
+    for k in range(3):
+        M[3, k] = pw[k] + (n[k] / l if l > 0 else 0.0)
+    setm(V, a[8], M)
 
 
 @njit(cache=True, error_model='numpy')
@@ -2586,6 +2692,10 @@ def run(P, V, G, D, I, start, end):
             op_uvpinmesh(V, G, I, D, a)
         elif op == 69:
             op_folliclemesh(V, G, I, D, a)
+        elif op == 70:
+            op_cluster_ai(V, G, I, D, a)
+        elif op == 71:
+            op_nearnormal(V, G, I, a)
         elif op == 56:
             # V2G vslot goff : one point written from values (add=a[2])
             if a[2] == 1:

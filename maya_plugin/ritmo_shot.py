@@ -13,10 +13,50 @@ import maya.cmds as cmds
 import maya.api.OpenMaya as om
 
 try:
+    import ritmo_maya
     from ritmo_maya import anim_curve_dict
 except ImportError:            # running next to ritmo_maya.py
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import ritmo_maya
     from ritmo_maya import anim_curve_dict
+
+
+class _Unwarped(object):
+    """The shot is read with its scene time warp off: animation, cameras and props travel as they were made and the
+    warp goes as a warp. (Only the scene in memory changes, and it is put back.)"""
+    node, on, depth = None, False, 0
+
+    def __enter__(self):
+        c = _Unwarped
+        if c.depth == 0:
+            c.node = ritmo_maya.scene_warp()
+            c.on = bool(c.node) and bool(cmds.getAttr("time1.enableTimewarp"))
+            if c.on:
+                cmds.setAttr("time1.enableTimewarp", False)
+        c.depth += 1
+
+    def __exit__(self, *a):
+        c = _Unwarped
+        c.depth -= 1
+        if c.depth == 0 and c.on:
+            cmds.setAttr("time1.enableTimewarp", True)
+
+
+def _note_warp(warped, curve, ns, cid):
+    w = ritmo_maya.curve_warp(curve)
+    if w:
+        warped.setdefault(w, {}).setdefault(ns, []).append(cid)
+
+
+def _warps(warped):
+    out = []
+    if _Unwarped.node:
+        out.append({"name": _split(_Unwarped.node)[1], "scene": True, "targets": [], "enable": _Unwarped.on,
+                    "curve": ritmo_maya.read_warp(_Unwarped.node)})
+    for w, by in warped.items():
+        out.append({"name": _split(w)[1], "scene": False, "enable": True, "curve": ritmo_maya.read_warp(w),
+                    "targets": [{"ns": ns, "cids": cids} for ns, cids in by.items()]})
+    return out
 
 DEFAULT_CAMS = {"persp", "top", "front", "side", "bottom", "back", "left"}
 FPS = {"game": 15, "film": 24, "pal": 25, "ntsc": 30, "show": 48, "palf": 50, "ntscf": 60}
@@ -231,26 +271,121 @@ def display_layers(path):
 
 def export_sets(out_dir, start, end):
     """Each referenced set (a reference without rig controls) -> its own Alembic + materials, taken from the
-    shot so the animator's edits to it are kept. [{namespace, path, abc}]"""
+    shot so the animator's edits to it are kept. [{namespace, path, abc}]. One set that fails never takes the
+    others with it."""
     res = []
     for r in references():
         if r["isRig"] or r.get("inRig"):
             continue
-        roots = set()
-        for m in cmds.ls(type="mesh", long=True, noIntermediate=True) or []:
-            if _owner_ref(m) != r["refNode"]:
+        try:
+            roots = set()
+            for m in cmds.ls(type="mesh", long=True, noIntermediate=True) or []:
+                if _owner_ref(m) != r["refNode"]:
+                    continue
+                xf = cmds.listRelatives(m, parent=True, fullPath=True)[0]
+                roots.add(xf.split("|")[1] if xf.count("|") >= 1 else xf)
+            roots = ["|" + x for x in roots]
+            if not roots:
                 continue
-            xf = cmds.listRelatives(m, parent=True, fullPath=True)[0]
-            roots.add(xf.split("|")[1] if xf.count("|") >= 1 else xf)
-        roots = ["|" + x for x in roots]
-        if not roots:
+            safe = (r["namespace"] or os.path.splitext(os.path.basename(r["path"]))[0]).replace(":", "_")
+            abc = os.path.join(out_dir, "set_%s.abc" % safe)
+            _abc_export(roots, abc, start, end)
+            _materials(roots, abc + ".materials.json", _foreign(roots, lambda ref, rn=r["refNode"]: ref == rn))
+            res.append({"namespace": r["namespace"], "path": r["path"], "abc": abc})
+        except Exception as e:
+            print("set export failed:", r["namespace"], e)
+            _PROBLEMS.append("%s: could not be exported (%s)" % (r["namespace"] or r["path"], e))
+    return res + cache_nodes()
+
+
+_PROBLEMS = []
+
+
+def cache_nodes():
+    """Geometry Maya draws from files instead of meshes (GPU caches, USD stages): toolanim reads the same file,
+    placed where the node is. [{namespace, path, abc, matrix, kind}]"""
+    rig_refs = {r["refNode"] for r in references() if r["isRig"]}
+    out = []
+    for typ, attr, kind in (("gpuCache", "cacheFileName", "gpuCache"), ("mayaUsdProxyShape", "filePath", "usd")):
+        try:
+            shapes = cmds.ls(type=typ, long=True) or []
+        except Exception:                 # the node type is unknown (plug-in not loaded)
             continue
-        safe = (r["namespace"] or os.path.splitext(os.path.basename(r["path"]))[0]).replace(":", "_")
-        abc = os.path.join(out_dir, "set_%s.abc" % safe)
-        _abc_export(roots, abc, start, end)
-        _materials(roots, abc + ".materials.json", _foreign(roots, lambda ref, rn=r["refNode"]: ref == rn))
-        res.append({"namespace": r["namespace"], "path": r["path"], "abc": abc})
-    return res
+        for sh in shapes:
+            try:
+                if _owner_ref(sh) in rig_refs:
+                    continue
+                f = cmds.getAttr(sh + "." + attr) or ""
+                if not f:
+                    continue
+                f = cmds.workspace(expandName=f) if not os.path.isabs(f) else f
+                xf = cmds.listRelatives(sh, parent=True, fullPath=True)[0]
+                if not os.path.exists(f):
+                    _PROBLEMS.append("%s: file not found %s" % (xf.split("|")[-1], f))
+                    continue
+                out.append({"namespace": xf.split("|")[-1], "path": f, "abc": f, "kind": kind,
+                            "matrix": cmds.xform(xf, q=True, ws=True, matrix=True)})
+            except Exception as e:
+                _PROBLEMS.append("%s: %s" % (sh, e))
+    for typ in ("aiStandIn", "RedshiftProxyMesh", "VRayProxy"):
+        try:
+            n = len(cmds.ls(type=typ) or [])
+        except Exception:
+            n = 0
+        if n:
+            _PROBLEMS.append("%d %s node(s): render proxies are not shown in toolanim" % (n, typ))
+    return out
+
+
+def _find_moved(path, scene):
+    """A referenced file that is not where the shot says (another computer: other drive letter or project root):
+    the same file under another drive or under a folder above the shot."""
+    path = path.replace("\\", "/")
+    parts = [p for p in path.split("/") if p]
+    if len(parts) < 2:
+        return None
+    tails = [parts[k:] for k in range(1, len(parts) - 1)]
+    roots = []
+    d = os.path.dirname(scene.replace("\\", "/"))
+    while d and os.path.dirname(d) != d:
+        roots.append(d)
+        d = os.path.dirname(d)
+    roots += ["%s:/" % c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
+    for tail in tails:                     # longest tail first: the closest match
+        for root in roots:
+            cand = os.path.join(root, *tail)
+            if os.path.isfile(cand):
+                return cand.replace("\\", "/")
+    return None
+
+
+def load_missing_references():
+    """References Maya could not load because their file is elsewhere on this computer: found and loaded.
+    The rest are reported. Only the scene in memory changes (the shot file is never saved)."""
+    global _NS_REF
+    scene = cmds.file(q=True, sceneName=True) or ""
+    for rn in cmds.ls(type="reference") or []:
+        if rn.startswith("sharedReferenceNode") or rn.startswith("_UNKNOWN_REF_NODE_"):
+            continue
+        try:
+            if cmds.referenceQuery(rn, isLoaded=True):
+                continue
+            path = cmds.referenceQuery(rn, filename=True, withoutCopyNumber=True, unresolvedName=True)
+        except RuntimeError:
+            continue
+        if os.path.isfile(path):
+            continue                           # unloaded on purpose in the shot: left as it is
+        alt = _find_moved(path, scene)
+        if alt:
+            try:
+                cmds.file(alt, loadReference=rn, prompt=False)
+                print("reference found at", alt)
+                continue
+            except Exception as e:
+                _PROBLEMS.append("%s: found at %s but could not be loaded (%s)" % (rn, alt, e))
+                continue
+        _PROBLEMS.append("%s: file not found on this computer: %s" % (rn, path))
+    _NS_REF = None
 
 
 def export_props(path, start, end):
@@ -494,15 +629,272 @@ def _bake_driven(driven, start, end):
     return res
 
 
+# ----------------------------------------------------------------------------- nodes made in the shot on a rig
+GRAPH_DEFORMERS = ("cluster", "softMod", "blendShape", "wire", "ffd", "nonLinear", "deltaMush", "tweak",
+                   "textureDeformer", "shrinkWrap", "wrap", "transformGeometry")
+
+
+# geometry nodes that only pass the mesh on in toolanim (vertex colours...): Maya plug -> toolanim geoPass plug
+PASS_PLUGS = {"polyColorPerVertex": {"inputPolymesh": "inputGeometry", "output": "outputGeometry"},
+              "polyColorDel": {"inputPolymesh": "inputGeometry", "output": "outputGeometry"},
+              "groupParts": {}, "createColorSet": {}, "deleteColorSet": {}}
+_XFORM_COMPOUNDS = {"clusterTransforms": "clusterXforms", "softModTransforms": "softModXforms"}
+
+
+def _is_ref(n):
+    try:
+        return cmds.referenceQuery(n, isNodeReferenced=True)
+    except RuntimeError:
+        return False
+
+
+def _rig_mesh_name(shape):
+    """The rig's name of a deformed mesh: a referenced shape as it is (no namespace); a shot copy
+    ('...ShapeDeformed') is the referenced shape it was made from."""
+    if _is_ref(shape):
+        return _split(shape)[1]
+    for h in cmds.listHistory(shape) or []:
+        if cmds.nodeType(h) == "mesh" and h != shape and _is_ref(h):
+            return _split(h)[1]
+    return _split(shape)[1]
+
+
+def _rig_name(name, ns):
+    name = name.split("|")[-1]
+    return name[len(ns) + 1:] if ns and name.startswith(ns + ":") else name.rpartition(":")[2]
+
+
+def _inline_blob(obj, blob):
+    """Blob keys in exported node dicts -> inline arrays (graph edits carry their own data)."""
+    import struct
+    if isinstance(obj, dict):
+        return {k: _inline_blob(v, blob) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_inline_blob(v, blob) for v in obj]
+    if isinstance(obj, str) and obj in blob.index:
+        e = blob.index[obj]
+        n = 1
+        for x in e["shape"]:
+            n *= x
+        fmt = {"f8": "d", "f4": "f", "i4": "i"}[e["dtype"]]
+        vals = list(struct.unpack_from("<%d%s" % (n, fmt), bytes(blob.data), e["offset"]))
+        return {"array": vals, "dtype": e["dtype"], "shape": e["shape"]}
+    return obj
+
+
+def _shot_attrs(n):
+    """Keyable numeric attributes the shot added on a referenced node (not in its reference file)."""
+    added = set()
+    try:
+        for e in cmds.referenceQuery(cmds.referenceQuery(n, referenceNode=True), editStrings=True, editCommand="addAttr") or []:
+            if n.split("|")[-1] in e:
+                for flag in ("-ln ", "-longName "):
+                    if flag in e:
+                        added.add(e.split(flag, 1)[1].split()[0].strip('"'))
+    except Exception:
+        return {}
+    out = {}
+    for a in cmds.listAttr(n, userDefined=True, keyable=True, scalar=True) or []:
+        if a not in added:
+            continue
+        p = n + "." + a
+        m = {"type": cmds.addAttr(p, q=True, attributeType=True) or "double", "nice": cmds.attributeName(p, nice=True),
+             "default": float(cmds.addAttr(p, q=True, defaultValue=True) or 0.0), "value": float(cmds.getAttr(p)), "keyable": True}
+        if cmds.attributeQuery(a, node=n, minExists=True):
+            m["min"] = cmds.attributeQuery(a, node=n, minimum=True)[0]
+        if cmds.attributeQuery(a, node=n, maxExists=True):
+            m["max"] = cmds.attributeQuery(a, node=n, maximum=True)[0]
+        out[a] = m
+    return out
+
+
+def graph_edits(namespaces):
+    """Nodes made in the shot that deform the meshes of referenced rigs (fix clusters, softMods, their handles,
+    groups, constraints and controls; whatever the tool built), exported with the rig exporter into toolanim's
+    graph-edit format: {namespace: {"graph": {...}, "nodes": [Maya nodes]}}. Rig nodes they read keep their
+    rig name (and carry their current value, for rig nodes toolanim folded away); what fed a deformed rig mesh
+    is "@in:<mesh>"."""
+    import ritmo_export as rx
+    out = {}
+    nsref = {_ns_ref_map().get(n): n for n in namespaces}
+    for shape in cmds.ls(type="mesh", long=True, noIntermediate=True) or []:
+        src = cmds.listConnections(shape + ".inMesh", s=True, d=False, plugs=True, skipConversionNodes=True) or []
+        if not src:
+            continue
+        sn = src[0].split(".")[0]
+        up = sn
+        for _ in range(16):                            # through vertex-colour / group nodes to the deformer
+            if _is_ref(up) or cmds.nodeType(up) not in PASS_PLUGS:
+                break
+            pin = "inputPolymesh" if cmds.attributeQuery("inputPolymesh", node=up, exists=True) else "inputGeometry"
+            nxt = cmds.listConnections(up + "." + pin, s=True, d=False, skipConversionNodes=True) or []
+            if not nxt:
+                break
+            up = nxt[0]
+        if _is_ref(sn) or _is_ref(up) or cmds.nodeType(up) not in GRAPH_DEFORMERS:
+            continue
+        ns = nsref.get(_owner_ref(shape))
+        if ns is None:
+            continue
+        mesh = _rig_mesh_name(shape)
+        ge = out.setdefault(ns, {"graph": {"nodes": [], "connect": [], "disconnect": []}, "nodes": [], "_seeds": []})
+        ge["_seeds"].append((rx._short(shape), mesh, rx._short(sn), src[0].split(".", 1)[1]))
+    for ns, ge in out.items():
+        shot, refs, seen = [], set(), set()
+        meshes = {m: r for m, r, _, _ in ge["_seeds"]}
+        q = [d for _, _, d, _ in ge["_seeds"]]
+        while q:                                       # everything made in the shot upstream of the deformers
+            n = q.pop()
+            if n in seen:
+                continue
+            seen.add(n)
+            if _is_ref(n) or n in meshes:
+                refs.add(n)
+                continue
+            t = cmds.nodeType(n)
+            if t in rx.SKIP_TYPES or t in ("animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT"):
+                continue                               # control keys travel as curves
+            shot.append(n)
+            for s_, p_ in rx.connections_of(n):
+                q.append(rx.node_name(s_))
+            if cmds.objectType(n, isAType="dagNode"):
+                par = cmds.listRelatives(n, parent=True, fullPath=True)
+                if par:
+                    q.append(rx._short(par[0]))
+        E = set(shot) | refs | set(meshes)
+        nodes, conns, blob, warnings = {}, [], rx.Blob(), []
+        del rx._EXTRA[:]
+        for n in shot:
+            t = cmds.nodeType(n)
+            if t in ("clusterHandle", "softModHandle"):
+                par = cmds.listRelatives(n, parent=True, fullPath=True)
+                d = {"name": n, "type": t, "values": {}, "data": {}, "parent": rx._short(par[0]) if par else None}
+                nodes[n] = d
+                for s_, p_ in rx.connections_of(n):
+                    rx._connect_or_bake(n, d, s_, p_, E, conns, blob)
+                continue
+            if t in PASS_PLUGS:
+                d = {"name": n, "type": "geoPass", "mayaType": t, "values": {}, "data": {}}
+                if PASS_PLUGS[t]:
+                    d["plugAlias"] = dict(PASS_PLUGS[t])
+                nodes[n] = d
+                for s_, p_ in rx.connections_of(n):
+                    pk = rx.plug_key(p_)[0]
+                    if pk in ("inputPolymesh", "inputGeometry") and rx.node_name(s_) in E:
+                        conns.append([rx.node_name(s_), rx.plug_key(s_)[0], -1, n, pk, -1])
+                continue
+            d = {"name": n, "type": t, "values": {}, "data": {}}
+            nodes[n] = d
+            try:
+                rx._export_node(n, d, nodes, E, conns, blob, warnings)
+            except Exception as e:
+                warnings.append("export %s failed: %s" % (n, e))
+            crv = [c for c in cmds.listRelatives(n, shapes=True, fullPath=True, type="nurbsCurve") or []
+                   if not cmds.getAttr(c + ".intermediateObject")] if t == "transform" else []
+            if crv:
+                rx.control_meta(n, rx.free_channels(n), d, nodes)
+            ua = {}
+            for at in cmds.listAttr(n, userDefined=True) or []:      # what the tools write on their controls
+                try:
+                    if cmds.getAttr(n + "." + at, type=True) == "string":
+                        ua[at] = {"type": "string", "value": cmds.getAttr(n + "." + at) or ""}
+                except Exception:
+                    pass
+            if ua:
+                d["userAttrs"] = ua
+        for n in rx._EXTRA:
+            shot.append(n)
+        for w in warnings:
+            print("shot graph:", w)
+        # names: shot nodes by their short name, rig nodes by their rig name
+        names = {n: n.split("|")[-1] for n in shot}
+        for n in refs:
+            names[n] = meshes.get(n) or (_rig_mesh_name(n) if cmds.nodeType(n) == "mesh" else _rig_name(n, ns))
+        g = ge["graph"]
+        for n in shot:
+            d = _inline_blob(nodes[n], blob)
+            d["name"] = names[n]
+            if d.get("parent"):
+                d["parent"] = names.get(d["parent"], _rig_name(d["parent"], ns))
+            for sh in d.get("shapes") or ():
+                if sh.get("node"):
+                    sh["node"] = names.get(sh["node"], sh["node"])
+            g["nodes"].append(d)
+        for sn, sp, sc, dn, dp, dc in conns:
+            if sn in refs and cmds.nodeType(sn) == "mesh" and sp.split("[")[0] in ("worldMesh", "outMesh"):
+                g["connect"].append(["@in:" + names[sn], "out", -1, names[dn], dp, dc])
+                continue
+            xp = _XFORM_COMPOUNDS.get(sp.split("[")[0])
+            if xp and dp.split("[")[0] == xp:              # handle -> deformer compound: its three matrices
+                g["connect"] += [[names.get(sn, sn), "%s.%s" % (sp, m), -1, names.get(dn, dn), "%s.%s" % (dp, m), -1]
+                                 for m in ("preMatrix", "weightedMatrix", "postMatrix")]
+                continue
+            c = [names.get(sn, sn), sp, sc, names.get(dn, dn), dp, dc]
+            if sn in refs:                             # rig node: its value now, if toolanim folded it away
+                try:
+                    pl = rx.mplug(sn + "." + sp)
+                    if pl.isArray:
+                        pl = pl.elementByLogicalIndex(max(sc, 0) if sc >= 0 and not pl.isCompound else 0)
+                    v = rx.bake_plug_value(pl, blob)
+                    if isinstance(v, list) and sc >= 0 and len(v) > sc and not sp.endswith("]"):
+                        v = v[sc]
+                    if v is not None and not isinstance(v, dict):
+                        c.append(v)
+                except Exception:
+                    pass
+            g["connect"].append(c)
+        for n in refs:                                 # attributes added in the shot on rig nodes (sculpt sliders)
+            if cmds.nodeType(n) in ("transform", "joint"):
+                at = _shot_attrs(n)
+                if at:
+                    g.setdefault("attrs", {})[names[n]] = at
+                    for a in at:
+                        for s_ in cmds.listConnections(n + "." + a, s=True, d=False, plugs=True) or []:
+                            if s_.split(".")[0] == n.split("|")[-1] or cmds.ls(s_.split(".")[0], long=True) == cmds.ls(n, long=True):
+                                g["connect"].append([names[n], s_.split(".", 1)[1], -1, names[n], a, -1])
+                    ge.setdefault("attrNodes", []).append((n, names[n], sorted(at)))
+        for shape, mesh, dfm, plug in ge["_seeds"]:
+            g["connect"].append([names[dfm], plug, -1, mesh, "inMesh", -1])
+            g["disconnect"].append([mesh, "inMesh"])
+        ge["nodes"] = list(shot)
+        del ge["_seeds"]
+    return out
+
+
 def export_animation(path):
+    """The shot's animation. With a scene time warp the shot is read unwarped and the warp goes as a warp."""
+    with _Unwarped():
+        return _export_animation(path)
+
+
+def _export_animation(path):
+    warped = {}                                        # animCurveTT -> {namespace: [channels]}
     rigs = {}
-    for node in controls():
-        ns, name = _split(node)
+    shot_ctrls = {}
+    try:
+        gnss = {r["namespace"] for r in references() if r["isRig"]}
+        graphs = graph_edits(gnss)
+        for ns, ge in graphs.items():
+            for n in ge["nodes"]:
+                shot_ctrls[cmds.ls(n, long=True)[0]] = ns
+    except Exception as e:
+        print("shot graph edits export failed:", e)
+        graphs = {}
+    # controls made in the shot on a rig go with that rig (their channels are the graph nodes' channels)
+    items = [(node,) + _split(node) for node in controls() if node not in shot_ctrls]
+    items += [(node, ns, _split(node)[1]) for node, ns in shot_ctrls.items() if cmds.listRelatives(node, shapes=True, type="nurbsCurve")]
+    only = {}                                          # rig meshes with sliders added in the shot: those channels
+    for ns, ge in graphs.items():
+        for n, name, ats in ge.get("attrNodes") or ():
+            if not any(i[0] == n or i[2] == name and i[1] == ns for i in items):
+                items.append((n, ns, name))
+                only[n] = ats
+    for node, ns, name in items:
         r = rigs.setdefault(ns, {"namespace": ns, "rigName": None, "curves": {}, "static": {}, "rotateOrders": {}})
-        if r["rigName"] is None:
+        if r["rigName"] is None and node not in shot_ctrls:
             top = cmds.ls(node, long=True)[0].split("|")[1]
             r["rigName"] = _split(top)[1]
-        for attr in cmds.listAttr(node, keyable=True, scalar=True) or []:
+        for attr in only.get(node) or cmds.listAttr(node, keyable=True, scalar=True) or []:
             plug = node + "." + attr
             cid = "%s.%s" % (name, attr)
             try:
@@ -512,6 +904,7 @@ def export_animation(path):
                     crvs = cmds.listConnections(pin, s=True, d=False, type="animCurve", skipConversionNodes=True) or []
                     if crvs and cmds.objectType(crvs[0]).startswith("animCurveT"):
                         r["curves"][cid] = anim_curve_dict(crvs[0], True)
+                        _note_warp(warped, crvs[0], ns, cid)
                     elif not cmds.listConnections(pin, s=True, d=False):
                         v = _plug_value(pin.split(".")[0], pin.split(".", 1)[1])
                         if v is not None:
@@ -519,6 +912,7 @@ def export_animation(path):
                     continue
                 if crvs and cmds.objectType(crvs[0]).startswith("animCurveT"):
                     r["curves"][cid] = anim_curve_dict(crvs[0], True)
+                    _note_warp(warped, crvs[0], ns, cid)
                 elif not cmds.listConnections(plug, s=True, d=False):
                     v = _plug_value(node, attr)
                     if v is not None:
@@ -529,6 +923,9 @@ def export_animation(path):
             ro = cmds.getAttr(node + ".rotateOrder")
             if ro:
                 r["rotateOrders"][name] = ro
+    for ns, ge in graphs.items():
+        if ns in rigs:
+            rigs[ns]["attrEdits"] = {"graph": ge["graph"]}
     tick("  control curves")
     start = int(cmds.playbackOptions(q=True, minTime=True)); end = int(cmds.playbackOptions(q=True, maxTime=True))
     try:
@@ -557,7 +954,10 @@ def export_animation(path):
     tick("  shot-driven bake")
     data = {"format": "ritmo-anim", "version": 1, "fps": _fps(),
             "start": int(cmds.playbackOptions(q=True, minTime=True)), "end": int(cmds.playbackOptions(q=True, maxTime=True)),
-            "source": os.path.basename(cmds.file(q=True, sceneName=True) or ""), "rigs": list(rigs.values())}
+            "animStart": int(cmds.playbackOptions(q=True, animationStartTime=True)),
+            "animEnd": int(cmds.playbackOptions(q=True, animationEndTime=True)),
+            "source": os.path.basename(cmds.file(q=True, sceneName=True) or ""), "rigs": list(rigs.values()),
+            "timewarps": _warps(warped)}
     with open(path, "w") as f:
         json.dump(data, f)
     return data
@@ -566,6 +966,35 @@ def export_animation(path):
 CAMERA_ATTRS = ["filmFit", "horizontalFilmOffset", "verticalFilmOffset", "overscan", "lensSqueezeRatio", "cameraScale",
                 "panZoomEnabled", "horizontalPan", "verticalPan", "zoom", "depthOfField", "focusDistance", "fStop",
                 "focusRegionScale"]
+
+
+_CAM_TYPES = {"double", "float", "doubleLinear", "doubleAngle", "bool", "enum", "long", "short", "string"}
+
+
+def _camera_attrs(shape):
+    """(values that never change, attributes to read on every frame) of everything else a camera has, Arnold's included."""
+    static, moving = {}, []
+    for a in cmds.listAttr(shape) or []:
+        if "." in a or a in CAMERA_ATTRS:
+            continue
+        try:
+            t = cmds.getAttr(shape + "." + a, type=True)
+            if t not in _CAM_TYPES:
+                continue
+            par = cmds.attributeQuery(a, node=shape, listParent=True) or []
+            if t != "string" and any(cmds.listConnections(shape + "." + x, source=True, destination=False) for x in [a] + par):
+                moving.append(a)
+                continue
+            v = cmds.getAttr(shape + "." + a)
+            if t == "string":
+                if v:
+                    static[a] = v
+            elif abs(float(v) - float((cmds.attributeQuery(a, node=shape, listDefault=True) or [0.0])[0])) > 1e-7 \
+                    or a == "centerOfInterest":
+                static[a] = float(v)
+        except Exception:
+            pass
+    return static, moving
 
 
 def export_cameras(path, start=None, end=None):
@@ -580,6 +1009,7 @@ def export_cameras(path, start=None, end=None):
     if not cams:
         return None
     keep = cmds.currentTime(q=True)
+    rest = {shape: _camera_attrs(shape) for _xf, shape, _s in cams}
     for f in range(start, end + 1):
         cmds.currentTime(f, edit=True, update=True)
         for xf, shape, samples in cams:
@@ -587,7 +1017,7 @@ def export_cameras(path, start=None, end=None):
                  "hfa": cmds.getAttr(shape + ".horizontalFilmAperture"),
                  "vfa": cmds.getAttr(shape + ".verticalFilmAperture"),
                  "near": cmds.getAttr(shape + ".nearClipPlane"), "far": cmds.getAttr(shape + ".farClipPlane")}
-            for a in CAMERA_ATTRS:            # every optical / display attribute (film fit, offsets, pan/zoom, DoF...)
+            for a in CAMERA_ATTRS + rest[shape][1]:            # every optical / display attribute (film fit, offsets, pan/zoom, DoF...)
                 try:
                     d[a] = float(cmds.getAttr(shape + "." + a))
                 except Exception:
@@ -600,7 +1030,7 @@ def export_cameras(path, start=None, end=None):
     except Exception:
         res = [1920, 1080, 16 / 9.0, 1.0]
     data = {"format": "ritmo-cameras", "version": 2, "fps": _fps(), "resolution": res,
-            "cameras": [{"name": _split(xf)[1], "samples": s} for xf, shape, s in cams]}
+            "cameras": [{"name": _split(xf)[1], "samples": s, "static": rest[shape][0]} for xf, shape, s in cams]}
     with open(path, "w") as f:
         json.dump(data, f)
     return data
@@ -618,7 +1048,17 @@ def tick(what):
 
 
 def export_shot(out_dir):
+    with _Unwarped():
+        return _export_shot(out_dir)
+
+
+def _export_shot(out_dir):
     os.makedirs(out_dir, exist_ok=True)
+    del _PROBLEMS[:]
+    try:
+        load_missing_references()
+    except Exception as e:
+        print("missing references:", e)
     anim = os.path.join(out_dir, "shot.ranim.json")
     cams = os.path.join(out_dir, "shot.rcam.json")
     a = export_animation(anim)
@@ -644,9 +1084,20 @@ def export_shot(out_dir):
     except Exception as e:
         print("layers export failed:", e)
         layers = None
-    res = {"anim": anim, "cameras": cams if c else None, "start": a["start"], "end": a["end"], "fps": a["fps"],
+    shading = os.path.join(out_dir, "shading.json")
+    try:
+        import ritmo_shading
+        net = ritmo_shading.networks()               # the Hypershade: every material with its nodes
+        with open(shading, "w") as f:
+            json.dump(net, f, separators=(",", ":"))
+    except Exception as e:
+        print("shading networks export failed:", e)
+        shading = None
+    tick("shading")
+    res = {"shading": shading, "anim": anim, "cameras": cams if c else None, "start": a["start"], "end": a["end"], "fps": a["fps"],
            "rigs": [(r["namespace"], r["rigName"], len(r["curves"])) for r in a["rigs"]],
            "references": references(), "props": props if nprops else None, "sets": sets, "layers": layers,
+           "problems": list(_PROBLEMS),
            "scene": cmds.file(q=True, sceneName=True)}
     with open(os.path.join(out_dir, "shot.json"), "w") as f:
         json.dump(res, f)
@@ -899,6 +1350,13 @@ if __name__ == "__main__":
     maya.standalone.initialize(name="python")
     if sys.argv[1] == "--rig":
         print("RITMO_SHOT", json.dumps(export_rig_file(sys.argv[2], sys.argv[3])))
+        sys.exit(0)
+    if sys.argv[1] == "--shading":                  # only the shading networks of a file
+        import ritmo_shading
+        cmds.file(sys.argv[2], open=True, force=True, prompt=False, ignoreVersion=True)
+        with open(sys.argv[3], "w", encoding="utf-8") as fh:
+            json.dump(ritmo_shading.networks(), fh)
+        print("RITMO_SHOT", json.dumps({"shading": sys.argv[3]}))
         sys.exit(0)
     if sys.argv[1] == "--build":
         with open(sys.argv[2], encoding="utf-8") as fh:

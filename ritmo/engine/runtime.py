@@ -5,7 +5,7 @@ import os
 import numpy as np
 from numba import njit
 
-from .compiler import Compiler
+from .compiler import Compiler, norm_edits
 from . import vm
 
 
@@ -42,9 +42,10 @@ def _compile_key(path, edits=None):
             h.update(("%d|%d" % (st.st_size, st.st_mtime_ns)).encode())
         except OSError:
             h.update(b"-")
+    edits = norm_edits(edits)
     if edits:
         import json as _json
-        h.update(_json.dumps({k: sorted(v) for k, v in edits.items() if v}, sort_keys=True).encode())
+        h.update(_json.dumps(edits, sort_keys=True).encode())
     here = os.path.dirname(os.path.abspath(__file__))
     for name in sorted(os.listdir(here)):
         if name.endswith(".py"):
@@ -66,7 +67,9 @@ def _compiled(path, edits=None):
             f = os.path.join(d, "%s_%s.pkl" % (base, _compile_key(path, edits)))
             if os.path.exists(f):
                 with open(f, "rb") as fh:
-                    return pickle.load(fh)
+                    r = pickle.load(fh)
+                os.utime(f)                        # in use: the oldest ones are the ones that go
+                return r
         except Exception:
             f = None if f is None else f
     c = Compiler(path, edits)
@@ -78,6 +81,11 @@ def _compiled(path, edits=None):
             with open(tmp, "wb") as fh:
                 pickle.dump((c, prog), fh, protocol=pickle.HIGHEST_PROTOCOL)
             os.replace(tmp, f)
+            if edits:                  # every edit of a shot compiles a variant: keep the last ones
+                old = sorted((os.path.join(d, x) for x in os.listdir(d) if x.startswith(base + "_") and x.endswith(".pkl")),
+                             key=os.path.getmtime, reverse=True)
+                for x in old[12:]:
+                    os.remove(x)
         except Exception:          # a cache never stops a rig from opening
             pass
     return c, prog
@@ -116,7 +124,7 @@ def _closest_triangle(pts, T, q):
 class RigProgram:
     def __init__(self, path, edits=None):
         self.path = path
-        self.edits = {k: sorted(v) for k, v in (edits or {}).items() if v}
+        self.edits = norm_edits(edits) or {}
         c, prog = _compiled(path, self.edits or None)
         self.compiler = c
         self.warnings = c.warnings
@@ -145,6 +153,10 @@ class RigProgram:
             g = d["geo"]
             entry = {"name": d["name"], "tris": c.blob[g["tris"]].astype(np.uint32), "n": g["n"],
                      "visible": d.get("visible", True)}
+            if isinstance(g.get("polyCounts"), str):          # wireframe: which triangles make one polygon
+                from ..ui.wireedges import tri_face_from_counts
+                entry["tri_face"] = tri_face_from_counts(c.blob[g["polyCounts"]], len(entry["tris"]) // 3
+                                                         if entry["tris"].ndim == 1 else len(entry["tris"]))
             sh = d.get("shading")
             if sh:
                 try:
@@ -412,6 +424,15 @@ class RigProgram:
             self._plans.clear()
         self._plans[key] = pl
         return pl
+
+    def set_weights(self, node, w, gi=0):
+        """New painted weights on a compiled deformer, without compiling the rig again. False: it has to compile."""
+        at = getattr(self.compiler, "weight_off", {}).get((node, gi))
+        if at is None or at[1] != len(w):
+            return False
+        self.D[at[0]:at[0] + at[1]] = np.asarray(w, float)
+        self._last_in = None                             # everything runs once with them
+        return True
 
     def _run_full(self, settle):
         P, V, G, D, I = self.P, self.V, self.G, self.D, self.I

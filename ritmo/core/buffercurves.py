@@ -15,7 +15,7 @@ def _k(scene, ri, cid):
 
 
 def _copy(k):
-    return Key(k.t, k.v, k.itype, k.otype, k.islope, k.oslope, k.broken)
+    return Key(k.t, k.v, k.itype, k.otype, k.islope, k.oslope, k.broken, getattr(k, "iw", None), getattr(k, "ow", None))
 
 
 def snapshot(scene, pairs):

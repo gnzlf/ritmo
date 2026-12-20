@@ -114,6 +114,7 @@ class EngineRig:
         self.meshes = []
         for m in self.prog.meshes:
             self.meshes.append({"name": m["name"], "tris": m["tris"], "n": m["n"], "dynamic": True,
+                                "tri_face": m.get("tri_face"),
                                 "visible": m.get("visible", True),
                                 "color": [0.62, 0.64, 0.68], "src": m, "shading": m.get("shading"),
                                 "base_dir": os.path.dirname(os.path.abspath(path))})
@@ -214,28 +215,44 @@ class EngineRig:
                 else:
                     plug = "inputGeometry"
                 cur = sn
-            if skin is None:
-                continue
-            d = c.nodes[skin]["data"]
+            d = c.nodes[skin]["data"] if skin is not None else {}
             w = d.get("w0")
-            if not w:
+            if not w:                          # no weights (eyes, teeth, props): the whole mesh follows its parent
+                p = c.nodes.get(node, {}).get("parent")
+                ctl = p if p in self.nodes and self.nodes[p].is_control else self.pick_map(p) if p else None
+                if ctl is not None:
+                    m["pick"] = {"names": [ctl], "idx": np.zeros(m["n"], np.int64), "joints": [p],
+                                 "inf": np.zeros(m["n"], np.int64)}
                 continue
             rows = c.blob[w["rows"]]; cols = c.blob[w["cols"]]; vals = c.blob[w["vals"]]
             nv = m["n"]
-            best = np.full(nv, -1.0); dom = np.zeros(nv, np.int64)
-            for r, cc, v in zip(rows, cols, vals):
-                if r < nv and v > best[r]:
-                    best[r] = v; dom[r] = cc
+            rows = np.asarray(rows, np.int64); cols = np.asarray(cols, np.int64); vals = np.asarray(vals, float)
+            ok = rows < nv
+            rows, cols, vals = rows[ok], cols[ok], vals[ok]
+
+            def heaviest(owner, n):
+                """Per vertex: the owner (joint / control) with the largest sum of weights, -1 without any."""
+                k, inv = np.unique(rows * n + owner, return_inverse=True)
+                s = np.bincount(inv, vals)
+                o = np.lexsort((-np.arange(len(k)), s))              # ties: the first influence
+                res = np.full(nv, -1, np.int64)
+                res[k[o] // n] = k[o] % n
+                return res
             names = []
-            idx = np.full(nv, -1, np.int64)
+            ctl_of = np.full(max(len(d["influences"]), 1), -1, np.int64)
             for k, inf in enumerate(d["influences"]):
                 ctl = self.pick_map(inf)
                 if ctl is None:
                     continue
                 if ctl not in names:
                     names.append(ctl)
-                idx[dom == k] = names.index(ctl)
-            m["pick"] = {"names": names, "idx": idx}
+                ctl_of[k] = names.index(ctl)
+            # several joints of one control add up (twist joints): the part belongs to the control that moves it most
+            n = len(names) + 1
+            idx = heaviest(np.where(ctl_of[cols] < 0, n - 1, ctl_of[cols]), n)
+            idx[idx == n - 1] = -1
+            m["pick"] = {"names": names, "idx": idx, "joints": list(d["influences"]),
+                         "inf": heaviest(cols, max(len(d["influences"]), 1))}
 
     def set_rotate_order(self, name, ro):
         """Change a control's rotate order live (the transform op reads it from its value slot)."""
@@ -304,7 +321,7 @@ class EngineRig:
     def _pick_map(self):
         """Per display mesh: vertex -> control (via dominant skin influence -> upstream control)."""
         c = self.prog.compiler
-        ctrl_names = {n.name for n in self.controls}
+        ctrl_names = {n.name for n in self.controls if not c.nodes.get(n.name, {}).get("attrsOnly")}
         up = {}
         for (dn, dp, dc), (sn, sp, sc) in c.incoming.items():
             up.setdefault(dn, set()).add(sn)
@@ -334,4 +351,22 @@ class EngineRig:
                     break
             cache[j] = found
             return found
+
+        def candidates(j, limit=24):
+            """Controls upstream of a joint, nearest first (ritmo.core.geopick asks the rig which one moves it)."""
+            seen = {j}; q = deque([j]); out = []
+            steps = 0
+            while q and steps < 4000 and len(out) < limit:
+                x = q.popleft(); steps += 1
+                srcs = sorted(up.get(x, ()))
+                p = c.nodes.get(x, {}).get("parent")
+                if p:
+                    srcs.append(p)
+                for s in srcs:
+                    if s not in seen:
+                        seen.add(s); q.append(s)
+                        if s in ctrl_names:
+                            out.append(s)
+            return out
+        self.pick_candidates = candidates
         return find_control

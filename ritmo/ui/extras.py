@@ -11,6 +11,8 @@ import wave
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import DragInt, DragSpin
+
 
 def user_dir():
     d = os.path.join(os.path.expanduser("~"), ".ritmo")
@@ -268,28 +270,75 @@ class ShortcutsManager(QtWidgets.QDialog):
 
 
 # ============================================================================ playblast
-def playblast(win, folder, start, end, width=1280, height=720, fmt="png", progress=None):
-    """Render the viewport frame by frame to <folder>/playblast.####.png; encodes an MP4 (with the scene audio)
-    when ffmpeg is on the PATH. Returns (folder, mp4 or None)."""
+def ffmpeg_exe():
+    """ffmpeg on the PATH, else the one bundled with imageio-ffmpeg (installed with toolanim)."""
+    ff = shutil.which("ffmpeg")
+    if ff:
+        return ff
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def draw_hud(img, win, frame, end):
+    """Maya playblast HUD: scene and camera top, focal length and frame bottom."""
+    p = QtGui.QPainter(img)
+    p.setRenderHint(QtGui.QPainter.TextAntialiasing)
+    W, H = img.width(), img.height()
+    f = p.font(); f.setPixelSize(max(12, H // 40)); f.setBold(True); p.setFont(f)
+    vp = win.viewport
+    cam = getattr(vp, "scene_cam", None) or getattr(vp, "cam", None)
+    cname = getattr(cam, "name", "persp") or "persp"
+    try:
+        focal = "%.1f mm" % float(cam.params()["focalLength"])
+    except Exception:
+        focal = ""
+    scene = os.path.splitext(os.path.basename(win.scene.path))[0] if getattr(win.scene, "path", None) else "untitled"
+    m = max(8, H // 60)
+    fm = p.fontMetrics()
+
+    def text(x, y, s, right=False):
+        if right:
+            x -= fm.horizontalAdvance(s)
+        p.setPen(QtGui.QColor(0, 0, 0, 200)); p.drawText(x + 1, y + 1, s)
+        p.setPen(QtGui.QColor(230, 230, 230)); p.drawText(x, y, s)
+    text(m, m + fm.ascent(), scene)
+    text(W - m, m + fm.ascent(), cname, right=True)
+    text(m, H - m, focal)
+    text(W - m, H - m, "%d / %d" % (frame, end), right=True)
+    p.end()
+    return img
+
+
+def playblast(win, folder, start, end, width=1280, height=720, fmt="png", progress=None, hud=True, keep_frames=True):
+    """Render the viewport frame by frame to <folder>/playblast.####.png (with Maya's HUD) and encode an MP4 with
+    the scene audio (ffmpeg from the PATH or the bundled one). Returns (folder, mp4 or None)."""
     os.makedirs(folder, exist_ok=True)
     vp = win.viewport
     s = win.scene
     keep = s.frame
     old_overlay = getattr(vp, "hide_overlay", False)
     vp.hide_overlay = True
+    written = []
     for i, f in enumerate(range(start, end + 1)):
         s.set_frame(f)
         img = vp.grabFramebuffer()
         if width and height:
             img = img.scaled(width, height, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
-        img.save(os.path.join(folder, "playblast.%04d.%s" % (f, fmt)))
+        if hud:
+            img = draw_hud(img.convertToFormat(QtGui.QImage.Format_RGB32), win, f, end)
+        out = os.path.join(folder, "playblast.%04d.%s" % (f, fmt))
+        img.save(out)
+        written.append(out)
         if progress and not progress(i, end - start + 1):
             break
     vp.hide_overlay = old_overlay
     s.set_frame(keep)
     vp.update()
     mp4 = None
-    ff = shutil.which("ffmpeg")
+    ff = ffmpeg_exe()
     if ff:
         mp4 = os.path.join(folder, "playblast.mp4")
         cmd = [ff, "-y", "-framerate", str(s.fps), "-start_number", str(start), "-i",
@@ -304,6 +353,14 @@ def playblast(win, folder, start, end, width=1280, height=720, fmt="png", progre
         except Exception as e:
             print("ffmpeg failed:", e)
             mp4 = None
+        if mp4 and not os.path.exists(mp4):
+            mp4 = None
+        if mp4 and not keep_frames:              # MP4 only: the frames were just the encoder's input
+            for x in written:
+                try:
+                    os.remove(x)
+                except OSError:
+                    pass
     return folder, mp4
 
 
@@ -472,12 +529,12 @@ class DynamicsPanel(QtWidgets.QWidget):
         form = QtWidgets.QFormLayout()
 
         def spin(v, lo, hi, step, tip):
-            s = QtWidgets.QDoubleSpinBox(); s.setRange(lo, hi); s.setSingleStep(step); s.setValue(v); s.setToolTip(tip)
+            s = DragSpin(); s.setRange(lo, hi); s.setSingleStep(step); s.setValue(v); s.setToolTip(tip)
             return s
         self.stiff = spin(0.25, 0.0, 1.0, 0.05, "How strongly the chain returns to the animated pose")
         self.damp = spin(0.15, 0.0, 1.0, 0.05, "Energy lost every step (higher = less wobble)")
         self.grav = spin(0.0, 0.0, 100.0, 0.5, "Gravity (scene units per frame²)")
-        self.sub = QtWidgets.QSpinBox(); self.sub.setRange(1, 32); self.sub.setValue(4)
+        self.sub = DragInt(); self.sub.setRange(1, 32); self.sub.setValue(4)
         form.addRow("Stiffness", self.stiff); form.addRow("Damping", self.damp)
         form.addRow("Gravity", self.grav); form.addRow("Substeps", self.sub)
         lay.addLayout(form)

@@ -219,7 +219,35 @@ def _outliner(p):
         p.setBrush(QtGui.QColor(190, 190, 190)); p.drawRect(QtCore.QRectF(x + 2.5, y - 0.6, 15 - x - 2.5, 1.2))
 
 
+def _prefs(p):
+    """A gear."""
+    import math
+    p.setPen(QtCore.Qt.NoPen); p.setBrush(QtGui.QColor(205, 205, 205))
+    path = QtGui.QPainterPath()
+    n = 8
+    for i in range(n * 4):
+        r = 8.0 if i % 4 in (1, 2) else 5.8
+        a = math.pi * 2 * i / (n * 4)
+        pt = QtCore.QPointF(10 + r * math.cos(a), 10 + r * math.sin(a))
+        path.moveTo(pt) if i == 0 else path.lineTo(pt)
+    path.closeSubpath()
+    path.addEllipse(QtCore.QPointF(10, 10), 2.6, 2.6)
+    path.setFillRule(QtCore.Qt.OddEvenFill)
+    p.drawPath(path)
+
+
+def _geo_anim(p):
+    """A figure with one part lit: posing by the skin."""
+    p.setPen(QtCore.Qt.NoPen); p.setBrush(QtGui.QColor(175, 175, 175))
+    p.drawEllipse(QtCore.QPointF(8, 4.5), 2.6, 2.6)
+    p.drawRoundedRect(QtCore.QRectF(5.5, 8, 5, 6), 1.5, 1.5)
+    p.drawRoundedRect(QtCore.QRectF(5.5, 14, 2, 5), 0.8, 0.8); p.drawRoundedRect(QtCore.QRectF(8.5, 14, 2, 5), 0.8, 0.8)
+    p.setPen(QtGui.QPen(QtGui.QColor(90, 190, 255), 2.6, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+    p.drawLine(QtCore.QPointF(11.5, 9.5), QtCore.QPointF(17, 5.5))
+
+
 DRAW = {
+    "prefs": _prefs, "geo_anim": _geo_anim,
     "new": _new_scene, "open": _open, "save": _save, "undo": lambda p: _arrow(p, True), "redo": lambda p: _arrow(p, False),
     "hierarchy": _hierarchy, "object": _object, "component": _component, "mask_menu": _mask_menu,
     "handles": _handles, "joints": _joints, "curves": _curves, "surfaces": _surfaces, "deformations": _deformations,

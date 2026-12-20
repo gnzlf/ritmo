@@ -35,8 +35,8 @@ def run():
         name = w.create_constraint("parent")
         check("constraint created from the selection", name is not None and len(s.constraints) == 1, str(name))
         check("no jump", np.abs(s.snapshot(s.frame)[1]["ctrl"][root] - W0).max() < 1e-4)
-        check("outliner lists the constraints node", any(w.outliner.tree.topLevelItem(i).text(0).startswith("constraints")
-                                                         for i in range(w.outliner.tree.topLevelItemCount())))
+        check("outliner lists the constraint (Maya: no group for them)", any(it.text(0) == name for it in
+              w.outliner.tree.findItems("*", QtCore.Qt.MatchWildcard | QtCore.Qt.MatchRecursive)))
         w.set_selection([(1, root)]); w.select_constraint_nodes()
         w.channelbox.refresh()
         attrs = [r[2] for r in w.channelbox.rows]

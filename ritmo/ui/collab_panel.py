@@ -215,6 +215,6 @@ class CollabPanel(QtWidgets.QWidget):
         self.chars.clear()
         claims = c.claims()
         for r in self.app.scene.rigs:
-            if any(getattr(r.rig, k, False) for k in ("is_deformer_rig", "is_constraint_rig", "is_light_rig", "is_model_rig")):
+            if any(getattr(r.rig, k, False) for k in ("is_deformer_rig", "is_constraint_rig", "is_light_rig", "is_cam_rig", "is_warp_rig", "is_model_rig")):
                 continue
             self.chars.addTopLevelItem(QtWidgets.QTreeWidgetItem([r.namespace, claims.get(r.namespace, "")]))

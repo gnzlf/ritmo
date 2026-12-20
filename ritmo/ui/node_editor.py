@@ -10,6 +10,7 @@ import math
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .dragfield import DragInt
 TYPE_COLORS = {
     "transform": (70, 110, 160), "joint": (150, 120, 60), "control": (60, 140, 90), "mesh": (120, 120, 120),
     "nurbsCurve": (110, 90, 140), "skinCluster": (160, 80, 80), "blendShape": (160, 90, 120),
@@ -236,7 +237,7 @@ class NodeEditor(QtWidgets.QWidget):
         bar = QtWidgets.QHBoxLayout()
         self.mode = QtWidgets.QComboBox(); self.mode.addItems(["Input and Output Connections", "Input Connections",
                                                                "Output Connections"])
-        self.depth = QtWidgets.QSpinBox(); self.depth.setRange(1, 6); self.depth.setValue(2); self.depth.setPrefix("depth ")
+        self.depth = DragInt(); self.depth.setRange(1, 6); self.depth.setValue(2); self.depth.setPrefix("depth ")
         b = QtWidgets.QPushButton("Graph Selection"); b.clicked.connect(self.graph_selection)
         self.mode.currentIndexChanged.connect(lambda _i: self.show_node(self.focus))
         self.depth.valueChanged.connect(lambda _v: self.show_node(self.focus))

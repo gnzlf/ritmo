@@ -33,11 +33,24 @@ def config():
         return {}
 
 
+def _versioned(base):
+    """Version folders (v2.1.4 ...) inside base, newest first."""
+    import re
+    try:
+        names = [n for n in os.listdir(base) if re.match(r"v?\d+(\.\d+)*$", n)]
+    except OSError:
+        return []
+    key = lambda n: [int(x) for x in re.findall(r"\d+", n)]
+    return [os.path.join(base, n) for n in sorted(names, key=key, reverse=True)]
+
+
 def find_prism():
     """Prism 2 root folder or None."""
     cands = [os.environ.get("PRISM_ROOT"), config().get("prismRoot")]
     if platform.system() == "Windows":
-        cands += [os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Prism2"), r"C:\Prism2"]
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        cands += _versioned(os.path.join(pf, "Prism Pipeline"))        # Prism 2.1+ (Hub installer): <ver>\Scripts
+        cands += [os.path.join(pf, "Prism2"), r"C:\Prism2"]
     else:
         cands += ["/opt/Prism2", os.path.expanduser("~/Prism2")]
     for c in cands:
@@ -96,6 +109,40 @@ def register_plugin():
     return p
 
 
+def incompatible_plugins():
+    """Prism plugins shipped only as compiled modules for other Python versions (Prism 2.1 builds cp39/310/311/313;
+    toolanim runs 3.12). Loading them fails with a popup each, so they are left unloaded."""
+    tag = "cp%d%d" % sys.version_info[:2]
+    try:
+        with open(os.path.join(user_prism_dir(), "PluginPaths.json")) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        data = {}
+    dirs = [e.get("path", "") for e in data.get("plugins", [])]
+    root = os.environ.get("PRISM_ROOT") or find_prism() or ""
+    search = [s for s in data.get("searchPaths", [])]
+    search += [p for p in os.environ.get("PRISM_PLUGIN_SEARCH_PATHS", "").split(os.pathsep) if p]
+    if root and platform.system() == "Windows":                # Prism 2.1's computer plugin folder
+        search.append(os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "Prism Pipeline", "plugins",
+                                   os.path.basename(os.path.normpath(root))))
+    for s in search:
+        sp = s.get("path", "") if isinstance(s, dict) else s
+        try:
+            dirs += [os.path.join(sp, n) for n in os.listdir(sp)]
+        except OSError:
+            pass
+    out = []
+    for d in dirs:
+        try:
+            names = os.listdir(os.path.join(d, "Scripts"))
+        except OSError:
+            continue
+        pyd = [n for n in names if n.endswith(".pyd") or n.endswith(".so")]
+        if pyd and not any(".%s-" % tag in n for n in pyd):
+            out.append(os.path.basename(os.path.normpath(d)))
+    return out
+
+
 def start(win):
     """PrismCore(app="Toolanim") in this window. Returns the core (None when Prism is not installed)."""
     if os.environ.get("RITMO_NO_PRISM") == "1":
@@ -106,6 +153,10 @@ def start(win):
     if not plugin_registered():
         register_plugin()
     os.environ.setdefault("PRISM_ROOT", root)
+    skip = incompatible_plugins()
+    if skip:                                         # compiled for other Pythons: skipped quietly, no error popups
+        old = [n for n in os.environ.get("PRISM_IGNORE_AUTOLOAD_PLUGINS", "").split(",") if n.strip()]
+        os.environ["PRISM_IGNORE_AUTOLOAD_PLUGINS"] = ",".join(dict.fromkeys(old + skip))
     scripts = os.path.join(root, "Scripts")
     if scripts not in sys.path:
         sys.path.append(scripts)                     # appended: toolanim's own numpy / PySide6 stay first
