@@ -1,4 +1,7 @@
-"""UV Editor (Maya: Windows > Modeling Editors > UV Editor) for the polygon models made in toolanim.
+"""UV Editor (Maya: Windows > Modeling Editors > UV Editor).
+
+Follows the selection: polygon models made in toolanim can be edited; rig meshes and environments show the UVs and
+the texture of their file (view only, see uvview).
 
 Shows the UVs of the selected models over the 0-1 tile (grid, checker or the material's texture), selects UVs,
 edges, faces or shells (F9 / F10 / F11 / shell button, Shift toggles, Ctrl removes, drag a box), moves, rotates
@@ -13,6 +16,7 @@ import os
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from . import uvview
 from .dragfield import DragSpin
 from ..core import uvs as uvm
 
@@ -36,6 +40,7 @@ class UVCanvas(QtWidgets.QWidget):
         self.drag = None
         self.hover = None
         self._img = (None, None)
+        self.geo_painter = uvview.Painter()
 
     # -------------------------------------------------------------- coordinates
     def to_px(self, u, v):
@@ -58,6 +63,8 @@ class UVCanvas(QtWidgets.QWidget):
             ids = list(ids)
             if ids:
                 pts.append(U[ids])
+        for _n, d in self.ed.geo:                       # geometry of a file: no UV selection, always whole
+            pts.append(np.array([d["lo"], d["hi"]]))
         if not pts:
             self.pan, self.zoom = QtCore.QPointF(0.5, 0.5), min(self.width(), self.height()) * 0.85
         else:
@@ -74,16 +81,16 @@ class UVCanvas(QtWidgets.QWidget):
     # -------------------------------------------------------------- background image
     def _texture_image(self, tile=1001):
         """The image of one UDIM tile (tex.<UDIM>.png or tex.1001.png with its sibling tiles), cached."""
-        path = self.ed.image_path()
-        if self._img[0] != path:
-            self._img = (path, {})
+        path, dirs = self.ed.image_source()
+        if self._img[0] != (path, tuple(dirs)):
+            self._img = ((path, tuple(dirs)), {})
         cache = self._img[1]
         if tile in cache:
             return cache[tile]
         img = None
         if path:
             from .textures import resolve_path, udim_pattern
-            p = resolve_path(path)
+            p = resolve_path(path, dirs)
             if p:
                 p = udim_pattern(p) if tile != 1001 else p
                 p = p.replace("<UDIM>", str(tile))
@@ -113,6 +120,8 @@ class UVCanvas(QtWidgets.QWidget):
         used = set()
         for _n, md in ed.meshes():
             used |= uvm.tiles_used(md)
+        for _n, d in ed.geo:
+            used |= d["tiles"]
         if ed.show_image:
             p.setOpacity(ed.image_dim)
             for tu, tv in self._visible_tiles():
@@ -162,6 +171,8 @@ class UVCanvas(QtWidgets.QWidget):
                 p.setPen(QtGui.QColor(230, 200, 90) if num in used else QtGui.QColor(130, 130, 130))
                 p.drawText(self.to_px(tu, tv) + QtCore.QPointF(3, -4), str(num))
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        if ed.geo:
+            self.geo_painter.paint(p, self, ed.geo, ed.shade)
         for name, md in ed.meshes():
             self._paint_mesh(p, name, md)
         self._paint_manip(p)
@@ -170,7 +181,8 @@ class UVCanvas(QtWidgets.QWidget):
             p.setBrush(QtCore.Qt.NoBrush)
             p.drawRect(QtCore.QRectF(self.drag["p0"], self.drag["p1"]).normalized())
         p.setPen(QtGui.QColor(200, 200, 200))
-        names = ", ".join(n for n, _ in ed.meshes()) or "select a polygon model (toolanim)"
+        names = [n for n, _ in ed.meshes()] + ["%s (view only)" % n for n, _ in ed.geo]
+        names = ", ".join(names[:4]) + (" + %d more" % (len(names) - 4) if len(names) > 4 else "") or "select a geometry"
         p.drawText(8, 16, "%s   |   %s mode   %s tool" % (names, ed.mode.upper(), ed.tool.capitalize()))
         p.end()
 
@@ -418,6 +430,9 @@ class UVEditor(QtWidgets.QDialog):
         self.image_dim = 0.85
         self.image_override = None
         self._editing = False
+        self.geo = []                   # [(name, UV drawing data)] of rig meshes / environments, view only
+        self._subject = None
+        self._image_src = (None, ())
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setSpacing(2)
@@ -647,9 +662,47 @@ class UVEditor(QtWidgets.QDialog):
             self.mode = "face"
             self.sel = {comp["name"]: set(comp["items"])}
             self._sync_buttons()
-        self.status.setText("%d model(s). Faces drawn red are flipped. Undo: Ctrl+Z" % len(self._names)
-                            if self._names else "Select polygon models made in toolanim (Create > Polygon Primitives).")
+        note = self._read_geometry()
+        self.status.setText(note or ("%d model(s). Faces drawn red are flipped. Undo: Ctrl+Z" % len(self._names)
+                                     if self._names else "Select a geometry to see its UVs."))
+        subject = (tuple(self._names), tuple(id(d) for _n, d in self.geo))
+        if subject != self._subject:
+            self._subject = subject
+            if any(subject):
+                self.canvas.frame()
         self.canvas.update()
+
+    def _read_geometry(self):
+        """The selected rig meshes / environment objects. Returns the text for the status line."""
+        self.geo, self._image_src = [], (None, ())
+        if self._names:
+            return ""
+        recs, none, edges, skipped = uvview.selected(self.app), [], 0, 0
+        for g in recs:
+            name = (self.app.viewport.mat_target(g) or ["", "", "mesh"])[2] or "mesh"
+            name = name.rstrip("/").rpartition("/")[2].rpartition("|")[2]
+            if edges > uvview.MAX_EDGES:
+                skipped += 1
+                continue
+            d = uvview.of_mesh(self.app, g)
+            if d is None:
+                none.append(name)
+                continue
+            edges += d["edges"]
+            self.geo.append((name, d))
+            if not self._image_src[0]:
+                self._image_src = uvview.texture(self.app, g)
+        if not recs:
+            return ""
+        if not self.geo:
+            return "%s: no UVs in its file" % ", ".join(none[:4])
+        t = "%d mesh(es), %d faces, UVs of the file (view only: edit them in Maya). Red faces are flipped." % (
+            len(self.geo), sum(d["faces"] for _n, d in self.geo))
+        if none:
+            t += "  %d without UVs." % len(none)
+        if skipped:
+            t += "  %d more not shown: select fewer objects." % skipped
+        return t
 
     def sel_ids(self, name, md):
         it = self.sel.get(name, set())
@@ -699,6 +752,12 @@ class UVEditor(QtWidgets.QDialog):
             if set(fs) & set(faces):
                 out.update(fs)
         return out
+
+    def image_source(self):
+        """(texture path, folders to look for it) behind the UVs."""
+        if not self.image_override and self.geo:
+            return self._image_src
+        return self.image_path(), ()
 
     def image_path(self):
         if self.image_override:
@@ -854,7 +913,8 @@ class UVEditor(QtWidgets.QDialog):
     def _each(self, fn, need_sel=False, label=""):
         ms = self.meshes()
         if not ms:
-            self.status.setText("Select a polygon model first")
+            self.status.setText("These UVs belong to the file: edit them in Maya" if self.geo
+                                else "Select a polygon model first")
             return
         if need_sel and not any(self.sel.get(n) for n, _ in ms):
             self.status.setText("%s: select %s first" % (label, "edges" if "Cut" in label or "Sew" in label else "UVs"))

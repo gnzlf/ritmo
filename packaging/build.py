@@ -97,6 +97,7 @@ def main():
              (os.path.join(ROOT, "examples"), "examples"), (os.path.join(ROOT, "docs"), "docs"),
              (os.path.join(ROOT, "ritmo", "engine", "data"), os.path.join("ritmo", "engine", "data")),   # deformer tables
              (os.path.join(ROOT, "ritmo", "core", "shading_nodes.json"), os.path.join("ritmo", "core")),
+             (os.path.join(ROOT, "ritmo", "cycles", "worker.py"), os.path.join("ritmo", "cycles")),     # runs in Blender
              (os.path.join(ROOT, "ritmo", "core", "camera_attrs.json"), os.path.join("ritmo", "core"))]
     if os.path.isdir(os.path.join(ROOT, "samples")):
         datas.append((os.path.join(ROOT, "samples"), "samples"))

@@ -38,6 +38,9 @@ class ChannelBox(QtWidgets.QTableWidget):
         self._updating = False
         self.itemChanged.connect(self._edited)
         self.drag = None
+        self.slider_on = False           # middle-drag in a viewport changes the selected attributes (until W / E / R)
+        self.itemSelectionChanged.connect(self._slider_arm)
+        self.itemPressed.connect(self._slider_arm)
         self.viewport().installEventFilter(self)
         self.name_mode = str(QtCore.QSettings("toolanim", "toolanim").value("channelBox/names", "nice") or "nice")
 
@@ -137,6 +140,7 @@ class ChannelBox(QtWidgets.QTableWidget):
         from .theme import KEYED_ON, KEYED, CHANGED
         if [r[:3] for r in self.rows] != [c[:3] for c in cids] or getattr(self, "_names_shown", None) != self.name_mode:
             self._names_shown = self.name_mode
+            held = {self._attr_key(self.rows[r]) for r in {i.row() for i in self.selectedIndexes()} if r < len(self.rows)}
             self.setRowCount(len(cids))
             self.setHorizontalHeaderLabels([sel[-1][1] if sel else "", ""])
             for i, (ri, cid, an) in enumerate(cids):
@@ -165,6 +169,12 @@ class ChannelBox(QtWidgets.QTableWidget):
                 self.setItem(i, 0, it)
                 self.setItem(i, 1, v)
             self.rows = cids
+            if held and cids:                        # the same attributes stay selected, not the same row numbers
+                keep = QtCore.QItemSelection()
+                for i, row in enumerate(cids):
+                    if self._attr_key(row) in held:
+                        keep.select(self.model().index(i, 0), self.model().index(i, 1))
+                self.selectionModel().select(keep, QtCore.QItemSelectionModel.ClearAndSelect)
         s = self.app.scene
         for i, (ri, cid, an) in enumerate(self.rows):
             item = self.item(i, 1)
@@ -304,7 +314,7 @@ class ChannelBox(QtWidgets.QTableWidget):
         except ValueError:
             self.refresh()
             return
-        targets = self.selected_cids() or [(ri, cid)]
+        targets = self.targets() or [(ri, cid)]
         if (ri, cid) not in targets:
             targets = [(ri, cid)]
         self.app.scene.checkpoint()
@@ -312,28 +322,94 @@ class ChannelBox(QtWidgets.QTableWidget):
             self.app.scene.set_value(tri, tcid, v, autokey=self.app.autokey)
         self.app.pose_changed(True)
 
-    # middle-mouse virtual slider (Maya style): select channels, MMB drag in the viewport/channel box
+    # ---- virtual slider (Maya): select channel names, then middle-drag here or anywhere in a viewport
+    def _slider_arm(self, *_):
+        if not self._updating:
+            self.slider_on = bool(self.selectedIndexes())
+
+    def _attr_key(self, row):
+        """What a row is, whatever the node: channels stay selected when another object is selected (Maya)."""
+        _ri, cid, an = row[:3]
+        if cid is not None:
+            return cid.split(".", 1)[1]
+        return an[:1] + an[2:3] if an and an[0] == "__input__" else an[0] if an else None
+
+    def targets(self):
+        """[(rig, channel)] of the selected attributes on every selected object that has them (Maya)."""
+        s = self.app.scene
+        out = list(self.selected_cids())
+        attrs = list(dict.fromkeys(cid.split(".", 1)[1] for _ri, cid in out))
+        for ri, name in self.app.selection:
+            for an in attrs:
+                c = (ri, "%s.%s" % (name, an))
+                if c[1] in s.rigs[ri].rig.channels and c not in out:
+                    out.append(c)
+        return [c for c in out if not s.rigs[c[0]].is_locked(c[1])]
+
+    def slider_begin(self, x):
+        """Start dragging the selected attributes; False when there is none to change."""
+        s = self.app.scene
+        inputs = [self.rows[r][2] for r in sorted({i.row() for i in self.selectedIndexes()}) if r < len(self.rows)
+                  and self.rows[r][1] is None and self.rows[r][2] and self.rows[r][2][0] == "__input__"]
+        vals = {}
+        for ri, cid in self.targets():
+            ch = s.rigs[ri].rig.channels[cid]
+            k = math.radians(0.5) if ch.kind == "angle" else 0.05 if ch.kind in ("bool", "enum") else 0.02
+            vals[("ch", ri, cid)] = [float(s.current_value(ri, cid)), k]
+        for an in inputs:                                  # INPUTS: the primitive's width, subdivisions...
+            v = (s.model(an[1]).get("params") or {}).get(an[2])
+            if v is not None:
+                vals[("in", an)] = [float(v), 0.05 if an[4] == "int" else 0.02]
+        if not vals:
+            return False
+        s.checkpoint()
+        self.drag = [x, vals]
+        return True
+
+    def slider_move(self, x, mods):
+        """Shift: slowly, Ctrl: fast (from pixel to pixel, so the speed can change on the way)."""
+        s = self.app.scene
+        d = (x - self.drag[0]) * speed(mods)
+        self.drag[0] = x
+        if not d:
+            return
+        for key, st in self.drag[1].items():
+            st[0] += d * st[1]
+            if key[0] == "in":
+                an = key[1]
+                st[0] = max(st[0], 1.0 if an[4] == "int" else 0.001)
+                v = int(round(st[0])) if an[4] == "int" else st[0]
+                if v != (s.model(an[1]).get("params") or {}).get(an[2]):
+                    s.set_model_param(an[1], an[2], v, checkpoint=False)
+                    if self.app.model_comp:
+                        self.app.model_comp["items"] = set()
+                continue
+            _k, ri, cid = key
+            ch = s.rigs[ri].rig.channels[cid]
+            lo, hi = ch.minv, ch.maxv
+            if ch.kind == "bool":
+                lo, hi = 0.0, 1.0
+            elif ch.kind == "enum" and ch.enum:
+                lo, hi = 0.0, float(len(ch.enum) - 1)
+            if lo is not None:                             # past a limit, coming back answers at once
+                st[0] = max(lo, st[0])
+            if hi is not None:
+                st[0] = min(hi, st[0])
+            s.set_value(ri, cid, float(round(st[0])) if ch.kind in ("bool", "enum") else st[0])
+        self.app.pose_changed(False)
+
+    def slider_end(self):
+        self.drag = None
+        self.app.pose_changed(True)
+
     def eventFilter(self, obj, e):
         if e.type() == QtCore.QEvent.MouseButtonPress and e.button() == QtCore.Qt.MiddleButton:
-            cids = self.selected_cids()
-            if cids:
-                self.app.scene.checkpoint()
-                self.drag = [e.position().x(), {c: self.app.scene.current_value(*c) for c in cids}, 0.0]
-                return True
+            return self.slider_begin(e.position().x())
         if e.type() == QtCore.QEvent.MouseMove and self.drag:
-            # Shift: slowly, Ctrl: fast (from pixel to pixel, so the speed can change on the way)
-            self.drag[2] += (e.position().x() - self.drag[0]) * speed(e.modifiers())
-            self.drag[0] = e.position().x()
-            dx = self.drag[2]
-            for (ri, cid), v0 in self.drag[1].items():
-                ch = self.app.scene.rigs[ri].rig.channels[cid]
-                k = math.radians(0.5) if ch.kind == "angle" else 0.02
-                self.app.scene.set_value(ri, cid, v0 + dx * k)
-            self.app.pose_changed(False)
+            self.slider_move(e.position().x(), e.modifiers())
             return True
         if e.type() == QtCore.QEvent.MouseButtonRelease and self.drag:
-            self.drag = None
-            self.app.pose_changed(True)
+            self.slider_end()
             return True
         return False
 

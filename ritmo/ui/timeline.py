@@ -309,8 +309,11 @@ class Timeline(QtWidgets.QWidget):
         self.dragging = True
         if mods & QtCore.Qt.ShiftModifier:
             f = self._rf(x)
-            self._op = {"kind": "select", "anchor": f}
+            sc = self.app.scene
+            self._op = {"kind": "select", "anchor": f, "frame": sc.frame, "pending": dict(sc.pending)}
             self.range = (f, f)
+            self._last_scrub = None
+            self._scrub(x)                                 # the shot follows the mouse, to see where to stop
             self.update()
             return
         zone = self._zone(x)
@@ -344,6 +347,7 @@ class Timeline(QtWidgets.QWidget):
             f = self._rf(x)
             a = op["anchor"]
             self.range = (min(a, f), max(a, f))
+            self._scrub(x)
             self.update()
         elif k == "hold":
             self._hold_to(self._tf(x, e.modifiers()))
@@ -359,6 +363,13 @@ class Timeline(QtWidgets.QWidget):
         if op["kind"] in ("move", "scale-l", "scale-r"):
             self.app.pose_changed(True)
             self.app.scene.invalidate()
+        elif op["kind"] == "select" and op["pending"]:
+            # a pose that is not keyed yet: selecting keys does not lose it
+            s = self.app.scene
+            self.app.goto(op["frame"])
+            for (ri, cid), v in op["pending"].items():
+                s.set_value(ri, cid, v, autokey=False)
+            self.app.pose_changed(False)
         elif op["kind"] == "hold":
             self.app.pose_changed(False)
             self.app.status.showMessage("Pose carried to frame %g: press S to key it" % self.app.scene.frame, 4000)

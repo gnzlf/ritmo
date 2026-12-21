@@ -3006,6 +3006,12 @@ class Viewport(QOpenGLWidget):
             return
         if self._panzoom_press(e):           # \ + drag: 2D pan / zoom of the camera (Maya)
             return
+        cb = getattr(self.app, "channelbox", None)
+        if e.button() == QtCore.Qt.MiddleButton and not (mods & QtCore.Qt.AltModifier) and cb is not None \
+                and cb.slider_on and not self.drag and cb.slider_begin(e.position().x()):
+            self._cb_slider = True           # Maya: attributes selected in the Channel Box, middle-drag changes them
+            self.setCursor(QtCore.Qt.SizeHorCursor)
+            return
         if getattr(self, "_dof_pick", False) and e.button() == QtCore.Qt.LeftButton and not (mods & QtCore.Qt.AltModifier):
             from . import dof
             self._dof_pick = False           # depth of field: focus on what is clicked
@@ -3055,7 +3061,12 @@ class Viewport(QOpenGLWidget):
             if e.button() == QtCore.Qt.LeftButton:
                 self.marquee = [e.position(), e.position()]
 
+    _cb_slider = False           # middle-dragging the attributes selected in the Channel Box
+
     def mouseMoveEvent(self, e):
+        if self._cb_slider:
+            self.app.channelbox.slider_move(e.position().x(), e.modifiers())
+            return
         if self._pz is not None:
             self._panzoom_move(e)
             return
@@ -3156,6 +3167,12 @@ class Viewport(QOpenGLWidget):
     _cam_wheel = 0.0
 
     def mouseReleaseEvent(self, e):
+        if self._cb_slider:
+            if e.button() == QtCore.Qt.MiddleButton:
+                self._cb_slider = False
+                self.unsetCursor()
+                self.app.channelbox.slider_end()
+            return
         if self._cam_nav:
             self._cam_nav = False
             self.app.pose_changed(True)

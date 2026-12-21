@@ -282,6 +282,27 @@ def ffmpeg_exe():
         return None
 
 
+def encode_mp4(win, folder, name, start, fmt):
+    """<folder>/<name>.####.<fmt> to <name>.mp4 with the scene audio. Returns its path, or None."""
+    ff = ffmpeg_exe()
+    if not ff:
+        return None
+    s = win.scene
+    mp4 = os.path.join(folder, name + ".mp4")
+    cmd = [ff, "-y", "-framerate", str(s.fps), "-start_number", str(start), "-i", os.path.join(folder, name + ".%04d." + fmt)]
+    audio = getattr(s, "audio", None)
+    if audio and os.path.exists(audio.get("path", "")):
+        off = (start - audio.get("offset", 1)) / s.fps
+        cmd += ["-ss", "%.3f" % max(off, 0), "-i", audio["path"], "-shortest"]
+    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", mp4]
+    try:
+        subprocess.run(cmd, capture_output=True, creationflags=0x08000000, timeout=600)
+    except Exception as e:
+        print("ffmpeg failed:", e)
+        return None
+    return mp4 if os.path.exists(mp4) else None
+
+
 def draw_hud(img, win, frame, end):
     """Maya playblast HUD: scene and camera top, focal length and frame bottom."""
     p = QtGui.QPainter(img)
@@ -337,24 +358,8 @@ def playblast(win, folder, start, end, width=1280, height=720, fmt="png", progre
     vp.hide_overlay = old_overlay
     s.set_frame(keep)
     vp.update()
-    mp4 = None
-    ff = ffmpeg_exe()
-    if ff:
-        mp4 = os.path.join(folder, "playblast.mp4")
-        cmd = [ff, "-y", "-framerate", str(s.fps), "-start_number", str(start), "-i",
-               os.path.join(folder, "playblast.%04d." + fmt)]
-        audio = getattr(s, "audio", None)
-        if audio and os.path.exists(audio.get("path", "")):
-            off = (start - audio.get("offset", 1)) / s.fps
-            cmd += ["-ss", "%.3f" % max(off, 0), "-i", audio["path"], "-shortest"]
-        cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", mp4]
-        try:
-            subprocess.run(cmd, capture_output=True, creationflags=0x08000000, timeout=600)
-        except Exception as e:
-            print("ffmpeg failed:", e)
-            mp4 = None
-        if mp4 and not os.path.exists(mp4):
-            mp4 = None
+    mp4 = encode_mp4(win, folder, "playblast", start, fmt)
+    if mp4:
         if mp4 and not keep_frames:              # MP4 only: the frames were just the encoder's input
             for x in written:
                 try:

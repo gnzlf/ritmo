@@ -307,6 +307,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(f, "Export to Maya Scene (.ma)…", self.export_maya_scene)
         act(f, "Collaboration…", lambda: self.toggle_dock("Collaboration", True))
         act(f, "Playblast…", self.playblast_dialog, "Ctrl+Shift+B")
+        act(f, "Render View (Cycles)…", self.open_render_view)
         f.addSeparator()
         act(f, "Exit", self.close, "Ctrl+Q")
 
@@ -456,6 +457,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(re_, "Sets (Selection Sets)", lambda: self.toggle_dock("Selection Sets", True))
         rde = wn.addMenu("Rendering Editors")
         act(rde, "Camera Attributes", self.camera_attributes)
+        act(rde, "Render View (Cycles)", self.open_render_view)
         act(rde, "Playblast…", self.playblast_dialog)
         self.ui_elements_menu = wn.addMenu("UI Elements")
         wn.addSeparator()
@@ -1021,6 +1023,9 @@ class MainWindow(QtWidgets.QMainWindow):
         hs = getattr(self, "_hypershade", None)
         if hs is not None and hs.isVisible():
             hs.sync_selection()
+        uv = getattr(self, "_uv_editor", None)
+        if uv is not None and uv.isVisible():
+            uv.refresh()
 
     # ----------------------------------------------------------------- constraints (Constrain menu)
     def _helper_rig(self, ri):
@@ -1378,6 +1383,10 @@ class MainWindow(QtWidgets.QMainWindow):
             vp.update()
         return fmt
 
+    def open_render_view(self):
+        from . import render_view
+        return render_view.open_render_view(self)
+
     def open_uv_editor(self):
         from . import uv_editor
         return uv_editor.open_uv_editor(self)
@@ -1592,6 +1601,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if name in ("cvcurve", "epcurve"):
             self.status.showMessage("%s Curve Tool: click to place points, Enter to finish (hold X: snap to grid)"
                                     % ("EP" if name == "epcurve" else "CV"), 6000)
+        if hasattr(self, "channelbox"):
+            self.channelbox.slider_on = False            # the middle mouse is the manipulator's again
         for v in getattr(self, "all_viewports", [self.viewport]):
             v.tool = name                            # Maya: the tool is the same in every pane
         for p in getattr(getattr(self, "panes", None), "panels", {}).values():
