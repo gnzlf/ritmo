@@ -393,6 +393,64 @@ def ls(*args, **kw):
     return out
 
 
+# Maya selection mask types -> toolanim's (the others do not exist in toolanim scenes: left as they are)
+_SELECT_TYPES = {"polymesh": "geometry", "pm": "geometry", "nurbsCurve": "curves", "nc": "curves",
+                 "joint": "joints", "j": "joints"}
+
+
+def selectType(*args, **kw):
+    """Maya's selection mask (status line buttons): selectType(polymesh=False), selectType(q=True, nurbsCurve=True)."""
+    a = _app()
+    if a is None:
+        _unsupported("selectType", "no window")
+    mask = a.viewport.sel_mask
+    q = _q(kw)
+    for flag, v in kw.items():
+        if flag in ("q", "query"):
+            continue
+        k = _SELECT_TYPES.get(flag)
+        if q:
+            return bool(mask.get(k, False)) if k else False
+        if k is not None:
+            a.set_select_mask(**{k: bool(v)})
+    return None
+
+
+def selectMode(*args, **kw):
+    """Maya's selection mode: selectMode(object=True) / selectMode(component=True), or the query of one."""
+    a = _app()
+    if a is None:
+        _unsupported("selectMode", "no window")
+    obj = getattr(a, "model_mode", "object") == "object"
+    if _q(kw):
+        if _has(kw, "component", "co"):
+            return not obj
+        if _has(kw, "hierarchical", "h", "preset", "p"):
+            return False
+        return obj
+    if _has(kw, "component", "co") and kw.get("component", kw.get("co")):
+        if obj:
+            a.set_model_mode("vertex")
+    elif _has(kw, "object", "o"):
+        if not obj:
+            a.set_model_mode("object")
+    return None
+
+
+def viewFit(*args, **kw):
+    """Maya's Frame Selection (F) / Frame All (viewFit -all, A) on the active panel."""
+    a = _app()
+    if a is None:
+        return None
+    if _has(kw, "allObjects", "all") or (not B.selection() and not args):
+        a.frame_all()
+    else:
+        if args:
+            select(*args)
+        a.viewport.frame_selection()
+    return None
+
+
 def select(*args, **kw):
     if _has(kw, "clear", "cl"):
         B.set_selection([])
@@ -504,6 +562,224 @@ def namespaceInfo(*a, **kw):
     if _has(kw, "currentNamespace", "cur"):
         return ":"
     return []
+
+
+def namespace(*args, **kw):
+    """namespace -exists / -set (only the root and the rigs' namespaces exist) / -query -currentNamespace."""
+    names = [inst.namespace for inst in B.scene().rigs]
+    if _has(kw, "exists", "ex"):
+        n = str(_flag(kw, "exists", "ex") if not isinstance(_flag(kw, "exists", "ex"), bool) else (args[0] if args else ""))
+        return n.strip(":") in names or n in (":", "")
+    if _q(kw):
+        if _has(kw, "currentNamespace", "cur"):
+            return ":"
+        if _has(kw, "parent", "p"):
+            return ":"
+        return ":"
+    if _has(kw, "set", "set"):
+        return ":"                                  # new nodes always go to the root here
+    _unsupported("namespace", ",".join(kw) or "create")
+
+
+def pickWalk(*args, **kw):
+    """pickWalk -direction up / down / left / right on the controls (Maya's arrow keys)."""
+    a = _app()
+    d = str(_flag(kw, "direction", "d", default="down")).lower()
+    if args:
+        select(*args)
+    if a is not None and d in ("up", "down", "left", "right"):
+        a.pickwalk(d)
+    return [B.maya_name(ri, n) for ri, n in B.selection()]
+
+
+def mute(*args, **kw):
+    """mute plug (-disable to unmute, -query): Channel Box > Mute, the channel holds its value."""
+    s = B.scene()
+    plugs = []
+    for a in _list(args) or [B.maya_name(ri, n) for ri, n in B.selection()]:
+        a = str(a)
+        if "." in B.leaf(a):
+            p = B.find_plug(a)
+            if p is not None:
+                plugs.append(p)
+        else:
+            hit = B.find_node(a)
+            if hit is not None:
+                ri, n = hit
+                plugs += [(ri, "%s.%s" % (n, at)) for at in B.node_attrs(ri, n)]
+    if _q(kw):
+        return any(cid in s.rigs[ri].muted for ri, cid in plugs)
+    _checkpoint()
+    off = _has(kw, "disable", "d") and bool(_flag(kw, "disable", "d"))
+    for ri, cid in plugs:
+        inst = s.rigs[ri]
+        if off:
+            inst.muted.pop(cid, None)
+        elif cid not in inst.muted:
+            inst.muted[cid] = float(s.current_value(ri, cid))
+    s.invalidate()
+    B.changed(True)
+    return None
+
+
+_PROGRESS = {"dlg": None, "max": 100, "progress": 0, "status": "", "cancelled": False}
+
+
+def progressWindow(*args, **kw):
+    """Maya's progress window: -title -progress -status -maxValue -isInterruptable, -edit, -query -isCancelled,
+    -endProgress."""
+    from PySide6 import QtCore, QtWidgets
+    P = _PROGRESS
+    if _has(kw, "endProgress", "ep"):
+        if P["dlg"] is not None:
+            P["dlg"].close(); P["dlg"].deleteLater()
+        P.update(dlg=None, cancelled=False, progress=0)
+        return None
+    if _q(kw):
+        if _has(kw, "isCancelled", "ic"):
+            QtWidgets.QApplication.processEvents()
+            return bool(P["cancelled"] or (P["dlg"] is not None and P["dlg"].wasCanceled()))
+        if _has(kw, "progress", "pr"):
+            return P["progress"]
+        if _has(kw, "status", "st"):
+            return P["status"]
+        if _has(kw, "maxValue", "max"):
+            return P["max"]
+        return None
+    if P["dlg"] is None:
+        from .ui import main_window
+        d = QtWidgets.QProgressDialog(main_window())
+        d.setWindowModality(QtCore.Qt.WindowModal)
+        d.setMinimumDuration(0)
+        d.setAutoClose(False); d.setAutoReset(False)
+        P["dlg"], P["cancelled"] = d, False
+        if not _flag(kw, "isInterruptable", "ii", default=False):
+            d.setCancelButton(None)
+    d = P["dlg"]
+    if _has(kw, "title", "t"):
+        d.setWindowTitle(str(_flag(kw, "title", "t")))
+    if _has(kw, "maxValue", "max"):
+        P["max"] = int(_flag(kw, "maxValue", "max")); d.setMaximum(P["max"])
+    if _has(kw, "minValue", "min"):
+        d.setMinimum(int(_flag(kw, "minValue", "min")))
+    if _has(kw, "status", "st"):
+        P["status"] = str(_flag(kw, "status", "st")); d.setLabelText(P["status"])
+    if _has(kw, "progress", "pr"):
+        P["progress"] = int(_flag(kw, "progress", "pr")); d.setValue(P["progress"])
+    if _has(kw, "step", "s"):
+        P["progress"] += int(_flag(kw, "step", "s")); d.setValue(P["progress"])
+    d.show()
+    QtWidgets.QApplication.processEvents()
+    return True
+
+
+def flushUndo(*a, **kw):
+    """Maya empties the undo queue."""
+    s = B.scene()
+    for k in ("undo_stack", "redo_stack"):
+        st = getattr(s, k, None)
+        if isinstance(st, list):
+            st.clear()
+    return None
+
+
+def dgeval(*a, **kw):
+    """Evaluate now (the scene at the current frame)."""
+    B.changed(True)
+    return None
+
+
+def getModifiers(*a, **kw):
+    from .mel import _modifiers
+    return _modifiers()
+
+
+def setFocus(name, **kw):
+    from . import ui as U
+    w = U.widget(str(name).split("|")[-1])
+    if w is not None:
+        w.setFocus()
+    elif "modelPanel" in str(name) and _app() is not None:
+        _app().viewport.setFocus()
+    return None
+
+
+def displayPref(*a, **kw):
+    """displayPref: queries answer Maya's defaults; edits that toolanim has no use for are accepted."""
+    if _q(kw):
+        if _has(kw, "displayAffected", "da"):
+            return False
+        if _has(kw, "wireframeOnShadedActive", "wsa"):
+            return "full"
+        if _has(kw, "materialLoadingMode", "mld"):
+            return "immediate"
+        return 0
+    return None
+
+
+def commandEcho(*a, **kw):
+    """commandEcho -state on / off: the Script Editor's Echo All Commands."""
+    from ..ui import script_editor as se
+    if _q(kw):
+        return bool(se.ECHO[0])
+    if _has(kw, "state", "st"):
+        se.ECHO[0] = bool(_flag(kw, "state", "st"))
+        ed = getattr(_app(), "script_editor", None)
+        if ed is not None:
+            ed.set_echo(se.ECHO[0])
+    return None
+
+
+def cycleCheck(*a, **kw):
+    """Maya's cycle warning: toolanim solves rig cycles itself; queries answer off."""
+    return False if _q(kw) else None
+
+
+def ogs(*a, **kw):
+    """ogs -reset / -pause: the viewport redraws (toolanim has no VP2 cache to reset)."""
+    a_ = _app()
+    if a_ is not None:
+        if _has(kw, "pause", "p"):
+            a_._ogs_paused = not getattr(a_, "_ogs_paused", False)
+            a_.viewport.setUpdatesEnabled(not a_._ogs_paused)
+        a_.viewport.update()
+    return None
+
+
+def lockNode(*args, **kw):
+    """lockNode: nodes of referenced rigs are locked in toolanim; queries answer that, edits are accepted."""
+    if _q(kw):
+        return [bool(B.find_node(str(x))) for x in _list(args)] if args else [False]
+    return None
+
+
+def headsUpDisplay(*args, **kw):
+    """headsUpDisplay: -exists / -query answer that toolanim's HUD has no user sections; making one is noted in the
+    compatibility report (nothing is drawn)."""
+    if _has(kw, "exists", "ex"):
+        return False
+    if _q(kw):
+        return [] if _has(kw, "listHeadsUpDisplays", "lh") else None
+    if _has(kw, "remove", "rem", "removePosition", "rp", "nextFreeBlock", "nfb"):
+        return 0
+    note_unsupported("headsUpDisplay (drawn)")
+    return None
+
+
+def shelfButton(*args, **kw):
+    """shelfButton -label -command -annotation [-parent shelf]: a button on toolanim's shelf (that tab)."""
+    a = _app()
+    if a is None or _q(kw) or _has(kw, "edit", "e"):
+        return None
+    from ..ui.mayalayout import add_shelf_button
+    par = str(_flag(kw, "parent", "p", default="Custom")).split("|")[-1]
+    label = str(_flag(kw, "label", "l", default=_flag(kw, "imageOverlayLabel", "iol", default="button")))
+    cmd = _flag(kw, "command", "c")
+    if isinstance(cmd, str) and str(_flag(kw, "sourceType", "stp", default="mel")).lower() == "mel" \
+            and not cmd.lstrip().startswith(("import ", "from ", "cmds.", "ta.")):
+        cmd = "import maya.mel\nmaya.mel.eval(%r)" % cmd        # Maya: shelf commands are MEL unless -stp python
+    add_shelf_button(a, par, label, cmd if callable(cmd) else str(cmd or ""), str(_flag(kw, "annotation", "ann", default=label)))
+    return label
 
 
 def referenceQuery(node, **kw):
@@ -1592,6 +1868,11 @@ def menu(*args, **kw):
 def menuItem(*args, **kw):
     from . import ui
     return ui.menu_item(*args, **kw)
+
+
+def popupMenu(*args, **kw):
+    from . import ui
+    return ui.popup_menu(*args, **kw)
 
 
 # ---------------------------------------------------------------------- more commands animation scripts use

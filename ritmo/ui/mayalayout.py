@@ -213,6 +213,10 @@ def build_top(app):
         b.setChecked(key == "object")
         b.setEnabled(key != "hierarchy")
         app.selmode_buttons[key] = b
+        if key == "object":                         # Echo All Commands: Maya's own command
+            b._echo = lambda on: "cmds.selectMode(object=True)"
+        elif key == "component":
+            b._echo = lambda on: "cmds.selectMode(component=True)"
         st.addWidget(b)
     app.selmode_buttons["object"].toggled.connect(lambda on: on and app.model_mode != "object" and app.set_model_mode("object"))
     app.selmode_buttons["component"].toggled.connect(lambda on: on and app.model_mode == "object" and app.set_model_mode("vertex"))
@@ -249,11 +253,14 @@ def build_top(app):
         else:
             b.setChecked(bool(app.viewport.sel_mask[key]))
             b.toggled.connect(lambda on, k=key: app.viewport.set_select_mask(k, on))
+            b._echo = lambda on, k=key: "cmds.selectType(%s=%s)" % (      # Echo All Commands, as Maya writes it
+                {"geometry": "polymesh", "curves": "nurbsCurve", "joints": "joint"}[k], bool(on))
             app.mask_buttons[key] = b
         st.addWidget(b)
     _sep(st)
     app.geo_anim_btn = _sicon("geo_anim", "Animate on Geometry (Ctrl+G): drag the character's skin instead of its controls",
                               lambda on: app.set_geo_anim(on), checkable=True)
+    app.geo_anim_btn._echo = lambda on: "app.set_geo_anim(%s)" % bool(on)
     st.addWidget(app.geo_anim_btn)
     _sep(st)
     spacer = QtWidgets.QWidget(); spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
@@ -315,8 +322,8 @@ def build_top(app):
     def dock_toggle(title):
         return lambda: app.toggle_dock(title)
 
-    # AnimKey (github.com/gnzlf/animkey): its own panel (a dock under the shelf) that can be torn off and docked
-    # anywhere, like a Maya workspaceControl. The shelf keeps user / Prism tabs and hides while it has none.
+    # AnimKey (github.com/gnzlf/animkey): its own bar above the time slider (made in build_bottom's order below),
+    # movable and tearable. The shelf keeps user / Prism tabs and hides while it has none.
     app.ghost_act = app.vpanel.acts["ghosts"]
     from . import animkey_host
     animkey_host.build_dock(app)
@@ -509,8 +516,6 @@ def dock_setup(app):
     for d in app.findChildren(QtWidgets.QDockWidget):
         f = QtWidgets.QDockWidget.DockWidgetMovable | QtWidgets.QDockWidget.DockWidgetFloatable | \
             QtWidgets.QDockWidget.DockWidgetClosable
-        if d.objectName() == "AnimKey":          # a bar: its grip on the side, like a Maya toolbar
-            f |= QtWidgets.QDockWidget.DockWidgetVerticalTitleBar
         d.setFeatures(f)
         d.setAllowedAreas(QtCore.Qt.AllDockWidgetAreas)
 
@@ -523,7 +528,7 @@ def windows_menu(app, menu):
     """Windows > UI Elements (Maya: the bars and the side panels) and Windows > Workspaces (layout)."""
     bars = getattr(app, "ui_elements_menu", None) or menu.addMenu("UI Elements")
     for tb in app.findChildren(QtWidgets.QToolBar):
-        if tb.objectName() in ("Status Line", "Shelf", "Time Slider", "Range Slider", "Command Line"):
+        if tb.objectName() in ("Status Line", "Shelf", "AnimKey", "Time Slider", "Range Slider", "Command Line"):
             bars.addAction(tb.toggleViewAction())
     bars.addSeparator()
     ds = docks(app)

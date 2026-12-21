@@ -255,6 +255,28 @@ class OrthoCamera(Camera):
         return 37.8
 
 
+def _is_backslash(e):
+    """The \\ key whatever the keyboard layout (on some it comes with AltGr, as text rather than its key code)."""
+    return e.key() == QtCore.Qt.Key_Backslash or e.text() == "\\"
+
+
+_MODS = QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier | QtCore.Qt.MetaModifier
+
+
+def _pz_key(app, e, release=False):
+    """Is this the 2D Pan/Zoom tool key (Display > 2D Pan/Zoom, rebindable in the Hotkey Editor; Maya: \\)?"""
+    a = getattr(app, "pz_tool_act", None)
+    seq = a.shortcut() if a is not None else QtGui.QKeySequence("\\")
+    if seq.isEmpty():
+        return False
+    kc = seq[0]
+    if seq.toString() == "\\" and _is_backslash(e):
+        return True
+    if e.key() != kc.key():
+        return False
+    return release or (e.modifiers() & _MODS) == (kc.keyboardModifiers() & _MODS)
+
+
 class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, MotionTrailMixin, SculptMixin, CrowdEditMixin,
                QOpenGLWidget):
     selectionChanged = QtCore.Signal()
@@ -2745,6 +2767,13 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                 pass
         self.update()
 
+    def toggle_pan_zoom(self):
+        """Maya: Toggle 2D Pan/Zoom of this panel's camera."""
+        self.set_camera_display("pan_zoom_ui", not self.pan_zoom_ui)
+        self._status("2D Pan/Zoom %s" % ("on" if self.pan_zoom_ui else "off"))
+        if hasattr(self.app, "_cam_changed"):
+            self.app._cam_changed()
+
     @property
     def pan_zoom_ui(self):
         try:
@@ -2757,6 +2786,10 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
 
     # ------------------------------------------------------------------ input
     def event(self, e):
+        # the 2D Pan/Zoom key is held in the viewport (its menu action only runs from elsewhere)
+        if e.type() == QtCore.QEvent.ShortcutOverride and _pz_key(self.app, e):
+            e.accept()
+            return True
         # the grease pencil's keys (Tab, E, G / R / S in Edit...) win over the window's shortcuts while it is on
         if e.type() == QtCore.QEvent.ShortcutOverride and self.tool == "pencil":
             from . import grease
@@ -2784,8 +2817,10 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             from . import curvetool
             if curvetool.key(self, e):
                 return
-        if e.key() == QtCore.Qt.Key_Backslash and not e.isAutoRepeat():
-            self._bslash = True
+        if _pz_key(self.app, e):
+            if not e.isAutoRepeat():
+                self._bslash = True
+                self._bslash_used = False
             return
         if e.key() == QtCore.Qt.Key_K and not e.isAutoRepeat() and not e.modifiers():
             self._kscrub = {"x": None, "moved": False, "f0": self.app.scene.frame}
@@ -2816,8 +2851,10 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             st.showMessage(msg, 3000) if msg else st.clearMessage()
 
     def _panzoom_press(self, e):
+        """\\ + middle drag: 2D pan; \\ + right (or left) drag: 2D zoom (Maya)."""
         if not self._bslash:
             return False
+        self._bslash_used = True
         ov = self.cam.overrides()
         ov["panZoomEnabled"] = 1
         p = self.cam.params()
@@ -2844,8 +2881,11 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             from . import curvetool
             if curvetool.key_release(self, e):
                 return
-        if e.key() == QtCore.Qt.Key_Backslash and not e.isAutoRepeat():
-            self._bslash = False
+        if getattr(self, "_bslash", False) and _pz_key(self.app, e, release=True):
+            if not e.isAutoRepeat():
+                self._bslash = False
+                if not getattr(self, "_bslash_used", False):     # Maya: the key alone turns 2D Pan/Zoom on / off
+                    self.toggle_pan_zoom()
             return
         if e.key() == QtCore.Qt.Key_K and not e.isAutoRepeat() and self._kscrub is not None:
             if not self._kscrub["moved"]:

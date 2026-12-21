@@ -243,7 +243,7 @@
   "name": "set_frame",
   "category": "Time",
   "signature": "ta.set_frame(frame)",
-  "doc": "Go to a frame (like clicking the time slider)."
+  "doc": "Go to a frame (like clicking the time slider). 12.5 goes between frames."
  },
  {
   "name": "set_playback_range",
@@ -504,6 +504,18 @@
   "doc": "The skinCluster of a rig mesh: {\"skinCluster\", \"influences\": [...], \"vertices\": n, \"painted\": vertices edited}."
  },
  {
+  "name": "create_camera",
+  "category": "Tools",
+  "signature": "ta.create_camera(type='camera', position=None, rotation=None, name=None, aim=None, **attrs)",
+  "doc": "Maya Create > Cameras: \"camera\", \"aim\" (camera and aim) or \"up\" (camera, aim and up). attrs: any attribute of\nMaya's camera (focalLength=50, fStop=2.8...). Returns \"cameras:NAME\": move / key it with set_attr / set_key."
+ },
+ {
+  "name": "create_curve",
+  "category": "Tools",
+  "signature": "ta.create_curve(points, degree=3, ep=False)",
+  "doc": "Maya CV Curve Tool (points are the CVs) or EP Curve Tool (ep=True: the curve passes through them).\nReturns \"models:NAME\"."
+ },
+ {
   "name": "create_deformer",
   "category": "Tools",
   "signature": "ta.create_deformer(type, targets=None, name=None)",
@@ -516,6 +528,12 @@
   "doc": "Maya Create > Lights: \"ambient\", \"directional\", \"point\" or \"spot\" (shines down its -Z). Returns\n\"lights:NAME\": move / key it with set_attr / set_key (intensity, colorR/G/B, coneAngle, emitShadows...)."
  },
  {
+  "name": "create_nurbs",
+  "category": "Tools",
+  "signature": "ta.create_nurbs(kind='sphere', size=1.0, position=None, **params)",
+  "doc": "Maya Create > NURBS Primitives: \"sphere\", \"cylinder\", \"cone\", \"plane\", \"torus\", \"circle\" (Maya defaults\ntimes size; params: sections / spans / r / hr / w / lr / pu / pv). Returns \"models:NAME\"."
+ },
+ {
   "name": "create_polygon",
   "category": "Tools",
   "signature": "ta.create_polygon(kind='cube', size=1.0, position=None, **params)",
@@ -526,6 +544,12 @@
   "category": "Tools",
   "signature": "ta.deformers()",
   "doc": "Deformers made in toolanim: [{'name', 'type', 'targets'}]."
+ },
+ {
+  "name": "delete_camera",
+  "category": "Tools",
+  "signature": "ta.delete_camera(name)",
+  "doc": "Remove a camera made in toolanim."
  },
  {
   "name": "delete_deformer",
@@ -660,6 +684,24 @@
   "doc": "Frames with a grease pencil drawing (of one layer, by name, or of all)."
  },
  {
+  "name": "grease_interpolate",
+  "category": "Viewport and UI",
+  "signature": "ta.grease_interpolate(frame=None, easing='linear', all_layers=False)",
+  "doc": "Grease pencil Interpolate Sequence: in-betweens from the drawing held at `frame` (default: current) to the\nnext one, stroke by stroke. easing: linear, ease in, ease out, ease in out. Returns the frames made."
+ },
+ {
+  "name": "grease_mode",
+  "category": "Viewport and UI",
+  "signature": "ta.grease_mode(mode=None)",
+  "doc": "Grease pencil mode, like Blender: \"draw\", \"erase\", \"fill\" or \"edit\". Returns the mode."
+ },
+ {
+  "name": "grease_placement",
+  "category": "Viewport and UI",
+  "signature": "ta.grease_placement(placement=None, plane=None)",
+  "doc": "Where new grease pencil strokes go, like Blender: placement \"origin\", \"cursor\" (the orbit pivot), \"surface\"\n(on the meshes) or \"view\" (2D notes on the camera's film); plane \"view\", \"front\" (X-Y), \"side\" (Y-Z) or \"top\"\n(X-Z). Returns (placement, plane)."
+ },
+ {
   "name": "grease_tool",
   "category": "Viewport and UI",
   "signature": "ta.grease_tool(on=True)",
@@ -690,6 +732,12 @@
   "doc": "Render the viewport to images (and an MP4 when ffmpeg is installed). Returns (image folder, mp4 or None)."
  },
  {
+  "name": "press_button",
+  "category": "Viewport and UI",
+  "signature": "ta.press_button(label)",
+  "doc": "Press a button of the toolanim window by its tooltip or text (what Echo All Commands writes for buttons)."
+ },
+ {
   "name": "refresh",
   "category": "Viewport and UI",
   "signature": "ta.refresh()",
@@ -706,6 +754,12 @@
   "category": "Viewport and UI",
   "signature": "ta.resolution()",
   "doc": "(width, height) of the render resolution (the resolution gate)."
+ },
+ {
+  "name": "run_menu",
+  "category": "Viewport and UI",
+  "signature": "ta.run_menu(path)",
+  "doc": "Run a menu item by its path \"Menu/Item\" (what Script Editor > Echo All Commands writes for menus), e.g.\nta.run_menu(\"Display/Frame All\")."
  },
  {
   "name": "set_camera_attr",

@@ -703,6 +703,35 @@ def select_mask(curves=None, joints=None, geometry=None, sets=None):
     return a.set_select_mask(curves, joints, geometry, sets)
 
 
+@command("Viewport and UI")
+def run_menu(path):
+    """Run a menu item by its path "Menu/Item" (what Script Editor > Echo All Commands writes for menus), e.g.
+    ta.run_menu("Display/Frame All")."""
+    a = _app()
+    if a is None:
+        raise ToolanimError("run_menu needs the toolanim window")
+    from .ui.extras import all_actions
+    for m, act in all_actions(a):
+        if "%s/%s" % (m, act.text()) == path:
+            act.trigger()
+            return True
+    raise ToolanimError("no menu item %r" % path)
+
+
+@command("Viewport and UI")
+def press_button(label):
+    """Press a button of the toolanim window by its tooltip or text (what Echo All Commands writes for buttons)."""
+    a = _app()
+    if a is None:
+        raise ToolanimError("press_button needs the toolanim window")
+    from .ui.script_editor import find_button
+    b = find_button(a, label)
+    if b is None:
+        raise ToolanimError("no button %r" % label)
+    b.click()
+    return True
+
+
 @command("Selection")
 def select(names, add=False):
     """Select controls (a name or a list). add=True keeps the current selection."""
@@ -1802,7 +1831,7 @@ def reference_markdown():
     import inspect
     from . import __version__
     lines = ["# toolanim scripting API", "",
-             "Generated from `ritmo/api.py` (toolanim %s). Inside toolanim: *Windows > Script*, the *Command Line*, "
+             "Generated from `ritmo/api.py` (toolanim %s). Inside toolanim: *Windows > General Editors > Script Editor*, the *Command Line*, "
              "or any `.py` run from the script editor; `ta` and `toolanim` are already imported." % __version__, "",
              "```python", "import toolanim as ta", "ta.help()                 # every command by category",
              "ta.help(\"set_key\")        # one command", "```", ""]

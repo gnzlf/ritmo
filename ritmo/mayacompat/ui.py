@@ -476,6 +476,50 @@ def menu_item(*args, **kw):
     return name
 
 
+def popup_menu(*args, **kw):
+    """popupMenu [-parent control] [-button 1/2/3]: a context menu on a control; menuItem calls fill it."""
+    from PySide6 import QtCore, QtWidgets
+    name = args[0] if args else None
+    if _has(kw, "exists", "ex"):
+        return widget(name) is not None if name else False
+    if _has(kw, "query", "q") or _has(kw, "edit", "e"):
+        m = widget(name) if name else None
+        if m is not None and _has(kw, "deleteAllItems", "dai"):
+            m.clear()
+        return name
+    parent = _flag(kw, "parent", "p")
+    if parent:
+        pw = widget(str(parent).split("|")[-1])
+    else:
+        from . import uilayout as L
+        pw = widget(L._STACK[-1]) if L._STACK else None
+    name = name or "popupMenu%d" % (len(_UI) + 1)
+    m = QtWidgets.QMenu(pw)
+    m.setObjectName(name)
+    _UI[name] = ("menu", m)
+    _MENU_PARENT[0] = name
+    btn = int(_flag(kw, "button", "b", default=3) or 3)
+    pc = _flag(kw, "postMenuCommand", "pmc")
+    if pc:
+        m.aboutToShow.connect(lambda: _safe(_call, pc, (m, pw)))
+    if pw is not None:
+        if btn == 3:
+            pw.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            pw.customContextMenuRequested.connect(lambda pos: m.exec(pw.mapToGlobal(pos)))
+        else:
+            want = QtCore.Qt.LeftButton if btn == 1 else QtCore.Qt.MiddleButton
+
+            class _Click(QtCore.QObject):
+                def eventFilter(self, obj, e):
+                    if e.type() == QtCore.QEvent.MouseButtonPress and e.button() == want:
+                        m.exec(e.globalPosition().toPoint())
+                        return True
+                    return False
+            pw._popup_filter = _Click(pw)
+            pw.installEventFilter(pw._popup_filter)
+    return name
+
+
 def set_parent_menu(name):
     if name in ("..", None):
         _MENU_PARENT[0] = None

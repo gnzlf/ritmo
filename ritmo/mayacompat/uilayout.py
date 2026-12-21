@@ -57,7 +57,9 @@ def _parent_widget(kw):
 def _put(w, kw, name, kind):
     from PySide6 import QtWidgets
     par = _parent_widget(kw)
-    if par is not None:
+    if isinstance(par, QtWidgets.QTabWidget):          # tabLayout: each child layout is a tab
+        par.addTab(w, name)
+    elif par is not None:
         _lay(par).addWidget(w)
     h = _flag(kw, "height", "h")
     if h:
@@ -424,6 +426,129 @@ floatSliderGrp = _field("floatSliderGrp", slider=True, group=True)
 intSliderGrp = _field("intSliderGrp", as_int=True, slider=True, group=True)
 
 
+def tabLayout(*args, **kw):
+    """tabLayout: the layouts made in it are its tabs (-tabLabel ((child, label), ...), -selectTabIndex)."""
+    from PySide6 import QtWidgets
+    name = _new_name(args, "tabLayout")
+    w = U.widget(name)
+    if w is not None and (_has(kw, "edit", "e") or _has(kw, "query", "q")):
+        if _has(kw, "query", "q"):
+            if _has(kw, "selectTabIndex", "sti"):
+                return w.currentIndex() + 1
+            if _has(kw, "selectTab", "st"):
+                return w.currentWidget().objectName() if w.currentWidget() else None
+            if _has(kw, "childArray", "ca"):
+                return [w.widget(i).objectName() for i in range(w.count())]
+            if _has(kw, "numberOfChildren", "nch"):
+                return w.count()
+            return None
+        for child, label in (_flag(kw, "tabLabel", "tl") or ()):
+            for i in range(w.count()):
+                if w.widget(i).objectName() == str(child).split("|")[-1]:
+                    w.setTabText(i, str(label))
+        if _has(kw, "selectTabIndex", "sti"):
+            w.setCurrentIndex(int(_flag(kw, "selectTabIndex", "sti")) - 1)
+        if _has(kw, "selectTab", "st"):
+            for i in range(w.count()):
+                if w.widget(i).objectName() == str(_flag(kw, "selectTab", "st")).split("|")[-1]:
+                    w.setCurrentIndex(i)
+        return name
+    return _layout("tabLayout", args, kw, QtWidgets.QTabWidget)
+
+
+def _icon_button(kind, args, kw):
+    from PySide6 import QtCore, QtGui, QtWidgets
+
+    def make(_n):
+        b = QtWidgets.QToolButton()
+        lab = _flag(kw, "label", "l")
+        img = _flag(kw, "image", "i", "image1", "i1")
+        if img:
+            b.setIcon(QtGui.QIcon(str(img)))
+        if lab:
+            b.setText(str(lab))
+        st = str(_flag(kw, "style", "st", default="iconOnly" if img else "textOnly"))
+        b.setToolButtonStyle({"iconOnly": QtCore.Qt.ToolButtonIconOnly, "textOnly": QtCore.Qt.ToolButtonTextOnly,
+                              "iconAndTextHorizontal": QtCore.Qt.ToolButtonTextBesideIcon,
+                              "iconAndTextVertical": QtCore.Qt.ToolButtonTextUnderIcon}.get(st, QtCore.Qt.ToolButtonTextBesideIcon))
+        b._cmd = _cmd(kw, "command", "c")
+        b._dcc = _cmd(kw, "doubleClickCommand", "dcc")
+        b.clicked.connect(lambda _c=False: _safe(_call, b._cmd, ()) if b._cmd else None)
+        return b
+
+    def set_(b):
+        c = _cmd(kw, "command", "c")
+        if c is not None:
+            b._cmd = c
+        if "label" in kw or "l" in kw:
+            b.setText(str(_flag(kw, "label", "l")))
+        img = _flag(kw, "image", "i", "image1", "i1")
+        if img:
+            from PySide6 import QtGui
+            b.setIcon(QtGui.QIcon(str(img)))
+    return _simple(kind, args, kw, make, get=lambda b: b.text(), set_=set_)
+
+
+def iconTextButton(*args, **kw):
+    return _icon_button("iconTextButton", args, kw)
+
+
+def symbolButton(*args, **kw):
+    return _icon_button("symbolButton", args, kw)
+
+
+_RADIO = [None]
+
+
+def radioCollection(*args, **kw):
+    """radioCollection: the radioButtons made after it are exclusive (-query -select gives the chosen one)."""
+    from PySide6 import QtWidgets
+    name = _new_name(args, "radioCollection")
+    g = U._UI.get(name, (None, None))[1]
+    if _has(kw, "query", "q"):
+        if g is None:
+            return None
+        b = g.checkedButton()
+        return b.objectName() if b is not None else "NONE"
+    if _has(kw, "edit", "e"):
+        sel = _flag(kw, "select", "sl")
+        if g is not None and sel:
+            for b in g.buttons():
+                if b.objectName() == str(sel).split("|")[-1]:
+                    b.setChecked(True)
+        return name
+    g = QtWidgets.QButtonGroup(U.widget(_STACK[-1]) if _STACK else None)
+    g.setExclusive(True)
+    U.register(name, g, "radioCollection")
+    _RADIO[0] = g
+    return name
+
+
+def radioButton(*args, **kw):
+    from PySide6 import QtWidgets
+
+    def make(_n):
+        b = QtWidgets.QRadioButton(str(_flag(kw, "label", "l", default=_n)))
+        col = _flag(kw, "collection", "cl")
+        g = U._UI.get(str(col).split("|")[-1], (None, None))[1] if col else _RADIO[0]
+        if g is not None:
+            g.addButton(b)
+        b.setChecked(bool(_flag(kw, "select", "sl", default=False)))
+        cc = _cmd(kw, "changeCommand", "cc"); on = _cmd(kw, "onCommand", "onc"); off = _cmd(kw, "offCommand", "ofc")
+
+        def ch(v):
+            for c in (cc, on if v else off):
+                if c:
+                    _safe(_call, c, (bool(v),))
+        b.toggled.connect(ch)
+        return b
+
+    def set_(b):
+        if _has(kw, "select", "sl"):
+            b.setChecked(True)
+    return _simple("radioButton", args, kw, make, get=lambda b: b.isChecked(), set_=set_)
+
+
 def iconTextCheckBox(*args, **kw):
     """A checkable button with a label / icon (-value, -onCommand, -offCommand, -changeCommand)."""
     from PySide6 import QtWidgets
@@ -537,4 +662,5 @@ def control(name=None, **kw):
 def names():
     return ["columnLayout", "rowLayout", "rowColumnLayout", "flowLayout", "formLayout", "paneLayout", "scrollLayout",
             "frameLayout", "text", "separator", "button", "checkBox", "optionMenu", "intField", "floatField", "textField",
-            "floatFieldGrp", "intFieldGrp", "textFieldGrp", "floatSlider", "intSlider", "floatSliderGrp", "intSliderGrp", "textScrollList", "iconTextCheckBox", "control"]
+            "floatFieldGrp", "intFieldGrp", "textFieldGrp", "floatSlider", "intSlider", "floatSliderGrp", "intSliderGrp", "textScrollList", "iconTextCheckBox", "iconTextButton", "symbolButton", "tabLayout",
+            "radioCollection", "radioButton", "control"]

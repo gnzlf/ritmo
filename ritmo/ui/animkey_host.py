@@ -1,6 +1,6 @@
-"""AnimKey (github.com/gnzlf/animkey) in toolanim: its own panel, docked under the shelf by default. Like a Maya
-workspaceControl it can be torn off into a floating window (right click > Tear Off, or drag its grip) and docked on
-any side of the window; toolanim remembers where it was left.
+"""AnimKey (github.com/gnzlf/animkey) in toolanim: its own bar, a full-width row above the time slider by default. It
+can be torn off into its own window (right click > Tear Off, or drag its handle out) and moved to the top;
+toolanim remembers where it was left.
 
 AnimKey is the Maya animation toolbar; toolanim runs it on its maya.cmds compatibility layer, loaded from where it
 is installed for Maya (Documents/maya/AnimKey), so Maya and toolanim share one install and one set of settings.
@@ -77,72 +77,142 @@ def build_tab(app):
 
 
 def build_dock(app):
-    """The AnimKey panel: a dock under the shelf that tears off into its own window and docks on any side."""
+    """The AnimKey bar: a toolbar row above the time slider (full width, like Maya's), movable to the top, or torn
+    off into its own window (right click > Tear Off, or drag its handle out)."""
     page = build_tab(app)
-    d = QtWidgets.QDockWidget("AnimKey", app)
-    d.setObjectName("AnimKey")
-    d.setWidget(page)
-    d.setFeatures(QtWidgets.QDockWidget.DockWidgetMovable | QtWidgets.QDockWidget.DockWidgetFloatable |
-                  QtWidgets.QDockWidget.DockWidgetClosable | QtWidgets.QDockWidget.DockWidgetVerticalTitleBar)
-    d.setAllowedAreas(QtCore.Qt.AllDockWidgetAreas)
-    app.addDockWidget(QtCore.Qt.TopDockWidgetArea, d)
-    d.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
-    d.customContextMenuRequested.connect(lambda pos: _dock_menu(app, d, d.mapToGlobal(pos)))
-    d.topLevelChanged.connect(lambda floating: _fit(app))
-    app._animkey_dock = d
-    return d
+    tb = QtWidgets.QToolBar("AnimKey", app)
+    tb.setObjectName("AnimKey")
+    tb.setMovable(True)
+    tb.setFloatable(True)
+    tb.setAllowedAreas(QtCore.Qt.TopToolBarArea | QtCore.Qt.BottomToolBarArea)
+    holder = QtWidgets.QWidget()
+    hl = QtWidgets.QHBoxLayout(holder); hl.setContentsMargins(0, 0, 0, 0); hl.setSpacing(0)
+    hl.addWidget(page)
+    holder.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+    tb.addWidget(holder)
+    tb.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+    tb.customContextMenuRequested.connect(lambda pos: _menu(app, tb.mapToGlobal(pos)))
+    page.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+    page.customContextMenuRequested.connect(lambda pos: _menu(app, page.mapToGlobal(pos)))
+    app._animkey_bar, app._animkey_page, app._animkey_holder = tb, page, holder
+    app._animkey_window = None
+    place_default(app)
+    return tb
 
 
-def _dock_menu(app, d, gpos):
-    m = QtWidgets.QMenu(d)
-    if d.isFloating():
-        m.addAction("Dock", lambda: dock_back(app))
+_PLACED_KEY = "animkey/placed"
+_PLACED = "aboveTimeSlider"
+
+
+def _bring_back(app):
+    """The AnimKey page back in its bar (from the torn-off window)."""
+    win = getattr(app, "_animkey_window", None)
+    page, holder = app._animkey_page, app._animkey_holder
+    if page.parentWidget() is not holder:
+        holder.layout().addWidget(page)
+        page.show()
+    if win is not None:
+        win._closing = True
+        win.close()
+        app._animkey_window = None
+
+
+def _put(app, area, new_row=True):
+    tb = app._animkey_bar
+    _bring_back(app)
+    app.removeToolBar(tb)
+    if new_row:
+        app.addToolBarBreak(area)
+    app.addToolBar(area, tb)
+    tb.show()
+    _fit(app)
+
+
+def place_default(app):
+    """AnimKey's default place: its own row right above the time slider (Qt stacks a later bottom row on top)."""
+    if getattr(app, "_animkey_bar", None) is not None:
+        _put(app, QtCore.Qt.BottomToolBarArea)
+
+
+def migrate_layout(app):
+    """Layouts saved before AnimKey sat above the time slider: move it there once (the user can move it after)."""
+    st = QtCore.QSettings("toolanim", "toolanim")
+    if st.value(_PLACED_KEY) != _PLACED:
+        place_default(app)
+        st.setValue(_PLACED_KEY, _PLACED)
+
+
+def is_torn_off(app):
+    w = getattr(app, "_animkey_window", None)
+    return w is not None and w.isVisible()
+
+
+def _menu(app, gpos):
+    m = QtWidgets.QMenu(app)
+    if is_torn_off(app):
+        m.addAction("Dock Above Time Slider", lambda: place_default(app))
     else:
         m.addAction("Tear Off", lambda: tear_off(app))
-    for name, area in (("Dock Top", QtCore.Qt.TopDockWidgetArea), ("Dock Bottom", QtCore.Qt.BottomDockWidgetArea),
-                       ("Dock Left", QtCore.Qt.LeftDockWidgetArea), ("Dock Right", QtCore.Qt.RightDockWidgetArea)):
-        m.addAction(name, lambda a=area: dock_back(app, a))
-    m.addSeparator()
-    m.addAction("Close", d.close)
+        m.addAction("Dock Above Time Slider", lambda: place_default(app))
+    m.addAction("Dock Top", lambda: dock_back(app, QtCore.Qt.TopToolBarArea))
     m.exec(gpos)
+
+
+class _TornWindow(QtWidgets.QWidget):
+    """AnimKey in its own window; closing it puts AnimKey back in its bar."""
+
+    def __init__(self, app):
+        super().__init__(app, QtCore.Qt.Tool)
+        self.app, self._closing = app, False
+        self.setWindowTitle("AnimKey")
+        lay = QtWidgets.QHBoxLayout(self); lay.setContentsMargins(2, 2, 2, 2)
+        self.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(lambda pos: _menu(app, self.mapToGlobal(pos)))
+
+    def closeEvent(self, e):
+        if not self._closing:
+            self._closing = True
+            QtCore.QTimer.singleShot(0, lambda: place_default(self.app))
+        super().closeEvent(e)
 
 
 def tear_off(app):
     """Maya's Tear Off: AnimKey in its own window, near the mouse."""
-    d = getattr(app, "_animkey_dock", None)
-    if d is None:
+    tb = getattr(app, "_animkey_bar", None)
+    if tb is None:
         return
-    d.show()
-    d.setFloating(True)
-    hint = d.widget().sizeHint()
-    d.resize(max(hint.width(), 600), max(hint.height(), 40) + 8)
+    if is_torn_off(app):
+        app._animkey_window.raise_()
+        return
+    win = app._animkey_window = _TornWindow(app)
+    page = app._animkey_page
+    win.layout().addWidget(page)
+    page.show()
+    tb.hide()
+    hint = page.sizeHint()
+    win.resize(max(hint.width(), 600), max(hint.height(), 40) + 6)
     p = QtGui.QCursor.pos()
-    d.move(p.x() - 40, p.y() + 10)
-    d.raise_()
+    win.move(p.x() - 40, p.y() + 10)
+    win.show(); win.raise_()
 
 
-def dock_back(app, area=QtCore.Qt.TopDockWidgetArea):
-    d = getattr(app, "_animkey_dock", None)
-    if d is None:
+def dock_back(app, area=None):
+    if getattr(app, "_animkey_bar", None) is None:
         return
-    d.setFloating(False)
-    app.addDockWidget(area, d)
-    d.show()
-    _fit(app)
+    if area is None or area == QtCore.Qt.BottomToolBarArea:
+        return place_default(app)
+    _put(app, area)
 
 
 def _fit(app, h=None):
-    d = getattr(app, "_animkey_dock", None)
-    if d is None:
+    page = getattr(app, "_animkey_page", None)
+    if page is None:
         return
     from ..mayacompat import ui as mui
     v = mui.widget(WORKSPACE)
     if h is None:
         h = (v.height() or v.sizeHint().height()) if v is not None else 30
-    if not d.isFloating() and app.dockWidgetArea(d) in (QtCore.Qt.TopDockWidgetArea, QtCore.Qt.BottomDockWidgetArea):
-        d.widget().setMinimumHeight(int(h))
-    else:
-        d.widget().setMinimumHeight(0)
+    page.setMinimumHeight(int(h))
 
 
 def _maya_dir():
@@ -164,6 +234,7 @@ def load_into_shelf(app, quiet=False):
     try:
         import AnimKey
         AnimKey.show()
+        _hotkey_priority(app)
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -174,11 +245,60 @@ def load_into_shelf(app, quiet=False):
             if w is not None:
                 w.hide()
         _fit(app)
-        d = getattr(app, "_animkey_dock", None)
-        if d is not None:
-            d.show()
-            d.raise_()
+        if is_torn_off(app):
+            app._animkey_window.raise_()
+        elif getattr(app, "_animkey_bar", None) is not None:
+            app._animkey_bar.show()
     return True
+
+
+class _HotkeyPriority(QtCore.QObject):
+    """AnimKey's hotkeys win over toolanim's, as they win over Maya's. AnimKey listens on the main window for key
+    presses that nothing used; in toolanim a QAction shortcut takes the key before (Qt: ShortcutOverride) and the
+    viewport uses many keys itself. So the keys AnimKey has a hotkey for are claimed here first and handed to its
+    filter. Text fields keep their keys."""
+
+    TEXT = (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit, QtWidgets.QAbstractSpinBox)
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+
+    def _animkey(self, e):
+        hk = sys.modules.get("AnimKey.mods.hotkeysMod")
+        f = getattr(hk, "_event_filter", None) if hk is not None else None
+        if f is None or not getattr(f, "enabled", True) or not getattr(f, "shortcuts", None):
+            return None
+        fw = QtWidgets.QApplication.focusWidget()
+        if fw is not None and (isinstance(fw, self.TEXT) or fw.window() is not self.app and
+                               not isinstance(fw.window(), QtWidgets.QDockWidget) and fw.window().isModal()):
+            return None
+        try:
+            key = f._key_event_to_string(e)
+        except Exception:
+            return None
+        return f if key and key in f.shortcuts else None
+
+    def eventFilter(self, obj, e):
+        t = e.type()
+        if t == QtCore.QEvent.ShortcutOverride:
+            if not e.isAutoRepeat() and self._animkey(e) is not None:
+                e.accept()                       # the key goes on as a key press: no toolanim shortcut fires
+                return True
+            return False
+        if t == QtCore.QEvent.KeyPress and isinstance(obj, QtGui.QWindow):
+            f = self._animkey(e)
+            if f is not None:
+                if e.isAutoRepeat():
+                    return True
+                return bool(f.eventFilter(self.app, e))
+        return False
+
+
+def _hotkey_priority(app):
+    if getattr(app, "_animkey_keys", None) is None:
+        app._animkey_keys = _HotkeyPriority(app)
+        QtWidgets.QApplication.instance().installEventFilter(app._animkey_keys)
 
 
 def reload_toolbar(app):

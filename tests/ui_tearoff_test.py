@@ -1,4 +1,5 @@
-"""python tests/ui_tearoff_test.py rig.rrig.json : Panels > Tear Off Copy (a viewport copy in its own window, same
+"""python tests/ui_tearoff_test.py rig.rrig.json : 2D Pan/Zoom keys (\\ alone toggles it, \\ + middle drag pans,
+\\ + right drag zooms, as in Maya), Panels > Tear Off Copy (a viewport copy in its own window, same
 camera, follows the scene, freed on close) and the Attribute Editor surviving fast select / tab / deselect clicks
 (it used to rebuild inside itself and crash)."""
 import os, sys
@@ -51,6 +52,51 @@ def body():
             ae.tabs.setCurrentIndex(1 + i % 3); pe()
         w.set_selection([]); pe()
     check("Attribute Editor: select / tab / deselect", not ae._updating and ae.tabs.count() == 0)
+
+    # 2D Pan/Zoom keys
+    from PySide6 import QtTest
+    vp = w.viewport
+    w.activateWindow(); vp.setFocus(); pe()
+    on0 = vp.pan_zoom_ui
+    QtTest.QTest.keyClick(vp, QtCore.Qt.Key_Backslash); pe()
+    check("\\ alone toggles 2D Pan/Zoom", vp.pan_zoom_ui != on0)
+    QtTest.QTest.keyClick(vp, QtCore.Qt.Key_Backslash); pe()
+    check("and back", vp.pan_zoom_ui == on0)
+    z0 = vp.cam.params()["zoom"]
+    QtTest.QTest.keyPress(vp, QtCore.Qt.Key_Backslash); pe()
+    c = vp.rect().center()
+    QtTest.QTest.mousePress(vp, QtCore.Qt.RightButton, QtCore.Qt.NoModifier, c)
+    ev = QtGui.QMouseEvent(QtCore.QEvent.MouseMove, QtCore.QPointF(c.x() + 80, c.y()), QtCore.QPointF(vp.mapToGlobal(c)),
+                           QtCore.Qt.NoButton, QtCore.Qt.RightButton, QtCore.Qt.NoModifier)
+    app.sendEvent(vp, ev); pe()
+    QtTest.QTest.mouseRelease(vp, QtCore.Qt.RightButton, QtCore.Qt.NoModifier, QtCore.QPoint(c.x() + 80, c.y()))
+    QtTest.QTest.keyRelease(vp, QtCore.Qt.Key_Backslash); pe()
+    check("\\ + right drag zooms (and leaves it on)", abs(vp.cam.params()["zoom"] - z0) > 1e-3 and vp.pan_zoom_ui,
+          "%.3f -> %.3f" % (z0, vp.cam.params()["zoom"]))
+    vp.set_camera_display("pan_zoom_ui", False)
+
+    # both 2D Pan/Zoom hotkeys are in the Hotkey Editor and can be rebound (Maya user: the A key)
+    from ritmo.ui import extras
+    found = [a.text() for _m, a in extras.all_actions(w) if "2d" in a.text().lower() and "pan" in a.text().lower()]
+    check("Hotkey Editor lists the two 2D Pan/Zoom hotkeys", len(found) == 2, str(found))
+    mgr = extras.ShortcutsManager(w)
+    for q in ("panzoom", "2d"):
+        mgr.filter.setText(q)
+        check("Hotkey Editor filter '%s' finds them" % q, sum("2D Pan/Zoom" in a.text() for _m, a in mgr.rows) == 2)
+    mgr.close()
+    w.pz_tool_act.setShortcut(QtGui.QKeySequence("A"))
+    for _m, a in extras.all_actions(w):
+        if a is not w.pz_tool_act and a.shortcut() == QtGui.QKeySequence("A"):
+            a.setShortcut(QtGui.QKeySequence())          # what the editor does on a clash
+    w.activateWindow(); vp.setFocus(); pe()
+    on0 = vp.pan_zoom_ui
+    QtTest.QTest.keyClick(vp, QtCore.Qt.Key_A); pe()
+    check("rebound to A: A alone toggles it", vp.pan_zoom_ui != on0)
+    QtTest.QTest.keyClick(vp, QtCore.Qt.Key_Backslash); pe()
+    check("and \\ is free again", vp.pan_zoom_ui != on0)
+    vp.set_camera_display("pan_zoom_ui", False)
+    extras.apply_saved_shortcuts(w)
+    w.pz_tool_act.setShortcut(QtGui.QKeySequence("\\"))
 
     # Tear Off Copy
     src = w.viewport

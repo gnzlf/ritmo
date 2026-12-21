@@ -442,7 +442,28 @@ class RigInstance:
         return off
 
     def channel_value(self, cid, frame, raw=False):
-        return self.base_value(cid, frame, raw) + self.layer_offset(cid, frame, raw=raw)
+        v = self.base_value(cid, frame, raw) + self.layer_offset(cid, frame, raw=raw)
+        if raw:
+            return v
+        ch = self.rig.channels.get(cid)
+        if ch is not None:                   # Maya: an attribute's min / max and the transform limits hold
+            if ch.minv is not None and v < ch.minv:
+                return ch.minv
+            if ch.maxv is not None and v > ch.maxv:
+                return ch.maxv
+        return v
+
+    def _limit_arrays(self):
+        """(slots, min, max) of the channels with limits (attribute min / max, transform limits), once per rig."""
+        b = getattr(self, "_limit_memo", None)
+        if b is None or b[0] is not self.rig:
+            ch = self.rig.channels
+            cids = [c for c, x in ch.items() if (x.minv is not None or x.maxv is not None)
+                    and getattr(x, "slot", None) is not None]
+            b = self._limit_memo = (self.rig, np.fromiter((ch[c].slot for c in cids), np.int64, len(cids)),
+                                    np.array([-np.inf if ch[c].minv is None else ch[c].minv for c in cids], float),
+                                    np.array([np.inf if ch[c].maxv is None else ch[c].maxv for c in cids], float))
+        return b[1], b[2], b[3]
 
     def to_layer_value(self, cid, frame, value, li=None):
         """Absolute channel value -> key value on layer li (offset for additive layers)."""
@@ -518,6 +539,10 @@ class RigInstance:
             rig.prog.V[memo[1]] = memo[2]
             if pending:
                 rig.apply_values(pending)
+            ls, lo, hi = self._limit_arrays()
+            if len(ls):                      # curves past a limit (keys, tweens, layers) stop at it, as in Maya
+                V = rig.prog.V
+                V[ls] = np.clip(V[ls], lo, hi)
             if self.driven:
                 self._apply_driven(self.wt(frame))
             if self.root_parent:

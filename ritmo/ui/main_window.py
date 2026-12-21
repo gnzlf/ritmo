@@ -162,6 +162,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scene.snapshot_hooks.append(self.viewport.prepare_snapshot)   # GPU-ready frames while caching
         self._default_shortcuts = {"%s/%s" % (m, a.text()): a.shortcut().toString() for m, a in extras.all_actions(self)}
         extras.apply_saved_shortcuts(self)
+        from . import script_editor
+        script_editor.install(self)          # Script Editor history from the start, Echo All Commands hooks
         # autosave (Rumba-like: General -> Autosave). RITMO_AUTOSAVE=seconds, 0 disables.
         self._autosave_slot = 0
         self._autosave_mark = None
@@ -182,6 +184,8 @@ class MainWindow(QtWidgets.QMainWindow):
         prefs.changed.connect(lambda k: self._set_autosave() if k == "files/autosave" else self.viewport.update())
         mayalayout.restore(self)            # the layout the user left (panels moved, tabbed, floated)
         mayalayout.sync_shelf(self)
+        if os.environ.get("RITMO_DEFAULT_LAYOUT") != "1":
+            animkey_host.migrate_layout(self)
         from .. import api
         api.attach(app=self)                # scripting API: `import toolanim as ta`
         sys.modules.setdefault("toolanim", api)
@@ -404,6 +408,12 @@ class MainWindow(QtWidgets.QMainWindow):
         act(v, "Use Default Lighting", lambda: self.set_use_all_lights(False))
         act(v, "Lighting on / off", lambda: self.vpanel.acts["lit"].toggle())
         act(v, "Cycle Background (Maya Alt+B)", lambda: self.viewport.cycle_background(), "Alt+B", vp_ctx)
+        # Maya's two 2D Pan/Zoom hotkeys: the tool key (held: middle drag pans, right drag zooms; tapped: on / off)
+        # and the on / off toggle. Both can be rebound in the Hotkey Editor (filter "2D" or "pan").
+        pz = v.addMenu("2D Pan/Zoom")
+        self.pz_tool_act = act(pz, "2D Pan/Zoom Tool (hold: middle drag pans, right drag zooms)",
+                               lambda: self.viewport.toggle_pan_zoom(), "\\", vp_ctx)
+        self.pz_toggle_act = act(pz, "Toggle 2D Pan/Zoom", lambda: self.viewport.toggle_pan_zoom())
         self.cull_act = QtGui.QAction("Frustum Culling (skip what the camera does not see)", self, checkable=True)
         _cv = QtCore.QSettings("toolanim", "toolanim").value("viewport/frustumCulling", True)
         self.viewport.frustum_culling = str(_cv).lower() not in ("false", "0")
@@ -435,6 +445,8 @@ class MainWindow(QtWidgets.QMainWindow):
         ge = wn.addMenu("General Editors")
         act(ge, "Reference Editor", lambda: (self.toggle_dock("Reference Editor", True), self.ref_editor.rebuild()))
         act(ge, "Script Editor", self.open_console, "Ctrl+Shift+P")
+        from . import script_editor as _se
+        _se.build_user_commands_menu(self, wn.addMenu("User Commands"))
         act(ge, "Collaboration (several animators, one master)", lambda: self.toggle_dock("Collaboration", True))
         act(ge, "Maya Script Compatibility Report", self.maya_compat_report)
         me = wn.addMenu("Modeling Editors")
@@ -688,6 +700,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if sel or not from_outliner:
             self._ae_camera = None                     # selecting anything else leaves the camera's AE
         self.selection = list(dict.fromkeys(sel))
+        from . import script_editor
+        script_editor.echo_selection(self, self.selection)
         for v in getattr(self, "all_viewports", None) or [self.viewport]:
             v.set_sel = None
         if self.selection:
@@ -1600,9 +1614,9 @@ class MainWindow(QtWidgets.QMainWindow):
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(mp4 or out))
 
     def open_console(self):
-        if not hasattr(self, "_console"):
-            self._console = extras.ScriptConsole(self)
-        self._console.show(); self._console.raise_()
+        """Windows > General Editors > Script Editor (Maya's): history, Python / MEL tabs, Echo All Commands."""
+        from . import script_editor
+        return script_editor.open_editor(self)
 
     def _tick(self):
         s = self.scene

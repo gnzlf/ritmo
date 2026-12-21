@@ -227,7 +227,12 @@ class ShortcutsManager(QtWidgets.QDialog):
 
     def fill(self):
         q = self.filter.text().lower()
-        self.rows = [(m, a) for m, a in all_actions(self.win) if not q or q in a.text().lower() or q in m.lower()
+        flat = "".join(ch for ch in q if ch.isalnum())
+
+        def hit(*texts):          # "panzoom" finds "2D Pan/Zoom": spaces and signs do not count
+            return any(q in t.lower() or (flat and flat in "".join(ch for ch in t.lower() if ch.isalnum()))
+                       for t in texts)
+        self.rows = [(m, a) for m, a in all_actions(self.win) if not q or hit(a.text(), m)
                      or q in a.shortcut().toString().lower()]
         self.table.setRowCount(len(self.rows))
         for r, (m, a) in enumerate(self.rows):

@@ -376,7 +376,7 @@ class ViewportPanel(QtWidgets.QWidget):
         for key, label, attr, icon in (("filmgate", "Film Gate", "show_film_gate", "filmgate"),
                                        ("resgate", "Resolution Gate", "show_res_gate", "resgate"),
                                        ("gatemask", "Gate Mask", "gate_mask", "gatemask"),
-                                       ("panzoom", "2D Pan/Zoom (\\ + middle drag pans, \\ + left drag zooms)", "pan_zoom_ui", "panzoom"),
+                                       ("panzoom", "2D Pan/Zoom (\\ toggles it, \\ + middle drag pans, \\ + right drag zooms)", "pan_zoom_ui", "panzoom"),
                                        ("dof", "Depth of Field", "show_dof", "dof")):
             a = QtGui.QAction(_icon(icon, 18), label, self, checkable=True, checked=bool(getattr(viewport, attr)))
             a.toggled.connect(lambda v, at=attr: viewport.set_camera_display(at, v))

@@ -202,6 +202,7 @@ ta.add_shelf_button("Off+2", "ta.shift_keys(offset=2)")
 
 - [docs/SCRIPTING.md](docs/SCRIPTING.md): guía y tabla de equivalencias `maya.cmds` → `toolanim`.
 - [docs/API.md](docs/API.md): referencia de cada comando, generada desde `ritmo/api.py`.
+- [docs/MAYA_COMPAT.md](docs/MAYA_COMPAT.md): la capa de compatibilidad con Maya (scripts, AnimKey): qué hay, qué falta, rendimiento y estabilidad, y cómo agregar comandos.
 - [docs/api.json](docs/api.json): la misma referencia, para editores y asistentes.
 - [examples/scripts](examples/scripts): ejemplos.
 
@@ -407,7 +408,7 @@ Cada par variante × clip se hornea una vez (el rig evaluado con el clip, unos s
 | **Comparar playblasts Maya vs toolanim** | `python tests/compare_playblast.py shot.ma rig.rrig.json salida/` | Hace el playblast en Maya y en toolanim con la misma cámara y resolución, y genera `maya_vs_ritmo.mp4` con tres paneles: Maya, toolanim y siluetas superpuestas (rojo solo Maya, cian solo toolanim, blanco ambos). También da el IoU por frame. |
 | **Texturas del personaje** | automático al exportar el rig | El exportador guarda UVs, materiales por cara y texturas (con UDIM). El viewport las muestra con luces, sombras y AO. Hay que reexportar los rigs antiguos para verlas. |
 | **Selection sets** | pestaña *Selection Sets* | Grupos de controles con nombre que se guardan en la escena. |
-| **Script** | *Windows → Script* (`Ctrl+Shift+P`) | Consola de Python con `app`, `scene` y `tools`. `Ctrl+Enter` ejecuta y también puede ejecutar archivos. |
+| **Script Editor** | *Windows → General Editors → Script Editor* (`Ctrl+Shift+P`) | Como el de Maya: historial arriba (lo que se imprime, `# Result: … #`, errores) y pestañas de Python abajo que se guardan entre sesiones. `Ctrl+Enter` ejecuta la selección o toda la pestaña. *History → Echo All Commands* escribe el comando de cada botón, menú y selección como lo escribe Maya cuando Maya tiene ese comando (`cmds.selectType(polymesh=True)`, `cmds.select([...], replace=True)`, `cmds.viewFit()`), y si no, como comando de toolanim (`ta.run_menu("Edit/Copy Pose")`). `cmds` ya está importado. Con clic derecho sobre unas líneas: *Save Script to Shelf* (pestaña *Custom*) o *Create Hotkey*, que crea un comando en *Windows → User Commands* con su tecla, editable en el Hotkey Editor. |
 | **Shortcuts Manager** | *Windows → Shortcuts Manager* | Busca y reasigna atajos (doble clic), avisa de conflictos y restaura los de fábrica. Se guarda en `~/.ritmo/shortcuts.json`. |
 | **Audio** | *File → Import audio (WAV)* | Muestra la forma de onda en el timeline y suena sincronizado con el playback. |
 | **Playblast** | *File → Playblast* (`Ctrl+Shift+B`) | Exporta la secuencia PNG del viewport. Con `ffmpeg` en el PATH genera además un MP4 con el audio. |

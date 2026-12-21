@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.12.5). Inside toolanim: *Windows > Script*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.14.6). Inside toolanim: *Windows > General Editors > Script Editor*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -224,7 +224,7 @@ Set the frames per second.
 
 ### `ta.set_frame(frame)`
 
-Go to a frame (like clicking the time slider).
+Go to a frame (like clicking the time slider). 12.5 goes between frames.
 
 ### `ta.set_playback_range(start, end)`
 
@@ -425,6 +425,16 @@ The skinCluster of a rig mesh: {"skinCluster", "influences": [...], "vertices": 
 
 ## Tools
 
+### `ta.create_camera(type='camera', position=None, rotation=None, name=None, aim=None, **attrs)`
+
+Maya Create > Cameras: "camera", "aim" (camera and aim) or "up" (camera, aim and up). attrs: any attribute of
+Maya's camera (focalLength=50, fStop=2.8...). Returns "cameras:NAME": move / key it with set_attr / set_key.
+
+### `ta.create_curve(points, degree=3, ep=False)`
+
+Maya CV Curve Tool (points are the CVs) or EP Curve Tool (ep=True: the curve passes through them).
+Returns "models:NAME".
+
 ### `ta.create_deformer(type, targets=None, name=None)`
 
 Make a deformer like Maya's Deform menu: bend, twist, flare, sine, squash, wave (nonLinear), cluster or
@@ -436,6 +446,11 @@ characters. Returns the name of its handle control ("deformers:bend1"): animate 
 Maya Create > Lights: "ambient", "directional", "point" or "spot" (shines down its -Z). Returns
 "lights:NAME": move / key it with set_attr / set_key (intensity, colorR/G/B, coneAngle, emitShadows...).
 
+### `ta.create_nurbs(kind='sphere', size=1.0, position=None, **params)`
+
+Maya Create > NURBS Primitives: "sphere", "cylinder", "cone", "plane", "torus", "circle" (Maya defaults
+times size; params: sections / spans / r / hr / w / lr / pu / pv). Returns "models:NAME".
+
 ### `ta.create_polygon(kind='cube', size=1.0, position=None, **params)`
 
 Maya Create > Polygon Primitives: "cube", "sphere", "cylinder", "cone", "plane", "torus" (Maya default
@@ -444,6 +459,10 @@ proportions times size; params such as sx / sa / sh subdivide). Returns "models:
 ### `ta.deformers()`
 
 Deformers made in toolanim: [{'name', 'type', 'targets'}].
+
+### `ta.delete_camera(name)`
+
+Remove a camera made in toolanim.
 
 ### `ta.delete_deformer(name)`
 
@@ -543,6 +562,21 @@ Depth of field in the viewport for the camera (focus distance in scene units, f-
 
 Frames with a grease pencil drawing (of one layer, by name, or of all).
 
+### `ta.grease_interpolate(frame=None, easing='linear', all_layers=False)`
+
+Grease pencil Interpolate Sequence: in-betweens from the drawing held at `frame` (default: current) to the
+next one, stroke by stroke. easing: linear, ease in, ease out, ease in out. Returns the frames made.
+
+### `ta.grease_mode(mode=None)`
+
+Grease pencil mode, like Blender: "draw", "erase", "fill" or "edit". Returns the mode.
+
+### `ta.grease_placement(placement=None, plane=None)`
+
+Where new grease pencil strokes go, like Blender: placement "origin", "cursor" (the orbit pivot), "surface"
+(on the meshes) or "view" (2D notes on the camera's film); plane "view", "front" (X-Y), "side" (Y-Z) or "top"
+(X-Z). Returns (placement, plane).
+
 ### `ta.grease_tool(on=True)`
 
 Turn the grease pencil tool on / off (left drag draws, right drag erases).
@@ -563,6 +597,10 @@ Show a message in the help line (and print it).
 
 Render the viewport to images (and an MP4 when ffmpeg is installed). Returns (image folder, mp4 or None).
 
+### `ta.press_button(label)`
+
+Press a button of the toolanim window by its tooltip or text (what Echo All Commands writes for buttons).
+
 ### `ta.refresh()`
 
 Redraw every panel (after many low-level changes).
@@ -574,6 +612,11 @@ Remove every image plane.
 ### `ta.resolution()`
 
 (width, height) of the render resolution (the resolution gate).
+
+### `ta.run_menu(path)`
+
+Run a menu item by its path "Menu/Item" (what Script Editor > Echo All Commands writes for menus), e.g.
+ta.run_menu("Display/Frame All").
 
 ### `ta.set_camera_attr(attr, value, camera=None)`
 
