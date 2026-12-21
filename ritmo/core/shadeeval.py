@@ -216,6 +216,39 @@ BALANCE = ("colorGain", "colorOffset", "invert", "exposure", "multiply", "offset
            "tscale", "soffset", "toffset")
 
 
+# What makes a material see-through in Maya's viewport: (opacity plug, transmission plug, opacity is a transparency)
+ALPHA = {"standardSurface": ("opacity", "transmission", False), "aiStandardSurface": ("opacity", "transmission", False),
+         "aiToon": ("opacity", "transmission", False), "aiStandard": ("opacity", "Kt", False),
+         "aiLambert": ("opacity", None, False), "aiFlat": (None, None, False), "aiStandardHair": ("opacity", None, False),
+         "lambert": ("transparency", None, True), "blinn": ("transparency", None, True),
+         "phong": ("transparency", None, True), "phongE": ("transparency", None, True),
+         "anisotropic": ("transparency", None, True), "layeredShader": ("inputs[0].transparency", None, True)}
+TRANSMISSION_SEEN = 0.85       # full transmission keeps a trace of the surface (Maya's viewport shows its reflections)
+
+
+def see_through(opacity, transmission):
+    """Viewport alpha of a surface from its opacity (0..1) and transmission weight (0..1)."""
+    return float(np.clip(opacity, 0.0, 1.0)) * (1.0 - TRANSMISSION_SEEN * float(np.clip(transmission, 0.0, 1.0)))
+
+
+def alpha(scene, name, E=None):
+    """The viewport alpha of a material: its opacity / transparency and its transmission (1 = opaque)."""
+    typ = sn.node_type(scene, name)
+    a = ALPHA.get(typ)
+    if a is None:
+        return 1.0
+    op_plug, tr_plug, inverted = a
+    try:
+        E = E or Eval(scene, _grid(8), image=_images(()))
+        op = float(np.nan_to_num(E.c(name, op_plug)).mean()) if op_plug else 1.0
+        if op_plug and inverted:
+            op = 1.0 - op
+        tr = float(np.nan_to_num(E.f(name, tr_plug)).mean()) if tr_plug else 0.0
+    except Exception:
+        return 1.0
+    return see_through(op, tr)
+
+
 def _plain_file(scene, n, plug):
     """The texture of a colour input when it is one file as it is (no placement, balance or anything between)."""
     s = sn.inputs(scene, n).get(plug)
@@ -303,6 +336,7 @@ def _look(scene, name, sig, dirs):
         glow = em and (any(p.startswith(em[0]) for p in ins) and (em[1] is None or v.get(em[1]) or em[1] in ins)
                        or (any(v.get(em[0]) or ()) if em[1] is None else bool(v.get(em[1]))))
         if path and not glow and w not in ins:
+            out["alpha"] = alpha(scene, name)
             out["texture"] = path
             out["weight"] = float(sn.value(scene, name, w)) if w else 1.0
             out["color"] = [out["weight"]] * 3
@@ -312,6 +346,7 @@ def _look(scene, name, sig, dirs):
     plug = sn.main_out(typ) or "outColor"
     small = rgb(np.nan_to_num(E.out(name, plug, E.uv)), 64)
     out["color"] = [float(x) for x in np.clip(small.mean(0), 0, 1)]
+    out["alpha"] = alpha(scene, name, E)
     if fs or _varies(scene, name):
         out["texture"] = bake(scene, name, plug, sig, fs, dirs)
     return out

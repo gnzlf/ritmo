@@ -524,6 +524,263 @@ def group(*args, **kw):
     return nm
 
 
+def container(*args, **kw):
+    """container -type dagContainer -name: a group that lists its member nodes (-edit -addNode / -removeNode,
+    -query -nodeList)."""
+    if _flag(kw, "query", "q"):
+        g = gnode(args[0]) if args else None
+        if g is None:
+            raise RuntimeError("No container matches name: %s" % (args[0] if args else ""))
+        mem = list(g[1].setdefault("data", {}).get("members") or [])
+        return mem if _flag(kw, "nodeList", "nl") else None
+    if _flag(kw, "edit", "e"):
+        g = gnode(args[0]) if args else None
+        if g is None:
+            raise RuntimeError("No container matches name: %s" % (args[0] if args else ""))
+        mem = g[1].setdefault("data", {}).setdefault("members", [])
+        add = _flag(kw, "addNode", "an")
+        for a in ([add] if isinstance(add, str) else list(add or ())):
+            if leaf(a) not in mem:
+                mem.append(leaf(a))
+        rem = _flag(kw, "removeNode", "rn")
+        for a in ([rem] if isinstance(rem, str) else list(rem or ())):
+            if leaf(a) in mem:
+                mem.remove(leaf(a))
+        return None
+    nm = group(empty=True, name=_flag(kw, "name", "n", default="container1"))
+    n = gnode(nm)[1]
+    n.setdefault("data", {})["members"] = []
+    n["containerType"] = _flag(kw, "type", "typ", default="container")
+    return nm
+
+
+_XFORM_TYPES = {"transform", "joint", "ikHandle", "ikEffector"}
+_LAST_JOINT = [None]          # Maya's joint command parents a new joint under the joint made / selected before
+
+
+def _set_world_pos(n, pos):
+    """Translate of node n so its origin sits at the world position pos (its parent kept)."""
+    PW = parent_world(n)
+    n["values"]["translate"] = [float(x) for x in (np.append(np.asarray(pos, float), 1.0) @ np.linalg.inv(PW))[:3]]
+
+
+def createNode(typ, **kw):
+    """createNode of a transform / joint (tool nodes) or a utility node toolanim evaluates (multMatrix,
+    decomposeMatrix, composeMatrix, plusMinusAverage, multiplyDivide, choice...): -name, -parent, -skipSelect."""
+    typ = str(typ)
+    nm = unique(str(_flag(kw, "name", "n", default=typ + "1")).replace("#", "1"))
+    par = _flag(kw, "parent", "p")
+    if typ in _XFORM_TYPES:
+        n = make_transform(nm, parent=leaf(par) if par else None)
+        if typ == "joint":
+            n["type"] = "joint"
+            n["values"].update(jointOrient=[0.0] * 3, segmentScaleCompensate=1.0, inverseScale=[1.0] * 3, radius=1.0)
+            _LAST_JOINT[0] = nm
+        add_node(n)
+        if par:
+            tie(nm, leaf(par))
+        return nm
+    add_node({"name": nm, "type": typ, "values": {}, "data": {}})
+    return nm
+
+
+def _chain_world(nm):
+    return world(nm)[3, :3]
+
+
+def _orient_joint(nm, children=True):
+    """joint -edit -orientJoint xyz -secondaryAxisOrient yup: X down the bone to the first child joint, Y up,
+    rotate zeroed into jointOrient; every joint keeps its world position."""
+    def kids(name):
+        return [p["node"] for p in PENDING.values() if p["node"].get("parent") == name and p["node"]["type"] == "joint"]
+    todo, order = [gnode(nm)[1]], []
+    while todo:
+        n = todo.pop(0)
+        order.append(n)
+        if children or n is order[0]:
+            todo += kids(n["name"])
+    pos = {n["name"]: _chain_world(n["name"]) for n in order}
+    for k in kids(order[0]["name"]):
+        pos.setdefault(k["name"], _chain_world(k["name"]))
+    for n in order:
+        ks = kids(n["name"])
+        if ks:
+            x = pos.get(ks[0]["name"], _chain_world(ks[0]["name"])) - pos[n["name"]]
+            x = x / (np.linalg.norm(x) or 1.0)
+            up = np.array([0.0, 1.0, 0.0]) if abs(x[1]) < 0.99 else np.array([0.0, 0.0, 1.0])
+            z = np.cross(x, up); z = z / (np.linalg.norm(z) or 1.0)
+            Rw = np.array([x, np.cross(z, x), z])
+        else:
+            Rw = _rot(parent_world(n))
+        _set_world_pos(n, pos[n["name"]])
+        n["values"]["jointOrient"] = [float(a) for a in mu.rot3_to_euler(Rw @ _rot(parent_world(n)).T, 0)]
+        n["values"]["rotate"] = [0.0] * 3
+        for k in ks:
+            if k["name"] in pos:
+                _set_world_pos(k, pos[k["name"]])
+
+
+def joint(*args, **kw):
+    """joint -position -name (under the joint made before, as after a selection of it); -edit -orientJoint."""
+    if _flag(kw, "edit", "e"):
+        if _flag(kw, "orientJoint", "oj") and args:
+            _orient_joint(leaf(args[0]), bool(_flag(kw, "children", "ch", default=False)))
+        pos = _flag(kw, "position", "p")
+        if pos is not None and args:
+            _set_world_pos(gnode(args[0])[1], pos)
+        return None
+    if _flag(kw, "query", "q"):
+        n = gnode(args[0])[1] if args else None
+        if n is not None and _flag(kw, "position", "p"):
+            return [float(x) for x in _chain_world(n["name"])]
+        return None
+    par = _LAST_JOINT[0] if _LAST_JOINT[0] and gnode(_LAST_JOINT[0]) is not None else None
+    nm = createNode("joint", name=_flag(kw, "name", "n", default="joint1"), parent=par)
+    pos = _flag(kw, "position", "p")
+    if pos is not None:
+        _set_world_pos(gnode(nm)[1], pos)
+    return nm
+
+
+def clear_joint_parent():
+    _LAST_JOINT[0] = None
+
+
+def ikHandle(*args, **kw):
+    """ikHandle -startJoint -endEffector -solver ikRPsolver / ikSCsolver -name: a handle at the end joint and the
+    IK solver toolanim evaluates (the same node the rig exporter writes). Returns [handle, effector]."""
+    if _flag(kw, "query", "q") or _flag(kw, "edit", "e"):
+        g = gnode(args[0]) if args else None
+        sv = gnode(leaf(args[0]) + "__ik") if args else None
+        if g is None or sv is None:
+            raise RuntimeError("No ikHandle matches name: %s" % (args[0] if args else ""))
+        chain = sv[1]["data"]["chainNames"]
+        if _flag(kw, "jointList", "jl"):
+            return list(chain[:-1])
+        if _flag(kw, "startJoint", "sj"):
+            return chain[0]
+        if _flag(kw, "solver", "sol"):
+            return sv[1]["data"].get("solver")
+        return None
+    sj, ee = leaf(_flag(kw, "startJoint", "sj")), leaf(_flag(kw, "endEffector", "ee"))
+    chain = [ee]
+    while chain[-1] != sj:
+        g = gnode(chain[-1]) or (None, None, None)
+        par = g[1].get("parent") if g[1] else None
+        if not par:
+            raise RuntimeError("ikHandle: %s is not below %s" % (ee, sj))
+        chain.append(par)
+    chain.reverse()
+    solver = str(_flag(kw, "solver", "sol", default="ikRPsolver"))
+    hn = unique(str(_flag(kw, "name", "n", default="ikHandle1")).replace("#", "1"))
+    end_pos = _chain_world(ee)
+    h = make_transform(hn)
+    h["values"]["translate"] = [float(x) for x in end_pos]
+    sp = gnode(sj)[1].get("parent")
+    RPW = world(sp) if sp else parent_world(gnode(sj)[1])
+    pv = [0.0, 1.0, 0.0]
+    if len(chain) >= 3:
+        a, m = _chain_world(chain[0]), _chain_world(chain[1])
+        d = end_pos - a
+        L = np.linalg.norm(d)
+        if L > 1e-9:
+            v = (m - a) - d * (np.dot(m - a, d) / (L * L))
+            if np.linalg.norm(v) > 1e-9:
+                pv = [float(x) for x in v / np.linalg.norm(v)]
+    h["values"].update(twist=0.0, ikBlend=1.0, roll=0.0, offset=0.0, poleVector=pv)
+    add_node(h)
+    en = unique("effector1")
+    eff = make_transform(en, parent=chain[-2])
+    eff["values"]["translate"] = list(gnode(ee)[1]["values"]["translate"])
+    add_node(eff)
+    sname = hn + "__ik"
+    rest = [[float(x) for x in gnode(j)[1]["values"].get("rotate", [0, 0, 0])] for j in chain]
+    sv = {"name": sname, "type": "ikSolver", "values": {"twist": 0.0, "ikBlend": 1.0, "roll": 0.0, "offset": 0.0,
+                                                        "poleVector": pv, "handleParentWorld": list(IDENT)},
+          "data": {"chainNames": chain, "solver": solver if solver in ("ikRPsolver", "ikSCsolver") else "ikRPsolver",
+                   "restRotate": rest}}
+    if not sp:
+        sv["values"]["rootParentWorld"] = RPW.reshape(-1).tolist()
+    add_node(sv)
+    for a in ("twist", "ikBlend", "roll", "offset", "poleVector"):
+        connect(hn, a, -1, sname, a, -1)
+    connect(hn, "worldMatrix", -1, sname, "handleWorld", -1)
+    if sp:
+        connect(sp, "worldMatrix", -1, sname, "rootParentWorld", -1)
+    for i, j in enumerate(chain):
+        connect(j, "translate", -1, sname, "jt%d" % i, -1)
+        connect(j, "scale", -1, sname, "js%d" % i, -1)
+    for i, j in enumerate(chain[:-1]):
+        connect(sname, "outRotate%d" % i, -1, j, "rotate", -1)
+    return [hn, en]
+
+
+def poleVectorConstraint(*args, **kw):
+    """poleVectorConstraint target... handle: the handle's pole vector points at the targets."""
+    names = _flat(args)
+    if _flag(kw, "query", "q"):
+        return _con_query("poleVectorConstraint", names[-1], kw)
+    tgts, hn = names[:-1], leaf(names[-1])
+    g = gnode(hn)
+    if g is None or gnode(hn + "__ik") is None:
+        raise RuntimeError("poleVectorConstraint: %s is not an ikHandle made here" % hn)
+    ri = g[0]
+    nm = unique(_flag(kw, "name", "n", default=hn + "_poleVectorConstraint1"))
+    ct = [_target(t) for t in tgts]
+    vals = {"constraintParentInverseMatrix": list(IDENT), "restTranslate": [0.0] * 3}
+    data = {"targets": [{"index": i, "pivot": [float(x) for x in p]} for i, (_n, _W, p) in enumerate(ct)]}
+    for i in range(len(ct)):
+        vals["target[%d].targetWeight" % i] = 1.0
+    add_node({"name": nm, "type": "poleVectorConstraint", "values": vals, "data": data,
+              "mayaCmd": {"cmd": "poleVectorConstraint", "targets": [t for t, _w, _p in ct], "object": hn,
+                          "maintainOffset": False}}, ri)
+    for i, (tname, TW, _p) in enumerate(ct):
+        connect(tname, "worldMatrix", -1, nm, "target[%d].tw" % i, -1, TW.reshape(-1).tolist())
+    for i in range(3):
+        connect(nm, "constraintTranslate", i, hn, "poleVector", i)
+    connect(hn, "parentInverseMatrix[0]", -1, nm, "constraintParentInverseMatrix", -1)   # in the handle's parent space
+    if ri is not None:
+        _assign(nm, ri)
+    return [nm]
+
+
+def rename(*args, **kw):
+    """rename old new (or new on the selection): a node made by a tool, with its connections."""
+    if len(args) == 1:
+        sel = B.selection()
+        olds = [B.maya_name(*sel[0])] if sel else []
+        args = tuple(olds) + tuple(args)
+    if len(args) < 2:
+        raise RuntimeError("rename: no object to rename")
+    old, new = leaf(args[0]), str(args[1])
+    g = gnode(old)
+    if g is None:
+        if B.find_curve(old) is not None or B.find_node(old) is not None:
+            return old                               # rig nodes and animCurves keep their names here
+        raise RuntimeError("No object matches name: %s" % old)
+    ri, n, pend = g
+    if not pend:
+        raise RuntimeError("rename: %s is already part of the rig" % old)
+    oldn = n["name"]
+    if leaf(new) == oldn:
+        return oldn
+    new = unique(new.replace("#", "1"))
+    n["name"] = new
+    PENDING[new] = PENDING.pop(oldn)
+    for c in PCONN:
+        if c[0] == oldn:
+            c[0] = new
+        if c[3] == oldn:
+            c[3] = new
+    for p in PENDING.values():
+        if p["node"].get("parent") == oldn:
+            p["node"]["parent"] = new
+        mem = (p["node"].get("data") or {}).get("members")
+        if mem and oldn in mem:
+            mem[mem.index(oldn)] = new
+    return new
+
+
 def spaceLocator(*args, **kw):
     nm = unique(_flag(kw, "name", "n", default="locator1"))
     n = make_transform(nm)
@@ -824,6 +1081,191 @@ def pointConstraint(*args, **kw):
     if ri is not None:
         _assign(nm, ri)
     return [nm]
+
+
+def _flat(args):
+    out = []
+    for a in args:
+        if isinstance(a, (list, tuple)):
+            out += _flat(a)
+        elif a is not None:
+            out.append(str(a))
+    return out
+
+
+def _driven(obj):
+    """(ri, node name, values, parent world, pending tool node or None) of a constrained object: a tool node or a
+    rig control."""
+    g = gnode(obj)
+    if g is not None:
+        ri, n = _edit_values(obj)
+        return ri, n["name"], n["values"], parent_world(n), n
+    hit = B.find_node(leaf(obj))
+    if hit is None:
+        raise RuntimeError("No object matches name: %s" % obj)
+    ri, name = hit
+    inst = B.scene().rigs[ri]
+    rn = inst.rig.nodes[name]
+    vals = dict(getattr(rn, "values", {}) or {})
+    par = getattr(rn, "parent", None)
+    PW = mg.world_matrix(inst, par.name) if par is not None else np.identity(4)
+    return ri, name, vals, PW, None
+
+
+def _target(t):
+    """(node name in connections, world matrix, rotate pivot) of a constraint target."""
+    tg = gnode(t)
+    if tg is not None:
+        return tg[1]["name"], world(t), np.asarray(tg[1]["values"].get("rotatePivot", [0, 0, 0]), float)
+    hit = B.find_node(leaf(t))
+    m = rig_mesh(t)
+    if m is not None and hit is None:
+        return mesh_xform_name(m[0], m[1]) or m[1], world(t), _mesh_pivot(m[0], m[1])
+    if hit is not None:
+        rp = (getattr(B.scene().rigs[hit[0]].rig.nodes[hit[1]], "values", {}) or {}).get("rotatePivot", [0, 0, 0])
+        return hit[1], world(t), np.asarray(rp, float)
+    raise RuntimeError("No object matches name: %s" % t)
+
+
+def _rot(M):
+    R = np.asarray(M, float)[:3, :3]
+    return R / np.where(np.linalg.norm(R, axis=1) < 1e-12, 1.0, np.linalg.norm(R, axis=1))[:, None]
+
+
+_CON = {"parentConstraint": ("translate", "rotate"), "orientConstraint": ("rotate",), "scaleConstraint": ("scale",)}
+_CON_OUT = {"translate": "constraintTranslate", "rotate": "constraintRotate", "scale": "constraintScale"}
+_SKIP = {"translate": ("skipTranslate", "st"), "rotate": ("skipRotate", "sr"), "scale": ("skip", "sk")}
+
+
+def _con_query(kind, nm, kw):
+    """-query of a constraint: targetList, weightAliasList, weight, maintainOffset."""
+    g = gnode(nm)
+    if g is None or g[1]["type"] != kind:
+        raise RuntimeError("No constraint matches name: %s" % nm)
+    n = g[1]
+    mc = n.get("mayaCmd") or {}
+    tl = list(mc.get("targets") or [])
+    if _flag(kw, "targetList", "tl"):
+        return tl
+    if _flag(kw, "weightAliasList", "wal"):
+        return ["%sW%d" % (leaf(t).rpartition(":")[2], i) for i, t in enumerate(tl)]
+    if _flag(kw, "maintainOffset", "mo"):
+        return bool(mc.get("maintainOffset"))
+    if _flag(kw, "weight", "w") is not None:
+        return float(n["values"].get("target[0].targetWeight", 1.0))
+    return None
+
+
+def _constraint(kind, args, kw):
+    """parent / orient / scale constraint as Maya builds it: a constraint node driving the object's channels from
+    the targets' world matrices (-maintainOffset, -weight, -skipTranslate / -skipRotate / -skip, -name)."""
+    names = _flat(args)
+    if _flag(kw, "query", "q"):
+        return _con_query(kind, names[-1], kw)
+    if _flag(kw, "edit", "e"):
+        g = gnode(names[-1])
+        if g is not None and g[1]["type"] == kind and _flag(kw, "weight", "w") is not None:
+            ri, n = _edit_values(names[-1])
+            for k in list(n["values"]):
+                if k.endswith(".targetWeight"):
+                    n["values"][k] = float(_flag(kw, "weight", "w"))
+        return [names[-1]]
+    if not names:                                # Maya: the selection, the object selected last
+        names = [B.maya_name(r, n) for r, n in B.selection()]
+    if len(names) < 2:
+        raise RuntimeError("%s: needs at least one target and an object" % kind)
+    tgts, obj = names[:-1], names[-1]
+    mo = bool(_flag(kw, "maintainOffset", "mo", default=False))
+    weight = float(_flag(kw, "weight", "w", default=1.0))
+    ri, dname, dv, PW, tool = _driven(obj)
+    nm = unique(_flag(kw, "name", "n", default="%s_%s1" % (leaf(dname).rpartition(":")[2], kind)))
+    W0 = world(obj)
+    rp = np.asarray(dv.get("rotatePivot", [0, 0, 0]), float)
+    ro = float(dv.get("rotateOrder", 0) or 0)
+    jo = [float(x) for x in dv.get("jointOrient", [0, 0, 0])]
+    ct = [_target(t) for t in tgts]
+    vals = {"constraintParentInverseMatrix": np.linalg.inv(PW).reshape(-1).tolist(),
+            "constraintRotatePivot": [float(x) for x in rp], "constraintRotateTranslate": [0.0] * 3,
+            "constraintJointOrient": jo, "constraintRotateOrder": ro, "lockOutput": 0.0,
+            "restTranslate": [float(x) for x in dv.get("translate", [0, 0, 0])],
+            "restRotate": [float(x) for x in dv.get("rotate", [0, 0, 0])],
+            "restScale": [float(x) for x in dv.get("scale", [1, 1, 1])], "enableRestPosition": 1.0}
+    data = {"targets": []}
+    if kind == "orientConstraint":
+        Rt = mu.quat_to_mat(mu.quat_blend([mu.mat_to_quat(np.r_[np.c_[_rot(TW), np.zeros(3)], [[0, 0, 0, 1]]])
+                                           for _n, TW, _p in ct], [1.0 / len(ct)] * len(ct)))[:3, :3]
+        off = _rot(W0) @ Rt.T if mo else np.identity(3)
+        vals["offset"] = [float(x) for x in mu.rot3_to_euler(off, 0)]
+    elif kind == "scaleConstraint":
+        st = np.mean([np.linalg.norm(TW[:3, :3], axis=1) for _n, TW, _p in ct], 0)
+        ps = np.linalg.norm(np.linalg.inv(PW)[:3, :3], axis=1)
+        sd = np.asarray(dv.get("scale", [1, 1, 1]), float)
+        vals["offset"] = [float(x) for x in (sd / np.where(np.abs(st * ps) < 1e-12, 1.0, st * ps))] if mo else [1.0] * 3
+    for i, (tname, TW, trp) in enumerate(ct):
+        vals["target[%d].targetWeight" % i] = weight
+        row = {"index": i, "pivot": [float(x) for x in trp]}
+        if kind == "parentConstraint":
+            oT, oR = [0.0] * 3, [0.0] * 3
+            if mo:
+                Wd = np.identity(4); Wd[:3, :3] = _rot(W0); Wd[3, :3] = (np.append(rp, 1.0) @ W0)[:3]
+                Tt = mu.translate_mat(trp) @ TW
+                off = Wd @ np.linalg.inv(Tt)
+                oR = [float(x) for x in mu.rot3_to_euler(_rot(off), 0)]
+                oT = [float(x) for x in off[3, :3]]
+            vals["target[%d].targetOffsetTranslate" % i] = oT
+            vals["target[%d].targetOffsetRotate" % i] = oR
+            vals["target[%d].targetRotatePivot" % i] = [float(x) for x in trp]
+            row.update(offT=oT, offR=oR)
+        data["targets"].append(row)
+    cn = {"name": nm, "type": kind, "values": vals, "data": data,
+          "mayaCmd": {"cmd": kind, "targets": [t for t, _w, _p in ct], "object": dname, "maintainOffset": mo}}
+    add_node(cn, ri)
+    for i, (tname, TW, trp) in enumerate(ct):
+        connect(tname, "worldMatrix", -1, nm, "target[%d].tw" % i, -1, TW.reshape(-1).tolist())
+    for ch in _CON[kind]:
+        skip = _flag(kw, *_SKIP[ch])
+        skip = {skip} if isinstance(skip, str) else set(skip or ())
+        for i, ax in enumerate("xyz"):
+            if ax in skip:
+                continue
+            connect(nm, _CON_OUT[ch], i, dname, ch, i)
+    connect(dname, "parentInverseMatrix[0]", -1, nm, "constraintParentInverseMatrix", -1)
+    if ri is not None:
+        _assign(nm, ri)
+    if tool is None:
+        flush()                                  # a rig control follows right away (getAttr, bake)
+    return [nm]
+
+
+def parentConstraint(*args, **kw):
+    return _constraint("parentConstraint", args, kw)
+
+
+def orientConstraint(*args, **kw):
+    return _constraint("orientConstraint", args, kw)
+
+
+def scaleConstraint(*args, **kw):
+    return _constraint("scaleConstraint", args, kw)
+
+
+def driven_value(ri, node, base, comp):
+    """Evaluated value (internal units) of a channel fed by a graph connection (a constraint, connectAttr), or
+    None when nothing drives it. Maya's getAttr returns this value, not the channel's own."""
+    inst = B.scene().rigs[ri]
+    g = inst.attr_edits.get("graph")
+    prog = getattr(inst.rig, "prog", None)
+    if not g or prog is None:
+        return None
+    for c in g.get("connect") or ():
+        if c[3] != node or c[4] != base or c[5] not in (comp, -1):
+            continue
+        sl = getattr(prog.compiler, "oslots", {}).get((c[0], c[1]))
+        if sl is None:
+            return None
+        k = c[2] if c[2] >= 0 else (comp if c[5] == -1 else 0)
+        return float(prog.V[sl[0] + max(0, k)])
+    return None
 
 
 def _mesh_pivot(ri, mesh):

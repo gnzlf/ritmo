@@ -1,5 +1,5 @@
-"""python tests/ui_animkey_shelf_test.py : AnimKey in the shelf (in place of the old Animation / Tween tab) and its
-update from GitHub releases. The update is simulated (no download, the installed AnimKey is not touched).
+"""python tests/ui_animkey_shelf_test.py : AnimKey in its own panel (a dock that tears off and docks anywhere; the
+shelf has no toolanim / AnimKey tabs) and its update from GitHub releases. The update is simulated (no download, the installed AnimKey is not touched).
 Skipped when AnimKey is not installed for Maya."""
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -36,18 +36,27 @@ def body():
     from ritmo.mayacompat import ui as mui
     tabs = w._shelf_tabs
     names = [tabs.tabText(i) for i in range(tabs.count())]
-    check("shelf: AnimKey tab instead of Animation", names[0] == "AnimKey" and "Animation" not in names, str(names))
+    check("shelf: no toolanim / AnimKey / Animation tab", not {"toolanim", "AnimKey", "Animation"} & set(names), str(names))
+    check("an empty shelf is hidden", tabs.count() > 0 or not w._shelf_bar.isVisible())
     check("no Tween slider on the shelf", not hasattr(w, "tween"))
+    d = w._animkey_dock
+    check("AnimKey has its own dock, docked at the top", isinstance(d, QtWidgets.QDockWidget)
+          and w.dockWidgetArea(d) == QtCore.Qt.TopDockWidgetArea and not d.isFloating())
     if not ak.installed():
         print("AnimKey not installed for Maya: the rest is skipped")
         return
-    check("AnimKey loads in the shelf", ak.load_into_shelf(w, quiet=True))
+    check("AnimKey loads in its panel", ak.load_into_shelf(w, quiet=True))
     v = mui.widget(ak.WORKSPACE)
-    check("its toolbar sits in the AnimKey tab", v is not None and w._animkey_host.isAncestorOf(v))
+    check("its toolbar sits in the AnimKey panel", v is not None and w._animkey_host.isAncestorOf(v) and d.isAncestorOf(v))
     check("not a separate toolbar row", all(t.windowTitle() != "AnimKey" for t in w.findChildren(QtWidgets.QToolBar)))
-    check("the shelf is tall enough for it", tabs.height() >= v.height() + tabs.tabBar().height())
     w.show_animkey()
     check("Windows > AnimKey keeps one toolbar", len(w._animkey_host.findChildren(QtWidgets.QWidget, ak.WORKSPACE)) == 1)
+    ak.tear_off(w); app.processEvents()
+    check("Tear Off: AnimKey in its own window", d.isFloating() and d.isVisible() and d.isAncestorOf(v))
+    ak.dock_back(w, QtCore.Qt.LeftDockWidgetArea); app.processEvents()
+    check("docks on another side", not d.isFloating() and w.dockWidgetArea(d) == QtCore.Qt.LeftDockWidgetArea)
+    ak.dock_back(w); app.processEvents()
+    check("and back at the top", w.dockWidgetArea(d) == QtCore.Qt.TopDockWidgetArea and d.isAncestorOf(v))
 
     # update from GitHub, simulated: a newer release is found, installed, the toolbar reloads in the shelf
     from AnimKey.core import updater
@@ -89,7 +98,7 @@ def body():
     check("installed into Maya's AnimKey folder", inst is not None and inst[0] == newer and
           os.path.basename(inst[1]).lower() == "animkey", str(inst))
     v2 = mui.widget(ak.WORKSPACE)
-    check("the toolbar reloads in the shelf after the update", v2 is not None and w._animkey_host.isAncestorOf(v2) and
+    check("the toolbar reloads in its panel after the update", v2 is not None and w._animkey_host.isAncestorOf(v2) and
           len(w._animkey_host.findChildren(QtWidgets.QWidget, ak.WORKSPACE)) == 1)
 
 

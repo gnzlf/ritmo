@@ -424,6 +424,110 @@ floatSliderGrp = _field("floatSliderGrp", slider=True, group=True)
 intSliderGrp = _field("intSliderGrp", as_int=True, slider=True, group=True)
 
 
+def iconTextCheckBox(*args, **kw):
+    """A checkable button with a label / icon (-value, -onCommand, -offCommand, -changeCommand)."""
+    from PySide6 import QtWidgets
+
+    def make(_n):
+        w = QtWidgets.QToolButton()
+        w.setCheckable(True)
+        w.setText(str(_flag(kw, "label", "l", default="") or ""))
+        img = _flag(kw, "image", "i", "image1", "i1")
+        if img:
+            from PySide6 import QtGui
+            w.setIcon(QtGui.QIcon(str(img)))
+        w.setChecked(bool(_flag(kw, "value", "v", default=False)))
+        cc = _cmd(kw, "changeCommand", "cc"); on = _cmd(kw, "onCommand", "onc"); off = _cmd(kw, "offCommand", "ofc")
+
+        def ch(v):
+            for c in (cc, on if v else off):
+                if c:
+                    _safe(_call, c, (bool(v),))
+        w.toggled.connect(ch)
+        return w
+
+    def set_(w):
+        if "value" in kw or "v" in kw:
+            w.blockSignals(True); w.setChecked(bool(_flag(kw, "value", "v"))); w.blockSignals(False)
+    return _simple("iconTextCheckBox", args, kw, make, get=lambda w: w.isChecked(), set_=set_)
+
+
+def textScrollList(*args, **kw):
+    """A list of strings (QListWidget): append / removeAll / removeItem / selectItem / deselectAll, the selection
+    queried by item, index (1-based) or count, selectCommand / doubleClickCommand."""
+    from PySide6 import QtWidgets
+
+    def lst(w):
+        return w
+
+    def make(_n):
+        w = QtWidgets.QListWidget()
+        multi = bool(_flag(kw, "allowMultiSelection", "ams", default=False))
+        w.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection if multi
+                           else QtWidgets.QAbstractItemView.SingleSelection)
+        rows = _flag(kw, "numberOfRows", "nr")
+        if rows and not _flag(kw, "height", "h"):
+            w.setMinimumHeight(int(rows) * 16)
+        w._cmds = {}
+        w.itemSelectionChanged.connect(lambda: w._cmds.get("sc") and _safe(_call, w._cmds["sc"], ()))
+        w.itemDoubleClicked.connect(lambda _i: w._cmds.get("dcc") and _safe(_call, w._cmds["dcc"], ()))
+        edit(w)
+        return w
+
+    def edit(w):
+        if _has(kw, "removeAll", "ra"):
+            w.clear()
+        for it in _items(_flag(kw, "removeItem", "ri")):
+            for x in w.findItems(str(it), QtCore_match()):
+                w.takeItem(w.row(x))
+        rip = _flag(kw, "removeIndexedItem", "rii")
+        for i in sorted(_items(rip), reverse=True):
+            w.takeItem(int(i) - 1)
+        for it in _items(_flag(kw, "append", "a")):
+            w.addItem(str(it))
+        if _has(kw, "deselectAll", "da"):
+            w.clearSelection()
+        for it in _items(_flag(kw, "selectItem", "si")):
+            for x in w.findItems(str(it), QtCore_match()):
+                x.setSelected(True)
+        for i in _items(_flag(kw, "selectIndexedItem", "sii")):
+            x = w.item(int(i) - 1)
+            if x is not None:
+                x.setSelected(True)
+        sc = _flag(kw, "selectCommand", "sc")
+        if sc is not None:
+            w._cmds["sc"] = sc
+        dcc = _flag(kw, "doubleClickCommand", "dcc")
+        if dcc is not None:
+            w._cmds["dcc"] = dcc
+
+    def get(w):
+        rows = sorted(w.row(x) for x in w.selectedItems())
+        if _has(kw, "selectItem", "si"):
+            return [w.item(r).text() for r in rows] or None
+        if _has(kw, "selectIndexedItem", "sii"):
+            return [r + 1 for r in rows] or None
+        if _has(kw, "numberOfSelectedItems", "nsi"):
+            return len(rows)
+        if _has(kw, "allItems", "ai"):
+            return [w.item(i).text() for i in range(w.count())] or None
+        if _has(kw, "numberOfItems", "ni"):
+            return w.count()
+        return None
+    return _simple("textScrollList", args, kw, make, get=get, set_=edit)
+
+
+def _items(v):
+    if v is None or v is False or v is True:
+        return []
+    return list(v) if isinstance(v, (list, tuple)) else [v]
+
+
+def QtCore_match():
+    from PySide6 import QtCore
+    return QtCore.Qt.MatchExactly
+
+
 def control(name=None, **kw):
     """control -exists / -edit -enable -visible on any widget."""
     done, r = _common(kw, str(name).split("|")[-1])
@@ -433,4 +537,4 @@ def control(name=None, **kw):
 def names():
     return ["columnLayout", "rowLayout", "rowColumnLayout", "flowLayout", "formLayout", "paneLayout", "scrollLayout",
             "frameLayout", "text", "separator", "button", "checkBox", "optionMenu", "intField", "floatField", "textField",
-            "floatFieldGrp", "intFieldGrp", "textFieldGrp", "floatSlider", "intSlider", "floatSliderGrp", "intSliderGrp", "control"]
+            "floatFieldGrp", "intFieldGrp", "textFieldGrp", "floatSlider", "intSlider", "floatSliderGrp", "intSliderGrp", "textScrollList", "iconTextCheckBox", "control"]

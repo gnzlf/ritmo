@@ -1119,6 +1119,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         l_base = self._uloc(p, "base"); l_mid = self._uloc(p, "meshId")
         l_tex = self._uloc(p, "useTex"); l_col = self._uloc(p, "color")
         TRI, UINT = gl.GL_TRIANGLES, gl.GL_UNSIGNED_INT
+        later = []                                     # see-through surfaces, drawn last
         for k, g in enumerate(self.mesh_gpu):
             if not vis[k] or (color is not None and g.get("static")):
                 continue
@@ -1139,20 +1140,51 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                     gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, g["ebo"])
                     continue
             if g.get("groups") and color is None and mode == 0:
-                cur = self._draw_groups(p, g, self._group_states(g), cur, alpha)
+                opaque, clear = self._group_split(g)
+                if clear:
+                    later.append((k, g, clear, None))
+                if opaque:
+                    cur = self._draw_groups(p, g, opaque, cur, alpha)
                 continue
             c = color or g["color"]
+            a = 1.0
             if color is None and mode == 0 and self.app.scene.mat_assign:
                 ov = g.get("_ovc")
                 if ov is None or ov[0] != self.app.scene.mat_rev:
                     av = self._assigned_view(g)
-                    ov = g["_ovc"] = (self.app.scene.mat_rev, av["color"] if av else None)
+                    ov = g["_ovc"] = (self.app.scene.mat_rev, av["color"] if av else None,
+                                      float(av.get("alpha", 1.0) or 0.0) if av else 1.0)
                 c = ov[1] or c
+                a = ov[2] if len(ov) > 2 else 1.0
+                if a < 0.999:
+                    later.append((k, g, None, (c, a)))
+                    continue
             if cur[0] != 0:
                 _rUniform1i(l_tex, 0)
             cur = (0, cur[1], cur[2], 0, 0, None, None, None)
             _rUniform4f(l_col, c[0], c[1], c[2], alpha)
             _rDrawElements(TRI, g["count"], UINT, None)
+        if later:
+            # see-through surfaces after the opaque ones: blended, without writing depth (they hide nothing)
+            gl.glEnable(gl.GL_BLEND); gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+            gl.glDepthMask(gl.GL_FALSE)
+            try:
+                for k, g, clear, plain in later:
+                    _rUniform1i(l_base, bases[(g["ri"], g["mi"], g.get("set"))])
+                    _rBindVertexArray(g["vao"])
+                    if clear is not None:
+                        cur = self._draw_groups(p, g, clear, cur, alpha)
+                    else:
+                        (c, a) = plain
+                        if cur[0] != 0:
+                            _rUniform1i(l_tex, 0)
+                        cur = (0, cur[1], cur[2], 0, 0, None, None, None)
+                        _rUniform4f(l_col, c[0], c[1], c[2], alpha * a)
+                        _rDrawElements(TRI, g["count"], UINT, None)
+            finally:
+                gl.glDepthMask(gl.GL_TRUE)
+                if alpha >= 1.0:
+                    gl.glDisable(gl.GL_BLEND)
         _rBindVertexArray(0)
 
     def _wire_ebo(self, g):
@@ -1340,10 +1372,19 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                 tid = self.textures.for_material(md, tile, dirs) if self.show_textures else 0
                 # Maya VP2 shades physically based materials (standardSurface) much darker than lambert/blinn
                 pbr = bool(md.get("pbr"))
+                a = float(md.get("alpha", 1.0) if md.get("alpha") is not None else 1.0)
                 items.append((ctypes.c_void_p(first * 4), count, (1 if tid else 0, float(md.get("weight", 1.0) or 1.0), pbr, tid,
-                                             tile if tid else 0, c[0], c[1], c[2])))
-            dl = g["_dl"] = (dk, items)
+                                             tile if tid else 0, c[0], c[1], c[2], min(1.0, max(0.0, a)))))
+            dl = g["_dl"] = (dk, items, [it for it in items if it[2][8] >= 0.999],
+                             [it for it in items if it[2][8] < 0.999])
         return dl[1]
+
+    def _group_split(self, g):
+        """(opaque, see-through) material groups of a mesh: see-through ones (transmission, opacity, transparency)
+        are drawn after every opaque surface, blended, as Maya's viewport does."""
+        self._group_states(g)
+        dl = g["_dl"]
+        return dl[2], dl[3]
 
     def _draw_groups(self, p, g, items, cur, alpha):
         TRI, UINT = gl.GL_TRIANGLES, gl.GL_UNSIGNED_INT
@@ -1366,7 +1407,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                     gl.glUniform2f(self._uloc(p, "tileOff"), float((tile - 1001) % 10), float((tile - 1001) // 10))
                     gl.glActiveTexture(gl.GL_TEXTURE0)
                 if st[5:] != cur[5:]:
-                    _rUniform4f(l_col, st[5], st[6], st[7], alpha)
+                    _rUniform4f(l_col, st[5], st[6], st[7], alpha * st[8])
                 cur = st
             _rDrawElements(TRI, count, UINT, first)        # first: byte offset (c_void_p) of the group
         return cur

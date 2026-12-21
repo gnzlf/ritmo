@@ -47,6 +47,7 @@ fi
 mkdir -p "$BIN" "$APPS" "$ICONS"
 cat > "$BIN/toolanim" <<EOF
 #!/usr/bin/env bash
+export PYTHONPATH="$ROOT\${PYTHONPATH:+:\$PYTHONPATH}"
 exec "$ROOT/.venv/bin/python" -m ritmo "\$@"
 EOF
 chmod +x "$BIN/toolanim"
@@ -69,7 +70,7 @@ EOF
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" >/dev/null 2>&1 || true
 
 # Qt's window system plugin needs a few system libraries that some distributions leave out
-if command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p | grep -q libxcb-cursor; then
+if command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p | grep libxcb-cursor >/dev/null; then
     echo
     echo "Note: if toolanim does not open, install Qt's system libraries:"
     echo "  Ubuntu/Debian: sudo apt install libxcb-cursor0 libgl1 libegl1"

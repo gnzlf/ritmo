@@ -2215,8 +2215,22 @@ def import_graph_edits(graph, rig_node, report):
             report.append("%s (%s: missing target)" % (nm, mc["cmd"]))
             continue
         try:
-            names[nm] = c = getattr(cmds, mc["cmd"])(tg, obj, maintainOffset=mc["maintainOffset"], name=nm)[0]
-            cmds.setAttr(c + ".offset", *[float(x) for x in nd["values"]["offset"]])
+            if mc["cmd"] == "poleVectorConstraint":
+                names[nm] = c = cmds.poleVectorConstraint(tg, obj, name=nm)[0]
+            else:
+                names[nm] = c = getattr(cmds, mc["cmd"])(tg, obj, maintainOffset=mc["maintainOffset"], name=nm)[0]
+            v = nd["values"]
+            if "offset" in v:
+                off = [float(x) for x in v["offset"]]
+                if mc["cmd"] == "orientConstraint":
+                    off = [math.degrees(x) for x in off]
+                cmds.setAttr(c + ".offset", *off)
+            for i in range(len(tg)):                     # parentConstraint: the offsets toolanim kept
+                for a in ("targetOffsetTranslate", "targetOffsetRotate"):
+                    k = "target[%d].%s" % (i, a)
+                    if k in v:
+                        x = [math.degrees(y) for y in v[k]] if a.endswith("Rotate") else [float(y) for y in v[k]]
+                        cmds.setAttr("%s.%s" % (c, k), *x)
         except Exception as e:
             report.append("%s (%s: %s)" % (nm, mc["cmd"], e))
     real_src = {}                                      # 4. disconnect: remember what really fed the plug in Maya

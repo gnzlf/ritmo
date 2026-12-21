@@ -270,7 +270,7 @@ Los scripts se ejecutan desde *Windows → Script* (con un menú *Examples*), de
 - *Bookmarks* en el time slider (`Ctrl+Shift+K`), que se guardan con la escena.
 
 **Distribución como Maya.**
-- **Arriba:** menús, *Status Line* (menu set, abrir/guardar, undo/redo, tween) y *Shelf* con pestañas *Animation* y *toolanim*.
+- **Arriba:** menús, *Status Line* (menu set, abrir/guardar, undo/redo, tween) y el panel de **AnimKey**: se arrastra por su agarre para acoplarlo en cualquier lado, o con clic derecho > *Tear Off* (también *Windows > Tear Off AnimKey*) queda en su propia ventana. La *Shelf* aparece cuando tiene pestañas (Prism, botones propios).
 - **Izquierda:** Outliner, con pose library, picker, sculpt, dynamics y selection sets en pestañas.
 - **Derecha:** *Channel Box* y *Attribute Editor* en pestañas (`Ctrl+A` cambia entre ellos), y debajo *Anim Layers* / *Display Layers*.
 - **Abajo, a todo el ancho:** *Time Slider* con el frame actual y los controles de reproducción, *Range Slider* (rango de animación y de reproducción, fps y botón de *Auto key*, rojo cuando está activo) y *Command Line* en Python. La barra de estado hace de *Help Line*.

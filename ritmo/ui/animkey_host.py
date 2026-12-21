@@ -1,4 +1,6 @@
-"""AnimKey (github.com/gnzlf/animkey) in toolanim's shelf, in place of the old Animation tab with the Tween slider.
+"""AnimKey (github.com/gnzlf/animkey) in toolanim: its own panel, docked under the shelf by default. Like a Maya
+workspaceControl it can be torn off into a floating window (right click > Tear Off, or drag its grip) and docked on
+any side of the window; toolanim remembers where it was left.
 
 AnimKey is the Maya animation toolbar; toolanim runs it on its maya.cmds compatibility layer, loaded from where it
 is installed for Maya (Documents/maya/AnimKey), so Maya and toolanim share one install and one set of settings.
@@ -11,7 +13,7 @@ import os
 import sys
 import threading
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 WORKSPACE = "AnimKey_Toolbar"
 REPO_URL = "https://github.com/gnzlf/animkey"
@@ -40,10 +42,11 @@ def installed_version():
         return None
 
 
-# ----------------------------------------------------------------------------- the shelf tab
+# ----------------------------------------------------------------------------- the panel
 def build_tab(app):
-    """The shelf's AnimKey tab: AnimKey's toolbar is placed in it when loaded."""
+    """AnimKey's area: its toolbar is placed in it when loaded."""
     page = QtWidgets.QWidget()
+    page.setObjectName("animkeyPage")
     lay = QtWidgets.QHBoxLayout(page)
     lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(2)
     host = QtWidgets.QWidget()
@@ -73,19 +76,82 @@ def build_tab(app):
     return page
 
 
+def build_dock(app):
+    """The AnimKey panel: a dock under the shelf that tears off into its own window and docks on any side."""
+    page = build_tab(app)
+    d = QtWidgets.QDockWidget("AnimKey", app)
+    d.setObjectName("AnimKey")
+    d.setWidget(page)
+    d.setFeatures(QtWidgets.QDockWidget.DockWidgetMovable | QtWidgets.QDockWidget.DockWidgetFloatable |
+                  QtWidgets.QDockWidget.DockWidgetClosable | QtWidgets.QDockWidget.DockWidgetVerticalTitleBar)
+    d.setAllowedAreas(QtCore.Qt.AllDockWidgetAreas)
+    app.addDockWidget(QtCore.Qt.TopDockWidgetArea, d)
+    d.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+    d.customContextMenuRequested.connect(lambda pos: _dock_menu(app, d, d.mapToGlobal(pos)))
+    d.topLevelChanged.connect(lambda floating: _fit(app))
+    app._animkey_dock = d
+    return d
+
+
+def _dock_menu(app, d, gpos):
+    m = QtWidgets.QMenu(d)
+    if d.isFloating():
+        m.addAction("Dock", lambda: dock_back(app))
+    else:
+        m.addAction("Tear Off", lambda: tear_off(app))
+    for name, area in (("Dock Top", QtCore.Qt.TopDockWidgetArea), ("Dock Bottom", QtCore.Qt.BottomDockWidgetArea),
+                       ("Dock Left", QtCore.Qt.LeftDockWidgetArea), ("Dock Right", QtCore.Qt.RightDockWidgetArea)):
+        m.addAction(name, lambda a=area: dock_back(app, a))
+    m.addSeparator()
+    m.addAction("Close", d.close)
+    m.exec(gpos)
+
+
+def tear_off(app):
+    """Maya's Tear Off: AnimKey in its own window, near the mouse."""
+    d = getattr(app, "_animkey_dock", None)
+    if d is None:
+        return
+    d.show()
+    d.setFloating(True)
+    hint = d.widget().sizeHint()
+    d.resize(max(hint.width(), 600), max(hint.height(), 40) + 8)
+    p = QtGui.QCursor.pos()
+    d.move(p.x() - 40, p.y() + 10)
+    d.raise_()
+
+
+def dock_back(app, area=QtCore.Qt.TopDockWidgetArea):
+    d = getattr(app, "_animkey_dock", None)
+    if d is None:
+        return
+    d.setFloating(False)
+    app.addDockWidget(area, d)
+    d.show()
+    _fit(app)
+
+
+def _fit(app, h=None):
+    d = getattr(app, "_animkey_dock", None)
+    if d is None:
+        return
+    from ..mayacompat import ui as mui
+    v = mui.widget(WORKSPACE)
+    if h is None:
+        h = (v.height() or v.sizeHint().height()) if v is not None else 30
+    if not d.isFloating() and app.dockWidgetArea(d) in (QtCore.Qt.TopDockWidgetArea, QtCore.Qt.BottomDockWidgetArea):
+        d.widget().setMinimumHeight(int(h))
+    else:
+        d.widget().setMinimumHeight(0)
+
+
 def _maya_dir():
     from .. import mayacompat
     return mayacompat.maya_app_dir()
 
 
-def _fit_shelf(app, h):
-    tabs = getattr(app, "_shelf_tabs", None)
-    if tabs is not None:
-        tabs.setFixedHeight(max(58, int(h) + tabs.tabBar().sizeHint().height() + 6))
-
-
 def load_into_shelf(app, quiet=False):
-    """Show AnimKey's toolbar in the shelf tab (Windows > AnimKey also lands here)."""
+    """Show AnimKey's toolbar in its panel (Windows > AnimKey also lands here)."""
     from .. import mayacompat
     host = getattr(app, "_animkey_host", None)
     mayacompat.install(app)
@@ -107,15 +173,11 @@ def load_into_shelf(app, quiet=False):
         for w in (getattr(app, "_animkey_msg", None), getattr(app, "_animkey_load_btn", None)):
             if w is not None:
                 w.hide()
-        from ..mayacompat import ui as mui
-        v = mui.widget(WORKSPACE)
-        if v is not None:
-            _fit_shelf(app, v.height() or v.sizeHint().height())
-        tabs = getattr(app, "_shelf_tabs", None)
-        if tabs is not None:
-            i = tabs.indexOf(host.parentWidget())
-            if i >= 0:
-                tabs.setCurrentIndex(i)
+        _fit(app)
+        d = getattr(app, "_animkey_dock", None)
+        if d is not None:
+            d.show()
+            d.raise_()
     return True
 
 

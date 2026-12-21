@@ -5,6 +5,7 @@ plug   "ns:ctrl.tx" / "ns:ctrl.translateX"                      -> (rig index, c
 curve  "ns:ctrl_translateX" (Maya's default animCurve name)     -> the channel's curve on the active layer
 """
 import math
+import uuid as _uuid
 
 from . import app as _app
 
@@ -76,6 +77,22 @@ def node_attrs(ri, node):
     """Keyable channel attribute names of a node, in the rig's order."""
     pre = node + "."
     return [cid[len(pre):] for cid in scene().rigs[ri].rig.channels if cid.startswith(pre)]
+
+
+_UUID_NS = _uuid.UUID("6f1c2b4e-9a57-4d1e-8c3a-2b7f0e5d9a41")
+
+
+def node_uuid(name):
+    """Maya's node UUID: stable for a node (or animCurve) whatever name form a script uses for it, or None."""
+    hit = find_node(name)
+    if hit is not None:
+        key = "node:" + maya_name(*hit)
+    else:
+        c = find_curve(name)
+        if c is None:
+            return None
+        key = "curve:" + curve_name(*c)
+    return str(_uuid.uuid5(_UUID_NS, key)).upper()
 
 
 def find_plug(plug):

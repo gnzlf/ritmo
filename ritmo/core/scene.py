@@ -11,6 +11,20 @@ import numpy as np
 
 from .graph import Rig
 from .animation import AnimCurve
+
+# Listeners of channel edits, called as hook(kind, rig index, channel ids) with kind "value" (a value was set:
+# a drag, the Channel Box, setAttr) or "keys" (keys were written). The maya.cmds layer turns them into Maya's
+# attribute-changed and animCurve-edited callbacks (MNodeMessage / MAnimMessage) that tools like AnimKey use.
+CHANGE_HOOKS = []
+
+
+def _notify(kind, ri, cids):
+    for h in list(CHANGE_HOOKS):
+        try:
+            h(kind, ri, cids)
+        except Exception:
+            import traceback
+            traceback.print_exc()
 from .. import crashlog
 
 
@@ -2009,13 +2023,21 @@ class Scene:
         return self.rigs[ri].channel_value(cid, self.frame)
 
     def set_value(self, ri, cid, value, autokey=False):
-        inst = self.rigs[ri]
-        if inst.is_locked(cid):                # Maya: a locked attribute (or a locked reference) keeps its value
+        if self.rigs[ri].is_locked(cid):       # Maya: a locked attribute (or a locked reference) keeps its value
             return
+        keyed = self._set_value(ri, cid, value, autokey)
+        if CHANGE_HOOKS:
+            _notify("value", ri, (cid,))
+            if keyed:
+                _notify("keys", ri, (cid,))
+
+    def _set_value(self, ri, cid, value, autokey):
+        """Sets the value; True when it wrote a key (autokey)."""
+        inst = self.rigs[ri]
         if cid in inst.muted:
             inst.muted[cid] = value
             self.invalidate()
-            return
+            return False
         ch = inst.rig.channels[cid]
         if ch.minv is not None:
             value = max(ch.minv, value)
@@ -2029,8 +2051,8 @@ class Scene:
                 c.set_key(inst.wt(self.frame, cid), inst.to_layer_value(cid, self.frame, value))
                 self.pending.pop((ri, cid), None)
                 self.invalidate()
-            else:
-                self.pending[(ri, cid)] = value
+                return True
+            self.pending[(ri, cid)] = value
         elif inst.active == 0:
             # dragging an unkeyed control: the rig's other values at this frame stay valid, only this one changes
             memo = getattr(inst, "_vals_memo", None)
@@ -2046,9 +2068,11 @@ class Scene:
             inst.curves[cid].set_key(inst.wt(self.frame, cid), inst.to_layer_value(cid, self.frame, value))
             self.pending.pop((ri, cid), None)
             self.invalidate()
+            return True
         else:
             # additive layer without keys on this channel: the edit stays pending until keyed
             self.pending[(ri, cid)] = value
+        return False
 
     def _rig_subtree(self, inst, name):
         """Controls and mesh indices under a DAG node of a rig (Maya: a layer member hides its children)."""
@@ -2417,6 +2441,8 @@ class Scene:
             c.set_key(inst.wt(frame, cid), inst.to_layer_value(cid, frame, v), tangent)
             self.pending.pop((ri, cid), None)
         self.invalidate()
+        if CHANGE_HOOKS:
+            _notify("keys", ri, tuple(c for c in cids if c in inst.curves))
 
     def delete_keys(self, ri, cids, frame=None):
         frame = self.frame if frame is None else frame

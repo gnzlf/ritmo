@@ -789,9 +789,36 @@ class MFnDependencyNode:
     def isFromReferencedFile(self):
         return True
 
+    def uuid(self):
+        from .bridge import node_uuid
+        u = node_uuid(self._name) if self._name else None
+        if u is None:
+            raise RuntimeError("(kInvalidParameter): Object does not exist")
+        return MUuid(u)
+
     @property
     def namespace(self):
         return self._name.rpartition(":")[0] if self._name else ""
+
+
+class MUuid:
+    def __init__(self, value=None):
+        self._v = str(value or "")
+
+    def asString(self):
+        return self._v
+
+    def valid(self):
+        return bool(self._v)
+
+    def __str__(self):
+        return self._v
+
+    def __eq__(self, o):
+        return str(o) == self._v
+
+    def __hash__(self):
+        return hash(self._v)
 
 
 class MFnDagNode(MFnDependencyNode):
@@ -829,11 +856,63 @@ def _add(event, fn, data=None):
     return cid
 
 
+# callbacks fed by the scene's channel edits (core.scene.CHANGE_HOOKS): {id: (rig index, node, fn, data)} for
+# MNodeMessage.addAttributeChangedCallback, {id: (fn, data)} for MAnimMessage.addAnimCurveEditedCallback
+_ATTR_CB = {}
+_CURVE_CB = {}
+
+
+def _scene_changed(kind, ri, cids):
+    """A value set or keys written on the toolanim scene -> Maya's attribute-changed / animCurve-edited
+    callbacks, called right away as Maya does (during the setAttr, with its message, plug and client data)."""
+    from . import bridge as B
+    if kind == "value" and _ATTR_CB:
+        for cid in cids:
+            node, attr = cid.split(".", 1)
+            plug = None
+            for key, (cri, cnode, fn, data) in list(_ATTR_CB.items()):
+                if cri != ri or cnode != node or key not in _ATTR_CB:
+                    continue
+                if plug is None:
+                    plug = MPlug(B.plug_name(ri, cid))
+                fn(MNodeMessage.kAttributeSet | MNodeMessage.kIncomingDirection, plug, MPlug(), data)
+    elif kind == "keys" and _CURVE_CB:
+        curves = [MObject(B.curve_name(ri, cid)) for cid in cids]
+        if curves:
+            for key, (fn, data) in list(_CURVE_CB.items()):
+                if key in _CURVE_CB:
+                    fn(curves, data)
+
+
+def _hook_scene():
+    from ..core import scene as core_scene
+    if _scene_changed not in core_scene.CHANGE_HOOKS:
+        core_scene.CHANGE_HOOKS.append(_scene_changed)
+
+
+def _unhook_scene():
+    if _ATTR_CB or _CURVE_CB:
+        return
+    from ..core import scene as core_scene
+    if _scene_changed in core_scene.CHANGE_HOOKS:
+        core_scene.CHANGE_HOOKS.remove(_scene_changed)
+
+
+def _new_id():
+    cid = _NEXT[0]; _NEXT[0] += 1
+    return cid
+
+
 class MMessage:
     @staticmethod
     def removeCallback(cid):
         from . import ui
-        ui.kill_job(_CB.pop(int(cid) if not isinstance(cid, int) else cid, None))
+        cid = int(cid) if not isinstance(cid, int) else cid
+        if cid in _ATTR_CB or cid in _CURVE_CB:
+            _ATTR_CB.pop(cid, None); _CURVE_CB.pop(cid, None)
+            _unhook_scene()
+            return
+        ui.kill_job(_CB.pop(cid, None))
 
     @staticmethod
     def removeCallbacks(ids):
@@ -903,8 +982,20 @@ class MNodeMessage(MMessage):
 
     @staticmethod
     def addAttributeChangedCallback(node, fn, data=None):
-        note_unsupported("MNodeMessage.addAttributeChangedCallback")
-        return _add("attributeChanged", fn, data)
+        """fn(msg, plug, otherPlug, clientData) whenever a channel of the node is set (viewport drag, Channel
+        Box, setAttr, autokey), as in Maya."""
+        from . import bridge as B
+        hit = B.find_node(getattr(node, "_name", node) or "")
+        if hit is None:
+            raise RuntimeError("(kInvalidParameter): Object does not exist")
+        cid = _new_id()
+        _ATTR_CB[cid] = (hit[0], hit[1], fn, data)
+        _hook_scene()
+        return cid
+
+    @staticmethod
+    def addNodeDestroyedCallback(node, fn, data=None):
+        return _add("nodeRemoved", lambda *a: fn(node, data))
 
     @staticmethod
     def addNameChangedCallback(node, fn, data=None):

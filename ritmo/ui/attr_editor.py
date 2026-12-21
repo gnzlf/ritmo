@@ -91,7 +91,9 @@ class AttributeEditor(QtWidgets.QWidget):
         self.fields = {}            # cid -> (widget, kind)
         self._key = None
         self._updating = False
-        self.tabs.currentChanged.connect(lambda _i: self.rebuild(force=True))
+        # a tab change made by rebuild itself (tabs removed / added) must not start another rebuild inside it: the
+        # nested one replaced the scroll area's widget while the outer one still built its own (crash on Linux)
+        self.tabs.currentChanged.connect(lambda _i: None if self._updating else self.rebuild(force=True))
 
     # ------------------------------------------------------------------ build
     def showEvent(self, e):
@@ -144,6 +146,12 @@ class AttributeEditor(QtWidgets.QWidget):
             cp.hide()
 
     def rebuild(self, force=False):
+        try:
+            self._rebuild(force)
+        finally:
+            self._updating = False
+
+    def _rebuild(self, force=False):
         self._take_camera_panel()
         self._updating = True
         self.fields = {}

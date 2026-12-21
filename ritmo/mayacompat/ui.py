@@ -308,7 +308,7 @@ EVENTS = {"SelectionChanged", "timeChanged", "playbackRangeChanged", "Undo", "Re
           "NewSceneOpened", "PostSceneRead", "idle", "ToolChanged", "graphEditorChanged", "deleteAll",
           "SceneSaved", "playingBack", "playingBackAuto", "quitApplication", "ChannelBoxLabelSelected",
           "animLayerRebuild", "animLayerRefresh", "DagObjectCreated", "modelEditorChanged",
-          "timeUnitChanged", "BeforeOpen", "BeforeNew", "BeforeSave", "animCurveEdited", "attributeChanged", "linearUnitChanged", "angularUnitChanged", "workspaceChanged"}
+          "timeUnitChanged", "BeforeOpen", "BeforeNew", "BeforeSave", "animCurveEdited", "attributeChanged", "nodeRemoved", "linearUnitChanged", "angularUnitChanged", "workspaceChanged"}
 
 
 class _Job:

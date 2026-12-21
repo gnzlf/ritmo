@@ -412,6 +412,82 @@ class PaneHost(QtWidgets.QWidget):
             a = lm.addAction(label, lambda k=key: self.set_layout(k))
             a.setCheckable(True); a.setChecked(key == self.layout_name)
         m.addAction("Maximize / Restore Pane\tShift+Space", self.toggle_maximize)
+        m.addSeparator()
+        vp = self.panels[slot].vp if slot in self.panels and slot not in self.content else app.viewport
+        m.addAction("Tear Off Copy", lambda: tear_off_copy(app, vp))
+
+
+class TornOffWindow(QtWidgets.QWidget):
+    """Maya's Panels > Tear Off Copy: a copy of a viewport (same camera, same view settings) in its own window.
+    It shows the same scene and follows every edit; closing it frees its viewport."""
+
+    def __init__(self, app, panel):
+        super().__init__(app, QtCore.Qt.Window)
+        self.app, self.panel = app, panel
+        self.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
+        lay = QtWidgets.QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(panel)
+        self.retitle()
+
+    def retitle(self):
+        self.setWindowTitle("Tear Off - %s" % self.panel.vp.cam.name)
+
+    def closeEvent(self, e):
+        vps = getattr(self.app, "all_viewports", [])
+        if self.panel.vp in vps:
+            vps.remove(self.panel.vp)
+        torn = getattr(self.app, "torn_panels", [])
+        if self in torn:
+            torn.remove(self)
+        super().closeEvent(e)
+
+
+_VIEW_ATTRS = ("show_curves", "show_joints", "show_mesh", "show_sets", "show_grid", "floor", "ghosts", "show_trails",
+               "wire", "lit", "show_textures", "shadows", "ssao", "xray", "silhouette", "use_all_lights",
+               "show_film_gate", "show_res_gate", "gate_mask")
+
+
+def _copy_cam(cam):
+    import copy
+    import numpy as np
+    c = copy.copy(cam)
+    for k, v in list(vars(c).items()):
+        if isinstance(v, np.ndarray):
+            setattr(c, k, v.copy())
+        elif isinstance(v, (list, dict)):
+            setattr(c, k, copy.copy(v))
+    return c
+
+
+def tear_off_copy(app, src=None):
+    """A new viewport window looking like `src` (the active pane by default)."""
+    from .viewport import Viewport
+    from .viewpanel import ViewportPanel
+    src = src or app.viewport
+    vp = Viewport(app)
+    vp.poseEdited.connect(app.pose_changed)
+    vp.tool, vp.space = src.tool, src.space
+    vp.persp = _copy_cam(src.persp)
+    if getattr(src, "_persp_cam", None) is not None:
+        vp._persp_cam = _copy_cam(src._persp_cam)
+    vp.scene_cam = src.scene_cam
+    for a in _VIEW_ATTRS:
+        if hasattr(src, a):
+            try:
+                setattr(vp, a, getattr(src, a))
+            except Exception:
+                pass
+    panel = ViewportPanel(app, vp, toolbox=False)
+    panel.torn = True
+    panel.addActions(getattr(app, "vp_actions", []))
+    win = TornOffWindow(app, panel)
+    app.__dict__.setdefault("torn_panels", []).append(win)
+    g = app.geometry()
+    win.resize(max(480, src.width()), max(360, src.height()))
+    win.move(g.x() + 80, g.y() + 80)
+    win.show(); win.raise_()
+    panel.sync()
+    return win
 
 
 class _Handle(QtWidgets.QWidget):

@@ -52,11 +52,16 @@ class MAnimControl:
 class MAnimMessage(MMessage):
     @staticmethod
     def addAnimCurveEditedCallback(fn, data=None):
-        return _add("animCurveEdited", fn, data)
+        """fn(editedCurves, clientData) when keys are written on the scene (autokey, Set Key), as in Maya."""
+        from . import openmaya as om
+        cid = om._new_id()
+        om._CURVE_CB[cid] = (fn, data)
+        om._hook_scene()
+        return cid
 
     @staticmethod
     def addAnimKeyframeEditedCallback(fn, data=None):
-        return _add("animCurveEdited", fn, data)
+        return MAnimMessage.addAnimCurveEditedCallback(fn, data)
 
     @staticmethod
     def addAnimKeyframeEditCheckCallback(fn, data=None):

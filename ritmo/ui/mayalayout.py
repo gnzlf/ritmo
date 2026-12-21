@@ -315,24 +315,21 @@ def build_top(app):
     def dock_toggle(title):
         return lambda: app.toggle_dock(title)
 
-    # AnimKey (github.com/gnzlf/animkey) in place of the old Animation tab and its Tween slider: the same toolbar
-    # as in Maya, loaded from Maya's install, updated from its GitHub releases
+    # AnimKey (github.com/gnzlf/animkey): its own panel (a dock under the shelf) that can be torn off and docked
+    # anywhere, like a Maya workspaceControl. The shelf keeps user / Prism tabs and hides while it has none.
     app.ghost_act = app.vpanel.acts["ghosts"]
     from . import animkey_host
-    tabs.addTab(animkey_host.build_tab(app), "AnimKey")
-    shelf("toolanim", [
-        ("Poses", "Pose library", dock_toggle("Pose Library")),
-        ("Picker", "Picker", dock_toggle("Picker")),
-        ("Sets", "Selection sets", dock_toggle("Selection Sets")),
-        ("Sculpt", "Sculpt layer (tool + panel)", lambda: (app.set_tool("sculpt"), app.toggle_dock("Sculpt", True))),
-        ("Dyn", "Dynamics layer", dock_toggle("Dynamics")),
-        ("Layers", "Animation layers", dock_toggle("Layers")),
-        ("|", "", None),
-        ("Maya", "Open a Maya scene (.ma / .mb)", app.import_maya_shot),
-        ("Export", "Export the animation back to Maya (Ctrl+E)", app.export_anim),
-        ("Script", "Python script editor (Ctrl+Shift+P)", app.open_console),
-    ])
+    animkey_host.build_dock(app)
     sh.addWidget(tabs)
+    app._shelf_bar = sh
+    sync_shelf(app)
+
+
+def sync_shelf(app):
+    """The shelf bar shows while it has tabs (user shelves, Prism)."""
+    tabs, sh = getattr(app, "_shelf_tabs", None), getattr(app, "_shelf_bar", None)
+    if tabs is not None and sh is not None:
+        sh.setVisible(tabs.count() > 0)
 
 
 def add_shelf_button(app, shelf, label, code, tooltip=""):
@@ -344,6 +341,7 @@ def add_shelf_button(app, shelf, label, code, tooltip=""):
         lay = QtWidgets.QHBoxLayout(w); lay.setContentsMargins(2, 2, 2, 2); lay.setSpacing(2)
         lay.addStretch(1)
         idx = tabs.addTab(w, shelf)
+        sync_shelf(app)
     lay = tabs.widget(idx).layout()
 
     def run():
@@ -509,8 +507,11 @@ def dock_setup(app):
     app.setCorner(QtCore.Qt.BottomLeftCorner, QtCore.Qt.LeftDockWidgetArea)
     app.setCorner(QtCore.Qt.BottomRightCorner, QtCore.Qt.RightDockWidgetArea)
     for d in app.findChildren(QtWidgets.QDockWidget):
-        d.setFeatures(QtWidgets.QDockWidget.DockWidgetMovable | QtWidgets.QDockWidget.DockWidgetFloatable |
-                      QtWidgets.QDockWidget.DockWidgetClosable)
+        f = QtWidgets.QDockWidget.DockWidgetMovable | QtWidgets.QDockWidget.DockWidgetFloatable | \
+            QtWidgets.QDockWidget.DockWidgetClosable
+        if d.objectName() == "AnimKey":          # a bar: its grip on the side, like a Maya toolbar
+            f |= QtWidgets.QDockWidget.DockWidgetVerticalTitleBar
+        d.setFeatures(f)
         d.setAllowedAreas(QtCore.Qt.AllDockWidgetAreas)
 
 

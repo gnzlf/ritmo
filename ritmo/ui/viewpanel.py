@@ -342,6 +342,21 @@ class ViewportPanel(QtWidgets.QWidget):
 
         def fill_panels():
             host = getattr(app, "panes", None)
+            if getattr(self, "torn", False):            # a Tear Off Copy window: its own camera choices
+                from . import panes as P
+                panels.clear()
+                panels.addAction("Perspective", lambda: (self.vp.look_through(None), self.vp.set_view("persp"),
+                                                         self.window().retitle()))
+                ortho = panels.addMenu("Orthographic")
+                for v in ("top", "front", "side"):
+                    ortho.addAction(v, lambda v=v: (self.vp.look_through(None), self.vp.set_view(v),
+                                                    self.window().retitle()))
+                lt = panels.addMenu("Look Through")
+                for i, nm in enumerate(app.scene.camera_names()):
+                    lt.addAction(nm, lambda i=i: (self.vp.look_through(app._scene_camera(i)), self.window().retitle()))
+                panels.addSeparator()
+                panels.addAction("Tear Off Copy", lambda: P.tear_off_copy(app, self.vp))
+                return
             if host is not None:
                 host.set_active(getattr(self, "slot", 0))
                 host.fill_panels_menu(panels, getattr(self, "slot", 0))
@@ -350,6 +365,9 @@ class ViewportPanel(QtWidgets.QWidget):
                 lt = panels.addMenu("Look through")
                 lt.aboutToShow.connect(lambda: app._fill_cam_menu(lt))
                 panels.addAction("Default perspective", lambda: app.look_through(-1))
+                from . import panes as P
+                panels.addSeparator()
+                panels.addAction("Tear Off Copy", lambda: P.tear_off_copy(app, self.vp))
         panels.aboutToShow.connect(fill_panels)
         for mn in (view, shading, lighting, show):
             mn.aboutToShow.connect(lambda: getattr(app, "panes", None) and app.panes.set_active(getattr(self, "slot", 0)))

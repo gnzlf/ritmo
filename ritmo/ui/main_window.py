@@ -173,7 +173,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if updater.can_self_update() and os.environ.get("RITMO_NO_UPDATE_CHECK") != "1":
             QtCore.QTimer.singleShot(4000, lambda: self.check_updates(manual=False))
         if os.environ.get("RITMO_NO_STARTUP_SCRIPTS") != "1":
-            # AnimKey in the shelf (like in Maya), and a look for a newer AnimKey on GitHub
+            # AnimKey in its panel (like in Maya), and a look for a newer AnimKey on GitHub
             QtCore.QTimer.singleShot(300, lambda: animkey_host.load_into_shelf(self, quiet=True))
             if os.environ.get("RITMO_NO_UPDATE_CHECK") != "1":
                 QtCore.QTimer.singleShot(6000, lambda: animkey_host.check_async(self, manual=False))
@@ -181,6 +181,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._set_autosave()
         prefs.changed.connect(lambda k: self._set_autosave() if k == "files/autosave" else self.viewport.update())
         mayalayout.restore(self)            # the layout the user left (panels moved, tabbed, floated)
+        mayalayout.sync_shelf(self)
         from .. import api
         api.attach(app=self)                # scripting API: `import toolanim as ta`
         sys.modules.setdefault("toolanim", api)
@@ -447,6 +448,8 @@ class MainWindow(QtWidgets.QMainWindow):
         act(ae, "Picker", lambda: self.toggle_dock("Picker", True))
         act(ae, "Grease Pencil", lambda: self.toggle_dock("Grease Pencil", True))
         act(ae, "AnimKey (Maya toolbar)", self.show_animkey)
+        act(ae, "Tear Off AnimKey", lambda: animkey_host.tear_off(self))
+        act(ae, "Dock AnimKey", lambda: animkey_host.dock_back(self))
         act(ae, "Check for AnimKey Updates…", lambda: animkey_host.check_async(self, manual=True))
         ae.addSeparator()
         act(ae, "Crowd Editor", lambda: self.toggle_dock("Crowd", True))
@@ -705,7 +708,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def show_animkey(self):
         """AnimKey (the Maya animation toolbar) running inside toolanim on the maya.cmds compatibility layer, in
-        the shelf's AnimKey tab. It is loaded from where it is installed for Maya (Documents/maya/AnimKey) and
+        its own panel (dock it anywhere or tear it off). It is loaded from where it is installed for Maya (Documents/maya/AnimKey) and
         shares its settings."""
         animkey_host.load_into_shelf(self)
 
@@ -1294,6 +1297,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 lay.addWidget(b)
             lay.addStretch(1)
             tabs.addTab(w, "Prism")
+            mayalayout.sync_shelf(self)
         self.status.showMessage("Prism %s loaded" % getattr(core, "version", ""), 5000)
 
     def _prism_state(self, kind):

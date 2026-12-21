@@ -388,6 +388,8 @@ def ls(*args, **kw):
                 out.append(B.leaf(a))
     if types:
         out = [o for o in out if nodeType(o) in types]
+    if _has(kw, "uuid"):                            # Maya: the nodes' UUIDs instead of their names
+        out = [u for u in (B.node_uuid(o) for o in out) if u]
     return out
 
 
@@ -1254,6 +1256,154 @@ def animLayer(*args, **kw):
     _unsupported("animLayer", ",".join(kw))
 
 
+def _active_layer_name():
+    s = B.scene()
+    li = int(getattr(s, "active_layer", 0) or 0)
+    if li > 0 and li - 1 < len(s.layers):
+        return s.layers[li - 1].get("name")
+    return "BaseAnimation"
+
+
+def treeView(*args, **kw):
+    """Maya's Animation Layer editor tree ("AnimLayerTabanimLayerEditor"): -query -selectItem gives the layer
+    selected in toolanim's Animation Layers panel."""
+    name = str(args[0]) if args else ""
+    if _q(kw) and "animLayerEditor" in name:
+        if _has(kw, "selectItem", "si"):
+            return [_active_layer_name()] if B.scene().layers else None
+        if _has(kw, "children", "ch"):
+            return ["BaseAnimation"] + [l.get("name") for l in B.scene().layers]
+        return None
+    if _has(kw, "exists", "ex"):
+        return "animLayerEditor" in name
+    _unsupported("treeView", ",".join(kw) or "create")
+
+
+def playblast(*args, **kw):
+    """Maya's playblast to images: the viewport frame by frame, <filename>.####.<png|jpg> (-format image,
+    -compression, -startTime / -endTime or -frame, -width / -height / -percent, -showOrnaments, -framePadding).
+    Returns the file pattern, as Maya. A movie (-format qt / avi / movie) is encoded to MP4 from those frames."""
+    from PySide6 import QtCore, QtGui
+    a = _app()
+    if a is None:
+        _unsupported("playblast", "no viewport")
+    s = a.scene
+    if _has(kw, "activeEditor", "ae"):
+        return "modelPanel4"
+    fmt = str(_flag(kw, "format", "fmt", default="image") or "image")
+    ext = str(_flag(kw, "compression", "c", default="png") or "png").lower()
+    ext = {"jpeg": "jpg", "iff": "png", "tif": "tif", "tiff": "tif"}.get(ext, ext)
+    if ext not in ("png", "jpg", "tif", "bmp"):
+        ext = "png"
+    frames = _flag(kw, "frame", "fr")
+    if frames is not None:
+        frames = [int(round(float(f))) for f in _list(frames)]
+    else:
+        r = B.time_range() or (playbackOptions(q=True, min=True), playbackOptions(q=True, max=True))
+        st = int(round(float(_flag(kw, "startTime", "st", default=r[0]))))
+        en = int(round(float(_flag(kw, "endTime", "et", default=r[1]))))
+        frames = list(range(st, en + 1))
+    pad = int(_flag(kw, "framePadding", "fp", default=4) or 4)
+    filename = _flag(kw, "filename", "f")
+    if not filename:
+        import tempfile
+        filename = os.path.join(tempfile.mkdtemp(prefix="toolanim_playblast_"), "playblast")
+    filename = str(filename)
+    if filename.lower().endswith("." + ext):
+        filename = filename[:-(len(ext) + 1)]
+    folder = os.path.dirname(os.path.abspath(filename)) or "."
+    os.makedirs(folder, exist_ok=True)
+    pct = float(_flag(kw, "percent", "p", default=100) or 100) / 100.0
+    w_, h_ = _flag(kw, "width", "w"), _flag(kw, "height", "h")
+    hud = bool(_flag(kw, "showOrnaments", "os", default=True))
+    vp = a.viewport
+    keep = s.frame
+    old_overlay = getattr(vp, "hide_overlay", False)
+    vp.hide_overlay = not hud
+    q = int(_flag(kw, "quality", "qlt", default=90) or 90)
+    try:
+        for f in frames:
+            s.set_frame(f)
+            vp.update()
+            img = vp.grabFramebuffer()
+            W = int(w_) if w_ else img.width()
+            H = int(h_) if h_ else img.height()
+            W, H = max(1, int(W * pct)), max(1, int(H * pct))
+            if (W, H) != (img.width(), img.height()):
+                img = img.scaled(W, H, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
+            img.save("%s.%0*d.%s" % (filename, pad, f, ext), None, q)
+    finally:
+        vp.hide_overlay = old_overlay
+        s.set_frame(keep)
+        vp.update()
+    if fmt != "image":
+        try:
+            from ..ui import extras
+            mp4 = extras.encode_mp4(a, folder, os.path.basename(filename), frames[0], ext)
+            return mp4
+        except Exception:
+            pass
+    return "%s.%s.%s" % (filename, "#" * pad, ext)
+
+
+def bluePencilFrame(*args, **kw):
+    """-importArchive zip: a Blue Pencil archive becomes toolanim Grease Pencil drawings (one layer per drawing
+    layer, View strokes on the current camera's framing). The vector strokes come from the archive's
+    sketchboard.json (AnimKey's Brush writes it); an archive with only images is not read."""
+    import json
+    import zipfile
+    path = _flag(kw, "importArchive", "ia")
+    if not path:
+        _unsupported("bluePencilFrame", ",".join(kw) or "no flag")
+    a = _app()
+    with zipfile.ZipFile(str(path)) as zf:
+        js = [n for n in zf.namelist() if n.endswith("sketchboard.json")]
+        if not js:
+            _unsupported("bluePencilFrame", "importArchive (images only)")
+        d = json.loads(zf.read(js[0]).decode("utf-8"))
+    from ..ui import grease
+    s = B.scene()
+    g = grease.data(s)
+    vp = a.viewport if a is not None else None
+    cam = vp.cam.name if vp is not None else "persp"
+    cw, ch = float(d.get("canvas_width") or 1920), float(d.get("canvas_height") or 1080)
+    cx, cy, w, h = vp.cam.region(cw / ch) if vp is not None else (0.0, 0.0, 36.0, 36.0 * ch / cw)
+    base = os.path.splitext(os.path.basename(str(path)))[0]
+    layers = {}
+    s.checkpoint()
+    n = 0
+    for fs, strokes in (d.get("frames") or {}).items():
+        if isinstance(strokes, dict):
+            strokes = strokes.get("strokes") or []
+        f = int(fs)
+        for st in strokes:
+            pts = st.get("points") or []
+            if len(pts) < 2:
+                continue
+            ln = st.get("layer", 0)
+            lay = layers.get(ln)
+            if lay is None:
+                col = [float(x) for x in (st.get("color") or [255, 255, 255])[:3]]
+                lay = layers[ln] = {"name": "%s %s" % (base, ln), "color": [c / 255.0 if max(col) > 1 else c for c in col],
+                                    "visible": True, "frames": {}}
+                g["layers"].append(lay)
+            col = [float(x) for x in (st.get("color") or [255, 255, 255, 255])]
+            col = [c / 255.0 for c in col] if max(col) > 1 else col
+            film = [[round(cx + (p["nx"] - 0.5) * w, 4), round(cy - (p["ny"] - 0.5) * h, 4)] for p in pts]
+            lay["frames"].setdefault(f, []).append({
+                "cam": cam, "pts": film, "p": [float(p.get("pressure", 1.0)) for p in pts],
+                "color": col[:3], "width": max(0.5, float(st.get("base_size", 3.0)) * (vp.height() if vp else ch) / ch),
+                "brush": "pencil" if st.get("tool") == "pencil" else "pen", "taper": 0.35, "mat": None,
+                "opacity": float(st.get("opacity", 1.0))})
+            n += 1
+    if a is not None:
+        a.viewport.update()
+        gp = getattr(a, "grease_panel", None)
+        if gp is not None and hasattr(gp, "sync"):
+            gp.sync()
+    return n
+
+
 def listSets(*a, **kw):
     return []
 
@@ -1673,6 +1823,178 @@ def tumbleCtx(*a, **kw):
     if _q(kw):
         return False
     return None
+
+
+def filterCurve(*args, **kw):
+    """Maya's Euler filter on rotation curves (nodes, plugs or animCurve names): each key takes the equivalent
+    rotation, (x+180, 180-y, z+180) and whole turns, closest to the key before, so rotations stop flipping."""
+    import math
+    f = _flag(kw, "filter", "f") or "euler"
+    if f != "euler":
+        _unsupported("filterCurve", "filter %s" % f)
+    want = {}
+    for a in _list(args):
+        a = str(a)
+        hit = B.find_plug(a) if "." in B.leaf(a) else None
+        hit = hit or B.find_curve(a)
+        if hit is not None:
+            ri, cid = hit
+            node, attr = cid.split(".", 1)
+            if attr in ("rotateX", "rotateY", "rotateZ"):
+                want.setdefault((ri, node), set()).add(attr)
+            continue
+        nd = B.find_node(a)
+        if nd is not None:
+            want.setdefault(nd, set()).update(("rotateX", "rotateY", "rotateZ"))
+    if not want:
+        return 0
+    _checkpoint()
+    n = 0
+    pi, tau = math.pi, 2 * math.pi
+    for (ri, node), attrs in want.items():
+        axes = ["%s.%s" % (node, a) for a in ("rotateX", "rotateY", "rotateZ")]
+        curves = [B.curve(ri, c) for c in axes]
+        if not any(c is not None and c.keys for c in curves):
+            continue
+        times = sorted({k.t for c in curves if c is not None for k in c.keys})
+        prev = None
+        for t in times:
+            keyed = [c is not None and any(abs(k.t - t) < 1e-6 for k in c.keys) for c in curves]
+            cur = [c.evaluate(t) if c is not None and c.keys else 0.0 for c in curves]
+            if prev is None:
+                prev = cur
+                continue
+            cands = [cur]
+            if all(keyed):                           # the flipped equivalent needs the three axes keyed here
+                cands.append([cur[0] + pi, pi - cur[1], cur[2] + pi])
+            best, bd = None, None
+            for cand in cands:
+                v = [x + tau * round((p - x) / tau) for x, p in zip(cand, prev)]
+                d = sum((x - p) ** 2 for x, p in zip(v, prev))
+                if bd is None or d < bd - 1e-12:
+                    best, bd = v, d
+            for i, c in enumerate(curves):
+                if keyed[i] and axes[i].split(".", 1)[1] in attrs and abs(best[i] - cur[i]) > 1e-9:
+                    c.set_key(t, best[i])
+                    n += 1
+            prev = [best[i] if keyed[i] else cur[i] for i in range(3)]
+    if n:
+        B.changed(True)
+    return n
+
+
+def _xyz_and_objects(args):
+    nums = [a for a in args if isinstance(a, (int, float))]
+    objs = [str(o) for o in _list([a for a in args if not isinstance(a, (int, float))])]
+    return [float(x) for x in (nums + [0.0, 0.0, 0.0])[:3]], objs or [str(x) for x in ls(sl=True)]
+
+
+def move(*args, **kw):
+    """move x y z [objects] (-relative, -worldSpace / -objectSpace): the selection when no object is given."""
+    v, objs = _xyz_and_objects(args)
+    rel = _has(kw, "relative", "r")
+    for o in objs:
+        if _has(kw, "objectSpace", "os") and rel:
+            import numpy as np
+            m = np.asarray(xform(o, q=True, ws=True, m=True), float).reshape(4, 4)
+            d = np.asarray(v) @ m[:3, :3]
+            cur = xform(o, q=True, ws=True, t=True)
+            xform(o, ws=True, t=[c + x for c, x in zip(cur, d)])
+        elif rel:
+            cur = xform(o, q=True, ws=True, t=True) if _has(kw, "worldSpace", "ws") else getAttr(o + ".translate")[0]
+            new = [c + x for c, x in zip(cur, v)]
+            if _has(kw, "worldSpace", "ws"):
+                xform(o, ws=True, t=new)
+            else:
+                setAttr(o + ".translate", *new)
+        elif _has(kw, "worldSpace", "ws"):
+            xform(o, ws=True, t=v)
+        else:
+            setAttr(o + ".translate", *v)
+
+
+def rotate(*args, **kw):
+    """rotate x y z [objects] (-relative, -objectSpace): degrees, the selection when no object is given."""
+    import numpy as np
+    from ..core import mathutil as mu
+    v, objs = _xyz_and_objects(args)
+    for o in objs:
+        if not _has(kw, "relative", "r"):
+            setAttr(o + ".rotate", *v)
+            continue
+        cur = getAttr(o + ".rotate")[0]
+        try:
+            ro = int(getAttr(o + ".rotateOrder"))
+        except Exception:
+            ro = 0
+        D = mu.euler_to_mat([np.radians(x) for x in v], ro)[:3, :3]
+        C = mu.euler_to_mat([np.radians(x) for x in cur], ro)[:3, :3]
+        R = D @ C if _has(kw, "objectSpace", "os") else C @ D      # row vectors: object space applies first
+        setAttr(o + ".rotate", *[float(np.degrees(x)) for x in mu.rot3_to_euler(R, ro)])
+
+
+def scale(*args, **kw):
+    """scale x y z [objects] (-relative multiplies): the selection when no object is given."""
+    nums = [a for a in args if isinstance(a, (int, float))]
+    v = [float(x) for x in (nums + [1.0, 1.0, 1.0])[:3]]
+    objs = [str(o) for o in _list([a for a in args if not isinstance(a, (int, float))])] or [str(x) for x in ls(sl=True)]
+    for o in objs:
+        if _has(kw, "relative", "r"):
+            cur = getAttr(o + ".scale")[0]
+            v2 = [c * x for c, x in zip(cur, v)]
+        else:
+            v2 = v
+        setAttr(o + ".scale", *v2)
+
+
+def ctxEditMode(*args, **kw):
+    """Maya toggles the manipulator's pivot edit mode (the Insert key): toolanim's move tool has no such mode yet,
+    so it does nothing (listed in the compatibility report)."""
+    note_unsupported("ctxEditMode (no pivot edit mode)")
+    return None
+
+
+def lookThru(*args, **kw):
+    """lookThru [panel] camera: the viewport looks through persp / top / front / side or a scene camera."""
+    a = _app()
+    if a is None or not args:
+        return None
+    if _has(kw, "query", "q"):
+        sc = a.viewport.scene_cam
+        return sc.name if sc is not None else "persp"
+    cam = B.leaf(str(args[-1])).rpartition(":")[2]
+    if cam.endswith("Shape"):
+        cam = cam[:-5]
+    if cam in ("persp", "top", "front", "side"):
+        a.viewport.set_view(cam)
+        a._cam_changed()
+        return None
+    names = list(a.scene.camera_names())
+    hit = next((i for i, n in enumerate(names) if n == cam or n.rpartition(":")[2] == cam or n.split("|")[-1] == cam), None)
+    if hit is None:
+        _unsupported("lookThru", "camera %s" % cam)
+    a.look_through(hit)
+    return None
+
+
+def _visibility(args, on):
+    for a in (_list(args) if args else [x for x in ls(sl=True)]):
+        p = "%s.visibility" % a
+        if objExists(p):
+            try:
+                setAttr(p, 1 if on else 0)
+            except Exception:
+                pass
+
+
+def hide(*args, **kw):
+    """Maya: visibility off on the objects (the selection when none are given)."""
+    _visibility(args, False)
+
+
+def showHidden(*args, **kw):
+    """Maya: visibility on on the objects (the selection when none are given)."""
+    _visibility(args, True)
 
 
 # nodes made by tools on the rigs (clusters, softMods, groups, constraints...) and mesh components

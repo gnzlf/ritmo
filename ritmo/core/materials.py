@@ -160,7 +160,8 @@ def view(mat):
             e = float(a["emission"])
             col = [min(1.0, c + e * ec) for c, ec in zip(col, a.get("emissionColor", [1, 1, 1]))]
         tex = a.get("baseColorTex") or None
-        alpha = sum(a.get("opacity", [1, 1, 1])) / 3.0
+        from .shadeeval import see_through
+        alpha = see_through(sum(a.get("opacity", [1, 1, 1])) / 3.0, a.get("transmission", 0.0))
         return {"name": mat["name"], "color": col, "texture": tex, "pbr": True, "weight": k, "alpha": alpha}
     k = float(a.get("diffuse", 0.8))
     col = [min(1.0, c * k / 0.8 + i) for c, i in zip(a.get("color", [0.5] * 3), a.get("incandescence", [0, 0, 0]))]
@@ -202,15 +203,26 @@ def adopt(scene, md):
 
 def resolve(scene, md, ns=None, dirs=()):
     """The material the viewport draws for a shader of a set / rig: its toolanim edit, else itself."""
-    if not md.get("name") or not (scene.materials or getattr(scene, "shade_nodes", None)):
+    if not md.get("name") or not (scene.materials or getattr(scene, "shade_nodes", None)
+                                  or getattr(scene, "shade_base", None)):
         return md
     from . import shadenet
     m = get(scene, md["name"])
     if m is not None:
         return look(scene, m, dirs)
     nm = shadenet.canon(scene, md["name"], ns)
-    if nm not in shadenet.base(scene) or not shadenet.touched(scene, nm):
+    if nm not in shadenet.base(scene):
         return md
+    if not shadenet.touched(scene, nm):
+        if "alpha" in md:
+            return md
+        from . import shadeeval                       # the shot's own shader: its transparency / transmission
+        cache = scene.__dict__.setdefault("_alpha_cache", {})
+        key = (id(shadenet.base(scene)), nm)
+        a = cache.get(key)
+        if a is None:
+            a = cache[key] = shadeeval.alpha(scene, nm)
+        return md if a >= 1.0 else dict(md, alpha=a)
     return look(scene, nm, dirs)
 
 

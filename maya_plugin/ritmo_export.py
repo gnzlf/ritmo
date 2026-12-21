@@ -139,6 +139,39 @@ def _material_info(sg):
     color = [c_ * w for c_ in color]
     out = {"name": m, "color": color, "texture": tex, "weight": w,
            "pbr": cmds.nodeType(m) in ("standardSurface", "aiStandardSurface", "openPBRSurface", "StingrayPBS")}
+    a = _see_through(m)
+    if a < 1.0:
+        out["alpha"] = a                        # toolanim's viewport draws it blended, as Maya's
+    return _finish_material(out, tex, procedural)
+
+
+def _see_through(m):
+    """Viewport alpha of a shader: opacity / transparency and transmission (as ritmo.core.shadeeval.see_through)."""
+    def num(attr):
+        if not cmds.attributeQuery(attr, node=m, exists=True):
+            return None
+        try:
+            v = cmds.getAttr(m + "." + attr)
+            v = v[0] if isinstance(v, (list, tuple)) else v
+            return sum(v) / float(len(v)) if isinstance(v, (list, tuple)) else float(v)
+        except Exception:
+            return None
+    op = 1.0
+    t = num("transparency")
+    if t is not None:
+        op = 1.0 - t
+    else:
+        o = num("opacity")
+        if o is None:
+            o = num("geometryOpacity")
+        op = 1.0 if o is None else o
+    tr = num("transmission")
+    if tr is None:
+        tr = num("transmissionWeight") or 0.0
+    return max(0.0, min(1.0, op)) * (1.0 - 0.85 * max(0.0, min(1.0, tr)))
+
+
+def _finish_material(out, tex, procedural):
     if tex is None and procedural:
         out["procedural"] = procedural          # baked per mesh by mesh_shading (needs the mesh's UVs)
     return out

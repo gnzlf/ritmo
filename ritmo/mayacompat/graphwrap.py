@@ -68,7 +68,8 @@ def install(C):
         return fn
 
     for k in ("circle", "curve", "group", "spaceLocator", "parent", "cluster", "softMod", "percent", "pointConstraint",
-              "connectAttr", "disconnectAttr", "isConnected", "makeIdentity"):
+              "connectAttr", "disconnectAttr", "isConnected", "makeIdentity", "parentConstraint", "orientConstraint",
+              "scaleConstraint", "container", "rename", "createNode", "joint", "ikHandle", "poleVectorConstraint"):
         W[k] = getattr(G, k)
 
     @cmd
@@ -106,7 +107,11 @@ def install(C):
         comp = [x for x in items if _is_comp(x)]
         if _flag(kw, "clear", "cl"):
             COMPONENTS[:] = []
+            G.clear_joint_parent()
             return old["select"](clear=True)
+        if items and not _flag(kw, "deselect", "d"):        # Maya: a new joint goes under the selected joint
+            g = G.gnode(items[-1])
+            G._LAST_JOINT[0] = g[1]["name"] if g is not None and g[1]["type"] == "joint" else None
         if comp:
             if _flag(kw, "add"):
                 COMPONENTS.extend(c for c in comp if c not in COMPONENTS)
@@ -242,12 +247,55 @@ def install(C):
             return _row(g[1], attr)[0] is not None
         raise RuntimeError("attributeQuery: not available on %s.%s" % (nd, attr))
 
-    @cmd
-    def getAttr(plug, **kw):
+    def _driven_get(node, attr, g):
+        """getAttr of a channel a constraint / connection drives: its evaluated value, as in Maya."""
+        if g is not None:
+            ri, nm = g[0], g[1]["name"]
+        else:
+            hit = B.find_node(node)
+            if hit is None:
+                return None
+            ri, nm = hit
+        if ri is None or not B.scene().rigs[ri].attr_edits.get("graph"):
+            return None
+        full = G.TRANSFORM_PLUGS.get(attr, attr)
+        if full in ("translate", "rotate", "scale"):
+            vs = [G.driven_value(ri, nm, full, i) for i in range(3)]
+            if all(v is None for v in vs):
+                return None
+            cur = _orig_get(node + "." + full)[0]
+            vs = [math.degrees(v) if full == "rotate" and v is not None else v for v in vs]
+            return [tuple(c if v is None else v for v, c in zip(vs, cur))]
+        if full[:-1] in ("translate", "rotate", "scale") and full[-1:] in "XYZ":
+            v = G.driven_value(ri, nm, full[:-1], G._COMP[full[-1]])
+            if v is None:
+                return None
+            return math.degrees(v) if full.startswith("rotate") else v
+        return None
+
+    def _orig_get(plug, **kw):
         node, _, attr = str(plug).partition(".")
         g = G.gnode(node)
         if g is None or _live(g, node, attr):
             return old["getAttr"](plug, **kw)
+        return _tool_get(g, plug, attr, kw)
+
+    @cmd
+    def getAttr(plug, **kw):
+        node, _, attr = str(plug).partition(".")
+        g = G.gnode(node)
+        if not kw:
+            try:
+                dv = _driven_get(node, attr, g)
+            except Exception:
+                dv = None
+            if dv is not None:
+                return dv
+        if g is None or _live(g, node, attr):
+            return old["getAttr"](plug, **kw)
+        return _tool_get(g, plug, attr, kw)
+
+    def _tool_get(g, plug, attr, kw):
         n = g[1]
         ua = (n.get("userAttrs") or {}).get(attr)
         if ua is not None:
