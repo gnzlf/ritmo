@@ -11,6 +11,7 @@ import json
 import os
 
 from PySide6 import QtCore, QtGui, QtWidgets
+from .. import crashlog
 
 ORG, APP = "toolanim", "toolanim"
 
@@ -221,7 +222,7 @@ def load():
             from_dict(json.loads(raw), save=False)
             return
         except Exception:
-            pass
+            crashlog.warn("saved colors not read")
     _update_module()
 
 

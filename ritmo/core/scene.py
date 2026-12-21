@@ -1,6 +1,7 @@
 """Scene: rig instances, animation, frame cache, undo, save/load."""
 import copy
 import json
+import pickle
 import math
 import re
 import os
@@ -10,6 +11,15 @@ import numpy as np
 
 from .graph import Rig
 from .animation import AnimCurve
+from .. import crashlog
+
+
+class _Frozen:
+    """A packed (pickled) part of an undo state; equal parts of consecutive steps share one."""
+    __slots__ = ("blob",)
+
+    def __init__(self, blob):
+        self.blob = blob
 
 
 def _engine_part(edits):
@@ -430,6 +440,13 @@ class RigInstance:
 
     def all_values(self, frame):
         vals = dict(self.static)
+        vals.update(self.anim_values(frame))
+        return vals
+
+    def anim_values(self, frame):
+        """The values that come from curves (and mutes) at frame: all_values without the static channels."""
+        st = self.static
+        vals = {}
         ev = self._ev
         own = {}                                   # channels with their own time warp: their curve time
         if self.warp is not None:
@@ -444,10 +461,23 @@ class RigInstance:
                 continue
             for cid, c in self.layer_curves[li].items():
                 if c.keys:
-                    vals[cid] = vals.get(cid, 0.0) + w * ev(c, own.get(cid, frame) if own else frame)
+                    base = vals[cid] if cid in vals else st.get(cid, 0.0)
+                    vals[cid] = base + w * ev(c, own.get(cid, frame) if own else frame)
         if self.muted:
             vals.update(self.muted)
         return vals
+
+    def _static_arrays(self, sig):
+        """Slots / values of the static channels, built once per static edit (not per frame): a rig has thousands."""
+        key = sig[3:6]
+        b = getattr(self, "_static_memo", None)
+        if b is None or b[0] != key or b[4] is not self.rig:
+            ch = self.rig.channels
+            cids = [c for c in self.static if c in ch]
+            b = self._static_memo = (key, np.fromiter((ch[c].slot for c in cids), np.int64, len(cids)),
+                                     np.fromiter((self.static[c] for c in cids), np.float64, len(cids)),
+                                     {c: i for i, c in enumerate(cids)}, self.rig)
+        return b
 
     def apply(self, frame, pending=None, settle=True):
         rig = self.rig
@@ -457,12 +487,20 @@ class RigInstance:
             memo = getattr(self, "_vals_memo", None)
             sig = self._anim_sig()
             if memo is None or memo[0] != frame or memo[3] != sig:
-                vals = self.all_values(frame)
+                _k, slots, base, index, _r = self._static_arrays(sig)
                 ch = rig.channels
-                pairs = [(ch[c].slot, v) for c, v in vals.items() if c in ch]
-                memo = self._vals_memo = (frame, np.fromiter((p_[0] for p_ in pairs), np.int64, len(pairs)),
-                                          np.fromiter((p_[1] for p_ in pairs), np.float64, len(pairs)), sig,
-                                          {c: i for i, c in enumerate(c for c in vals if c in ch)})
+                vals = base.copy()
+                xs, xv = [], []
+                for c, v in self.anim_values(frame).items():
+                    i = index.get(c)
+                    if i is not None:
+                        vals[i] = v
+                    elif c in ch:
+                        xs.append(ch[c].slot); xv.append(v)
+                if xs:
+                    slots = np.concatenate([slots, np.asarray(xs, np.int64)])
+                    vals = np.concatenate([vals, np.asarray(xv, np.float64)])
+                memo = self._vals_memo = (frame, slots, vals, sig, index)
             rig.prog.V[memo[1]] = memo[2]
             if pending:
                 rig.apply_values(pending)
@@ -675,7 +713,7 @@ class Scene:
                 try:
                     inst.static[cid] = float(ch.get())
                 except Exception:
-                    pass
+                    crashlog.warn("static value of %s not read" % cid)
         inst._import_state = old._import_state
         if old.skin_edits:
             inst.load_skin(old.serialize_skin())
@@ -795,9 +833,18 @@ class Scene:
             return inst.apply_sculpt(inst.rig.snapshot(), frame)
         if len(ris) > 1 and self.eval_mode == "parallel":
             from concurrent.futures import ThreadPoolExecutor
+            import numba
             if not hasattr(self, "_pool"):
                 self._pool = ThreadPoolExecutor(max_workers=8)
-            return dict(zip(ris, self._pool.map(one, ris)))
+            # the cores are shared between the characters: each rig's kernels using every core at once made
+            # the threads fight (4 rigs: 31 ms -> 17 ms per frame). numba's thread count is per thread.
+            share = max(1, (os.cpu_count() or 4) // min(len(ris), 8))
+
+            def one_shared(ri):
+                if numba.get_num_threads() != share:
+                    numba.set_num_threads(min(share, numba.config.NUMBA_NUM_THREADS))
+                return one(ri)
+            return dict(zip(ris, self._pool.map(one_shared, ris)))
         return {ri: one(ri) for ri in ris}
 
     def _assemble(self, frame, use_pending=False, settle=True):
@@ -828,7 +875,7 @@ class Scene:
                         try:
                             hook(ri, sn)
                         except Exception:
-                            pass
+                            crashlog.warn("snapshot hook failed")
         if self.deformers:
             out = self._apply_deformers(frame, out)
         return out
@@ -1715,29 +1762,59 @@ class Scene:
         r._undo_copy = (fp, st)
         return st
 
+    def _freeze(self, key, obj):
+        """A part of an undo state, stored packed (`_Frozen`). When it did not change since the last step the
+        packed bytes of that step are reused: 200 undo steps of an unchanged model cost one copy, not 200.
+        Unpacking gives a new object, so a stored state can never be changed by later edits."""
+        try:
+            blob = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            crashlog.warn("undo: %s copied without packing" % key)
+            return copy.deepcopy(obj)
+        cache = self.__dict__.setdefault("_undo_blobs", {})
+        old = cache.get(key)
+        if old is not None and old.blob == blob:
+            return old
+        cache[key] = fr = _Frozen(blob)
+        return fr
+
     def _state(self):
+        fz = self._freeze
+        crowd = {}
+        if self.crowd:
+            # clips never change once made: shared, not packed
+            crowd = {"clips": list(self.crowd.get("clips", [])),
+                     "rest": fz("crowd", {"sources": self.crowd.get("sources", []), "agents": self.crowd.get("agents", []),
+                                         "seed": self.crowd.get("seed", 1), "visible": self.crowd.get("visible", True),
+                                         "graph": self.crowd.get("graph")})}
         return {"rigs": [self._rig_state(r) for r in self.rigs],
-                "sculpt": [{mi: {f: d.copy() for f, d in keys.items()} for mi, keys in r.sculpt.items()} for r in self.rigs],
-                "skin": [{k: {v: dict(row) for v, row in d.items()} for k, d in r.skin_edits.items()} for r in self.rigs],
-                "timewarps": copy.deepcopy(self.timewarps),
-                "layers": copy.deepcopy(self.layers), "active": self.active_layer,
-                "grease": copy.deepcopy(self.grease), "displayLayers": copy.deepcopy(self.display_layers),
-                "shotLayers": copy.deepcopy(self.shot_layers),
-                "deformers": copy.deepcopy(self.deformers),
-                "constraints": copy.deepcopy(self.constraints),
-                "lights": copy.deepcopy(self.lights),
-                "cams": copy.deepcopy(self.cams), "cameraOverrides": copy.deepcopy(self.camera_overrides),
-                "models": copy.deepcopy(self.models),
-                "materials": copy.deepcopy(self.materials), "matAssign": copy.deepcopy(self.mat_assign),
-                "shadeNodes": copy.deepcopy(self.shade_nodes),
-                "imagePlanes": copy.deepcopy(self.image_planes),
-                # clips never change once made: shared; agents / sources copied
-                "crowd": ({"sources": copy.deepcopy(self.crowd.get("sources", [])), "clips": list(self.crowd.get("clips", [])),
-                           "agents": copy.deepcopy(self.crowd.get("agents", [])), "seed": self.crowd.get("seed", 1),
-                           "visible": self.crowd.get("visible", True),
-                           "graph": copy.deepcopy(self.crowd.get("graph"))} if self.crowd else {}),
-                "sets": copy.deepcopy(self.sets),
-                "attrEdits": [(copy.deepcopy(r.attr_edits), dict(r.muted), r.ref_locked) for r in self.rigs]}
+                "sculpt": fz("sculpt", [r.sculpt for r in self.rigs]),
+                "skin": fz("skin", [r.skin_edits for r in self.rigs]),
+                "timewarps": fz("timewarps", self.timewarps),
+                "layers": fz("layers", self.layers), "active": self.active_layer,
+                "grease": fz("grease", self.grease), "displayLayers": fz("displayLayers", self.display_layers),
+                "shotLayers": fz("shotLayers", self.shot_layers),
+                "deformers": fz("deformers", self.deformers),
+                "constraints": fz("constraints", self.constraints),
+                "lights": fz("lights", self.lights),
+                "cams": fz("cams", self.cams), "cameraOverrides": fz("cameraOverrides", self.camera_overrides),
+                "models": fz("models", self.models),
+                "materials": fz("materials", self.materials), "matAssign": fz("matAssign", self.mat_assign),
+                "shadeNodes": fz("shadeNodes", self.shade_nodes),
+                "imagePlanes": fz("imagePlanes", self.image_planes),
+                "crowd": crowd,
+                "sets": fz("sets", self.sets),
+                "attrEdits": fz("attrEdits", [(r.attr_edits, r.muted, r.ref_locked) for r in self.rigs])}
+
+    @staticmethod
+    def _thaw(state):
+        """An undo state with its packed parts unpacked (new objects, safe to use directly)."""
+        out = {k: (pickle.loads(v.blob) if isinstance(v, _Frozen) else v) for k, v in state.items()}
+        cr = out.get("crowd")
+        if cr and "rest" in cr:
+            rest = pickle.loads(cr["rest"].blob) if isinstance(cr["rest"], _Frozen) else cr["rest"]
+            out["crowd"] = dict(rest, clips=list(cr["clips"]))
+        return out
 
     # a value dragged in a field (ui.dragfield): everything it changes is one undo step
     _drag_undo = None                             # None, "armed" (the next checkpoint counts) or "held" (done)
@@ -1754,6 +1831,7 @@ class Scene:
         self.redo_stack.clear()
 
     def _restore(self, state):
+        state = self._thaw(state)
         self.layers[:] = state["layers"]
         if "grease" in state:
             self.grease = copy.deepcopy(state["grease"])
@@ -2483,6 +2561,8 @@ class Scene:
         data["audio"] = {k: v for k, v in self.audio.items() if not k.startswith("_")} if self.audio else None
         tmp = path + ".tmp"
         import gzip
+        from . import fileformat
+        fileformat.stamp(data)
         with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=5) as f:    # compact + compressed
             json.dump(data, f, separators=(",", ":"))
         os.replace(tmp, path)          # atomic: a crash never leaves a half-written scene
@@ -2580,8 +2660,9 @@ class Scene:
         else:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-        from . import relink
-        self.load_problems = []                       # what could not be found on this computer (shown to the user)
+        from . import relink, fileformat
+        self.load_problems = fileformat.migrate(data)  # older files brought up to date; a newer one is told
+        # load_problems: also what could not be found on this computer (shown to the user)
         self._missing_rigs = []
         self._ref_shot = None
         self._load_base = os.path.dirname(os.path.abspath(path))

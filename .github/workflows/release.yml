@@ -26,6 +26,8 @@ jobs:
         run: |
           v=$(python -c "import ritmo; print(ritmo.__version__)")
           test "v$v" = "${GITHUB_REF_NAME}" || (echo "ritmo.__version__ ($v) != tag ${GITHUB_REF_NAME}"; exit 1)
+      - name: Quick checks (a release with a broken core is not published)
+        run: python tests/ci_quick.py
       - name: Build installer
         run: python packaging/build.py
       - name: Copy for pre-rename installs

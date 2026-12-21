@@ -18,6 +18,7 @@ from . import animkey_host
 from .toolsettings import ToolSettings
 from . import extras
 from ..core import tools
+from .. import crashlog
 from .. import __version__, APP_NAME, SCENE_EXT
 from .. import updater
 
@@ -1432,7 +1433,7 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             mayalayout.save(self)
         except Exception:
-            pass
+            crashlog.warn("window layout not saved")
         super().closeEvent(e)
 
     def goto(self, f):
@@ -1524,7 +1525,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 au["_peaks"], _, au["_rate"] = extras.load_wave_peaks(au["path"])
                 self.audio_player.set_source(au["path"])
             except Exception:
-                pass
+                crashlog.warn("audio not loaded: %s" % au.get("path"))
 
     def playblast_dialog(self):
         base = os.path.splitext(self.scene.path)[0] + "_playblast" if self.scene.path else \
@@ -2288,8 +2289,10 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             self.scene.save(p, set_path=False)
             self.status.showMessage("Autosaved " + p, 2000)
+            crashlog.mark_running(self.scene.path)
         except Exception as e:
-            print("autosave failed:", e)
+            crashlog.warn("autosave failed")
+            self.status.showMessage("Autosave failed: %s" % e, 6000)
 
     # ----------------------------------------------------------------- files
     def load_rig(self, path, namespace=None):
@@ -2302,9 +2305,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _bench(self, inst):
         t0 = time.perf_counter()
-        for _ in range(20):
+        for _ in range(3):                 # only for the status line: 20 runs cost a third of a second per rig
             inst.rig.evaluate()
-        return (time.perf_counter() - t0) / 20
+        return (time.perf_counter() - t0) / 3
 
     def _after_load_light(self):
         """After a reference reload: panels that list controls / rigs."""
@@ -2317,6 +2320,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _after_load(self):
         from ..mayacompat import graphcmds
         graphcmds.reset()
+        crashlog.mark_running(self.scene.path)
         self.rig_vtx, self.rig_vtx_mesh = False, None
         self.maya_event("SceneOpened")
         self._chan_cache = {}
@@ -2711,6 +2715,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 if b:
                     print("backup:", b)
             self.scene.save(p)
+            crashlog.mark_running(self.scene.path)
             self.status.showMessage("Saved " + p, 3000)
             self.setWindowTitle(APP_NAME + " — " + os.path.basename(p))
 
@@ -2841,6 +2846,8 @@ def _autostart_prism(w):
 
 def main(argv=None):
     argv = argv if argv is not None else sys.argv
+    from .. import crashlog
+    crashlog.setup()
     fmt = QtGui.QSurfaceFormat()
     fmt.setVersion(3, 3)
     fmt.setProfile(QtGui.QSurfaceFormat.CompatibilityProfile)
@@ -2853,6 +2860,9 @@ def main(argv=None):
     app.setStyleSheet(theme.STYLE)          # the saved palette (Color Settings)
     w = MainWindow()
     w.show()
+    crashlog.attach(w)
+    crashlog.offer_recovery(w)                 # the last session did not close normally
+    crashlog.mark_running(w.scene.path)
     _autostart_prism(w)
     t0 = time.time()
     for a in argv[1:]:
@@ -2874,4 +2884,6 @@ def main(argv=None):
                 f.write("version %s\nload %.1fs\nrigs %d\n" % (__version__, time.time() - t0, len(w.scene.rigs)))
             app.quit()
         QtCore.QTimer.singleShot(3000, _shot)
-    return app.exec()
+    rc = app.exec()
+    crashlog.mark_closed()
+    return rc

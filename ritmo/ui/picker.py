@@ -11,6 +11,7 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.tools import mirror_name
+from .. import crashlog
 
 SIDE_COLORS = {"L": QtGui.QColor(70, 140, 255), "R": QtGui.QColor(240, 80, 80), "M": QtGui.QColor(240, 210, 60)}
 
@@ -193,7 +194,7 @@ class PickerPanel(QtWidgets.QWidget):
                 with open(p, encoding="utf-8") as f:
                     return json.load(f)
             except Exception:
-                pass
+                crashlog.warn("picker file not read: %s" % p)
         inst = self.app.scene.rigs[ri]               # same rig, same controls: the layout made before
         key = (getattr(inst, "path", None), inst.namespace, tuple(n.name for n in inst.rig.controls))
         if getattr(self, "_auto_memo", (None,))[0] != key:

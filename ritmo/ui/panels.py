@@ -641,17 +641,26 @@ class Outliner(QtWidgets.QWidget):
     def selectedItems(self):
         return self.tree.selectedItems()
 
+    _brushes = {}                       # one brush per colour, shared by the items (a shot lists tens of thousands)
+
+    def _brush(self, key):
+        b = self._brushes.get(key)
+        if b is None:
+            c = QtGui.QColor.fromRgbF(*key) if isinstance(key[0], float) else QtGui.QColor(*key)
+            b = self._brushes[key] = QtGui.QBrush(c)
+        return b
+
     def _item(self, name, kind, ns, color, hidden, key):
         it = QtWidgets.QTreeWidgetItem([name])
         it.setData(0, KIND_ROLE, kind)
         it.setData(0, NS_ROLE, ns)
         it.setData(0, HIDDEN_ROLE, bool(hidden))
         if color:
-            it.setForeground(0, QtGui.QBrush(QtGui.QColor.fromRgbF(*color[:3])))
+            it.setForeground(0, self._brush(tuple(float(x) for x in color[:3])))
         elif kind == "control":
-            it.setForeground(0, QtGui.QBrush(QtGui.QColor(215, 215, 215)))
+            it.setForeground(0, self._brush((215, 215, 215)))
         else:
-            it.setForeground(0, QtGui.QBrush(QtGui.QColor(185, 185, 185)))
+            it.setForeground(0, self._brush((185, 185, 185)))
         it.setData(0, QtCore.Qt.UserRole, key)
         it.setToolTip(0, "%s  —  %s" % (name, KIND_NAMES.get(kind, kind)))
         if key is None:

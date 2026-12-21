@@ -8,6 +8,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from .dragfield import DragInt, DragSpin
 from ..core import crowdgraph as cg
+from .. import crashlog
 
 NODE_W = 170
 HEAD_H = 24
@@ -316,7 +317,7 @@ class CrowdGraphEditor(QtWidgets.QWidget):
         try:
             self.app.scene.checkpoint()
         except Exception:
-            pass
+            crashlog.warn("crowd graph: undo step not recorded")
 
     # ------------------------------------------------------------------ editing
     def create_menu(self, scene_pos, global_pos):

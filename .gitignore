@@ -7,3 +7,4 @@ dist/
 work/
 build_log.txt
 *.spec
+tests/bench_results.csv

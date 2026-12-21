@@ -5,6 +5,7 @@ import numpy as np
 from ..core import materials as mt
 from ..cycles.client import pack
 from .scenecam import res_aspect
+from .. import crashlog
 
 
 def _key_light():
@@ -139,7 +140,7 @@ class Feed:
                 d["metal"] = round(g("metalness", 0.0), 4)
                 d["spec"] = round(min(1.0, .5 * g("specular", 1.0)), 4)
             except Exception:
-                pass
+                crashlog.warn("render material values not read")
         return d
 
     def _gpu_materials(self, g):
