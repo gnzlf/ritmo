@@ -306,6 +306,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addSeparator()
         act(f, "Export Animation to Maya…", self._ctrl_e, "Ctrl+E")
         act(f, "Export to Maya Scene (.ma)…", self.export_maya_scene)
+        act(f, "Export Alembic (Studio Exporter)…", self.open_studio_export)
         act(f, "Collaboration…", lambda: self.toggle_dock("Collaboration", True))
         act(f, "Playblast…", self.playblast_dialog, "Ctrl+Shift+B")
         act(f, "Render View (Cycles)…", self.open_render_view)
@@ -603,12 +604,20 @@ class MainWindow(QtWidgets.QMainWindow):
         act(self.constrain_menu, "Bake Constraints of Selected", self.bake_selected_constraints)
         act(self.constrain_menu, "Delete Constraints of Selected", self.delete_selected_constraints)
 
+        self.cache_menu = mb.addMenu("Cach&e")             # Maya: Cache > Alembic Cache
+        abc = self.cache_menu.addMenu("Alembic Cache")
+        act(abc, "Export All to Alembic…", lambda: self.open_alembic_export(False))
+        act(abc, "Export Selection to Alembic…", lambda: self.open_alembic_export(True))
+        abc.addSeparator()
+        act(abc, "Export with Studio Exporter…", self.open_studio_export)
+
         self.prism_menu = mb.addMenu("&Prism")         # Prism Pipeline (like in Maya); filled when Prism starts
         act(self.prism_menu, "Load Prism", self.load_prism)
 
         # Maya menu sets: File..Windows are always there; the menus after them depend on the set (F2-F5)
-        self.menu_sets = {"Modeling": [msh, em], "Rigging": [self.deform_menu, self.constrain_menu],
-                          "Animation": [k, n, vz, self.deform_menu, self.constrain_menu], "FX": [cm, vz]}
+        self.menu_sets = {"Modeling": [msh, em], "Rigging": [self.deform_menu, self.constrain_menu, self.cache_menu],
+                          "Animation": [k, n, vz, self.deform_menu, self.constrain_menu, self.cache_menu],
+                          "FX": [cm, vz, self.cache_menu]}
         ms_menu = sp.addMenu("Menu Set")
         for key_, name_ in (("F2", "Modeling"), ("F3", "Rigging"), ("F4", "Animation"), ("F5", "FX")):
             act(ms_menu, name_, lambda _=False, m_=name_: self.set_menu_set(m_), key_)
@@ -1383,6 +1392,15 @@ class MainWindow(QtWidgets.QMainWindow):
             vp.scene_cam = prev
             vp.update()
         return fmt
+
+    def open_alembic_export(self, selection):
+        """Cache > Alembic Cache > Export All / Export Selection to Alembic: Maya's own export, Maya's options."""
+        from . import alembic_export
+        return alembic_export.open_options(self, selection)
+
+    def open_studio_export(self):
+        from . import studio_export
+        return studio_export.open_dialog(self)
 
     def open_render_view(self):
         from . import render_view
@@ -2785,6 +2803,11 @@ class MainWindow(QtWidgets.QMainWindow):
             if getattr(self, "_upd_manual", False):
                 msg = ("Could not check for updates:\n%s" % err) if err else "%s %s is up to date." % (APP_NAME, __version__)
                 QtWidgets.QMessageBox.information(self, "Updates", msg)
+            return
+        if sys.platform != "win32":         # the installer is for Windows; on Linux the folder is updated by hand
+            QtWidgets.QMessageBox.information(self, "Updates", "%s %s is available (you have %s).\n\nTo update: git pull "
+                                              "in the toolanim folder (or unpack the new release over it), then run\n"
+                                              "bash packaging/install_linux.sh" % (APP_NAME, info["version"], __version__))
             return
         txt = "%s %s is available (you have %s).\n\n%s\n\nDownload and install now? %s will restart." % (
             APP_NAME, info["version"], __version__, (info.get("notes") or "")[:800], APP_NAME)

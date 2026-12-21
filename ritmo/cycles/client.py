@@ -34,6 +34,8 @@ def find_blender():
     for base in {os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramW6432") or ""}:
         if base:
             found += glob.glob(os.path.join(base, "Blender Foundation", "Blender*", "blender.exe"))
+    if sys.platform != "win32":             # Linux: distribution packages, Steam/snap/flatpak-free tarballs in ~ or /opt
+        found += glob.glob("/opt/blender*/blender") + glob.glob(os.path.expanduser("~/blender*/blender"))
     found = [p for p in found if _version(p) >= MIN_VERSION or _version(p) == (0, 0)]
     return max(found, key=_version) if found else shutil.which("blender")
 

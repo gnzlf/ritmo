@@ -8,7 +8,10 @@ def frozen():
 
 
 def data_dir():
-    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    else:                                   # Linux / macOS: the XDG data folder
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
     from . import APP_NAME
     d = os.path.join(base, APP_NAME)
     os.makedirs(d, exist_ok=True)

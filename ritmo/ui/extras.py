@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import sys
 import shutil
 import subprocess
 import traceback
@@ -296,7 +297,7 @@ def encode_mp4(win, folder, name, start, fmt):
         cmd += ["-ss", "%.3f" % max(off, 0), "-i", audio["path"], "-shortest"]
     cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", mp4]
     try:
-        subprocess.run(cmd, capture_output=True, creationflags=0x08000000, timeout=600)
+        subprocess.run(cmd, capture_output=True, creationflags=0x08000000 if sys.platform == "win32" else 0, timeout=600)
     except Exception as e:
         print("ffmpeg failed:", e)
         return None

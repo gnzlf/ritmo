@@ -1,6 +1,7 @@
 """Maya vs toolanim playblast comparison: same shot, same camera, same resolution, side by side (+ difference)."""
 import glob
 import os
+import sys
 import shutil
 import subprocess
 
@@ -92,7 +93,7 @@ def side_by_side(folder, start, fps, out_mp4, diff=True):
         fc = "[0:v]%s[a];[1:v]%s[b];[a][b]hstack=inputs=2[v]" % (lab("Maya"), lab("toolanim"))
     cmd = [ff, "-y"] + inputs + ["-filter_complex", fc, "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                                  "-crf", "18", out_mp4]
-    r = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000)
+    r = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000 if sys.platform == "win32" else 0)
     if r.returncode != 0:
         lines = [l for l in r.stderr.splitlines() if "rror" in l or "nvalid" in l or "ailed" in l or "No such" in l]
         raise RuntimeError("\n".join(lines) or r.stderr[-1500:])

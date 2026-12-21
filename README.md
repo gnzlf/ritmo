@@ -43,6 +43,22 @@ Desde el PC también sirve: `.venv\Scripts\python packaging\release.py`.
 
 **Compilar localmente:** `.venv\Scripts\python packaging\build.py` genera `dist\toolanim\toolanim.exe` y `dist\toolanimSetup-<versión>.exe` (PyInstaller).
 
+## Instalación (Linux)
+
+Necesita Python 3.11 o más nuevo (probado con 3.13).
+
+```bash
+git clone https://github.com/gnzlf/ritmo.git toolanim && cd toolanim
+bash packaging/install_linux.sh
+```
+
+También sirve el `toolanim-<versión>-linux.tar.gz` de [Releases](https://github.com/gnzlf/ritmo/releases/latest), descomprimido. El script crea `.venv` con las versiones probadas, el comando `toolanim` en `~/.local/bin` y la entrada en el menú de aplicaciones.
+
+- **Actualizar:** `git pull` (o descomprime la versión nueva encima) y vuelve a correr el script.
+- **Desinstalar:** `bash packaging/install_linux.sh --uninstall`. Las escenas y la configuración se mantienen.
+- Si no abre, faltan librerías de Qt: `sudo apt install libxcb-cursor0 libgl1 libegl1` (Ubuntu/Debian).
+- Maya se busca en `/usr/autodesk/maya20*/bin` (o en `RITMO_MAYA_BIN`), y Blender en el PATH o en `/opt/blender*`.
+
 ## Uso
 
 ```powershell

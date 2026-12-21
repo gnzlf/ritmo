@@ -1358,6 +1358,20 @@ if __name__ == "__main__":
             json.dump(ritmo_shading.networks(), fh)
         print("RITMO_SHOT", json.dumps({"shading": sys.argv[3]}))
         sys.exit(0)
+    if sys.argv[1] == "--abc-export":               # Maya's own Alembic export (ritmo_pipeline.native_export)
+        import ritmo_pipeline
+        with open(sys.argv[2], encoding="utf-8") as fh:
+            res = ritmo_pipeline.native_export(json.load(fh))
+        print("RITMO_SHOT", json.dumps(res))
+        sys.stdout.flush()
+        os._exit(0)
+    if sys.argv[1] == "--studio-export":            # rebuild the shot, then the studio's exporter (ritmo_pipeline)
+        import ritmo_pipeline
+        with open(sys.argv[2], encoding="utf-8") as fh:
+            res = ritmo_pipeline.studio_export(json.load(fh))
+        print("RITMO_SHOT", json.dumps(res))
+        sys.stdout.flush()
+        os._exit(0)                                   # batch Maya can hang on exit after an export
     if sys.argv[1] == "--build":
         with open(sys.argv[2], encoding="utf-8") as fh:
             print("RITMO_SHOT", json.dumps(build_scene(json.load(fh))))

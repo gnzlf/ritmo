@@ -2896,6 +2896,41 @@ class Scene:
                 self.set_rig_loaded(self.rigs.index(inst), False)
         self._unload_after_load = []
 
+    def export_sculpt(self, start=None, end=None):
+        """The sculpt layer baked for Maya: per mesh, the world offset of every sculpted vertex at every frame of
+        the range (the layer's deltas follow the deformed surface, so each frame has its own offsets).
+        [{"namespace", "mesh", "nv", "frames": [[frame, [vertex...], [dx, dy, dz, ...]]]}]"""
+        from .sculpt import interp, to_world
+        lo = int(self.start if start is None else start)
+        hi = int(self.end if end is None else end)
+        out = []
+        for inst in self.rigs:
+            if not inst.sculpt or not inst.sculpt_on or inst.sculpt_weight == 0.0:
+                continue
+            meshes = {mi: {"namespace": inst.namespace, "mesh": inst.rig.meshes[mi].get("name"),
+                           "nv": int(inst.rig.meshes[mi].get("n") or 0), "frames": []}
+                      for mi, keys in inst.sculpt.items() if keys and mi < len(inst.rig.meshes)}
+            if not meshes:
+                continue
+            for f in range(lo, hi + 1):
+                inst.apply(f, None, True)
+                snap = inst.rig.snapshot()
+                for mi, e in meshes.items():
+                    d = interp(inst.sculpt[mi], inst.wt(f))
+                    if d is None or mi >= len(snap["mesh"]):
+                        continue
+                    P = np.asarray(snap["mesh"][mi], float)
+                    if P.ndim != 2 or len(P) != len(d):
+                        continue
+                    W = to_world(inst.topo(mi), P, d) * inst.sculpt_weight
+                    nz = np.nonzero(np.abs(W).sum(1) > 1e-7)[0]
+                    if len(nz):
+                        e["frames"].append([f, nz.tolist(), W[nz].round(6).ravel().tolist()])
+            out += [e for e in meshes.values() if e["frames"]]
+        if out:
+            self.invalidate()                     # the rigs were evaluated at other frames
+        return out
+
     def export_animation(self, path):
         """Write .ranim.json that ritmo_maya.import_animation() applies in Maya."""
         data = {"format": "ritmo-anim", "version": 1, "fps": self.fps, "start": self.start, "end": self.end, "rigs": []}
@@ -2903,6 +2938,9 @@ class Scene:
             data["animStart"], data["animEnd"] = self.anim_range
         if self.deformers:
             data["deformers"] = self.export_deformers()
+        sculpt = self.export_sculpt()
+        if sculpt:
+            data["sculpt"] = sculpt
         data["displayLayers"] = self.export_display_layers()
         lo, hi = self.start, self.end
         from . import timewarp

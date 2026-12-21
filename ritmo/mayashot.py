@@ -15,10 +15,16 @@ def _plugin_dir():
 
 
 def find_maya(exe="mayapy.exe"):
+    if sys.platform != "win32":
+        exe = exe[:-4] if exe.endswith(".exe") else exe
     env = os.environ.get("RITMO_MAYA_BIN")
     if env and os.path.exists(os.path.join(env, exe)):
         return os.path.join(env, exe)
-    pats = [r"C:\Program Files\Autodesk\Maya20*\bin\%s" % exe, r"C:\Program Files\Autodesk\Maya*\bin\%s" % exe]
+    if sys.platform == "win32":
+        pats = [r"C:\Program Files\Autodesk\Maya20*\bin\%s" % exe, r"C:\Program Files\Autodesk\Maya*\bin\%s" % exe]
+    else:                                   # Linux installs (/usr/autodesk/maya2024/bin), macOS bundles
+        pats = ["/usr/autodesk/maya20*/bin/%s" % exe, "/usr/autodesk/maya*/bin/%s" % exe,
+                "/Applications/Autodesk/maya20*/Maya.app/Contents/bin/%s" % exe]
     found = sorted({p for pat in pats for p in glob.glob(pat)}, reverse=True)
     return found[0] if found else None
 
@@ -48,7 +54,7 @@ def _key(path, extra=""):
 def _run(mayapy, args, timeout):
     script = os.path.join(_plugin_dir(), "ritmo_shot.py")
     r = subprocess.run([mayapy, script] + args, capture_output=True, text=True, timeout=timeout,
-                       creationflags=0x08000000)
+                       creationflags=0x08000000 if sys.platform == "win32" else 0)
     try:                       # keep Maya's output for troubleshooting
         with open(os.path.join(cache_dir(), "last_mayapy.log"), "w", encoding="utf-8", errors="replace") as fh:
             nl = chr(10)
@@ -136,6 +142,55 @@ def build_maya_scene(scene, out, mayapy=None, timeout=3600):
         out += ".ma"
     out = os.path.abspath(out)
     tmp = tempfile.mkdtemp(prefix="toolanim_maya_")
+    spec = _build_spec(scene, out, tmp)
+    spec_path = os.path.join(tmp, "build.json")
+    with open(spec_path, "w", encoding="utf-8") as fh:
+        json.dump(spec, fh)
+    return _run(mayapy, ["--build", spec_path], timeout)
+
+
+def studio_export(scene, tool_dir, module, sets=(), slack=True, export_root=None, comment="", mayapy=None,
+                  timeout=4 * 3600):
+    """Export the shot's Alembics with the studio's Maya exporter (tool_dir / module), in batch Maya: the Maya
+    shot is rebuilt with toolanim's animation, then the exporter runs as its EXPORT button does. Every export
+    set of the shot when `sets` is empty. export_root: write there instead of the shot's publish folders.
+    Returns {"sets": [{"set", "ok", "version", "path" | "error"}], "frames", "build"}."""
+    import tempfile
+    mayapy = mayapy or find_mayapy()
+    if not mayapy:
+        raise RuntimeError("Maya (mayapy.exe) was not found on this computer.")
+    shot = (scene.maya_reference or {}).get("scene")
+    if not shot:
+        raise RuntimeError("this scene was not opened from a Maya shot: the exporter needs the shot's file")
+    tmp = tempfile.mkdtemp(prefix="toolanim_export_")
+    spec = {"build": _build_spec(scene, os.path.join(tmp, "rebuilt.ma"), tmp), "shot": shot,
+            "tool_dir": tool_dir, "module": module, "sets": list(sets or ()), "slack": bool(slack),
+            "export_root": export_root, "comment": comment}
+    spec_path = os.path.join(tmp, "export.json")
+    with open(spec_path, "w", encoding="utf-8") as fh:
+        json.dump(spec, fh)
+    return _run(mayapy, ["--studio-export", spec_path], timeout)
+
+
+def alembic_export(scene, path, options=None, roots=None, mayapy=None, timeout=4 * 3600):
+    """Maya's own Alembic export (Cache > Alembic Cache > Export All / Export Selection to Alembic) of the toolanim
+    scene: batch Maya rebuilds it (the Maya shot it came from, or a new scene with its rigs referenced) and runs
+    AbcExport with the options of Maya's dialog (ritmo_pipeline.DEFAULTS). roots: [[namespace, name, kind]] for
+    Export Selection (kind "control" or "mesh"), None for Export All. Returns {"file", "job", "frames", ...}."""
+    import tempfile
+    mayapy = mayapy or find_mayapy()
+    if not mayapy:
+        raise RuntimeError("Maya (mayapy.exe) was not found on this computer.")
+    tmp = tempfile.mkdtemp(prefix="toolanim_abc_")
+    spec = {"build": _build_spec(scene, os.path.join(tmp, "rebuilt.ma"), tmp), "file": os.path.abspath(path),
+            "options": dict(options or {}), "roots": roots}
+    spec_path = os.path.join(tmp, "abc.json")
+    with open(spec_path, "w", encoding="utf-8") as fh:
+        json.dump(spec, fh)
+    return _run(mayapy, ["--abc-export", spec_path], timeout)
+
+
+def _build_spec(scene, out, tmp):
     anim = os.path.join(tmp, "anim.ranim.json")
     rigs = []
     for r in scene.rigs:
@@ -163,10 +218,7 @@ def build_maya_scene(scene, out, mayapy=None, timeout=3600):
     if norm(out) in {norm(p) for p in [spec["shot"]] + [r["source"] for r in rigs] + [x["path"] for x in sets] if p}:
         raise RuntimeError("the Maya scene must be saved to a new file, not over the shot or a referenced file")
     scene.export_animation(anim)
-    spec_path = os.path.join(tmp, "build.json")
-    with open(spec_path, "w", encoding="utf-8") as fh:
-        json.dump(spec, fh)
-    return _run(mayapy, ["--build", spec_path], timeout)
+    return spec
 
 
 def open_maya_scene(scene, progress=print, mayapy=None):

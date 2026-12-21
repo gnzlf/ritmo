@@ -1146,6 +1146,7 @@ def import_animation(path=None, namespace=None):
     a, b = data.get("start", 1), data.get("end", 100)
     cmds.playbackOptions(animationStartTime=min(a, data.get("animStart", a)), animationEndTime=max(b, data.get("animEnd", b)))
     cmds.playbackOptions(minTime=a, maxTime=b)
+    sculpted = import_sculpt(data.get("sculpt") or [], namespace)
     made = import_deformers(data.get("deformers") or [], namespace)
     import_display_layers(data.get("displayLayers") or {}, namespace)
     cons = import_constraints(data.get("constraints") or [], namespace)
@@ -1183,7 +1184,7 @@ def import_animation(path=None, namespace=None):
     if cons:
         print("toolanim: constraints: %s" % ", ".join(cons))
     global LAST_IMPORT
-    LAST_IMPORT = {"missing": missing, "driven": driven, "blended": blended}
+    LAST_IMPORT = {"missing": missing, "driven": driven, "blended": blended, "sculpt": sculpted}
     if driven:
         print("toolanim: %d channels driven in Maya were left as they are: %s" % (len(driven), driven[:10]))
     print("toolanim: applied %d curves%s%s" % (count, (", missing: %s" % missing[:10]) if missing else "",
@@ -1828,6 +1829,53 @@ def _set_channel(node, attr, e, offset=0.0):
             cmds.setAttr(node + "." + attr, e["static"][attr] - offset)
         except Exception:
             pass
+
+
+def import_sculpt(defs, namespace=None):
+    """The sculpt layer of toolanim, baked per frame: a blendShape after the mesh's other deformers with one target
+    per frame (the offsets of that frame) keyed 0 / 1 / 0 around it, so every frame gets exactly the shape toolanim
+    shows and in-between times blend the two neighbours. Returns the blendShape nodes made."""
+    import re
+    made = []
+    for e in defs:
+        shape = _find_mesh(e.get("namespace"), e.get("mesh"), namespace)
+        if not shape:
+            print("toolanim: sculpt: mesh %s:%s not found" % (e.get("namespace"), e.get("mesh")))
+            continue
+        nv = cmds.polyEvaluate(shape, vertex=True)
+        if e.get("nv") and nv != e["nv"]:
+            print("toolanim: sculpt: %s has %d vertices in Maya, %d in toolanim: skipped" % (shape, nv, e["nv"]))
+            continue
+        xf = (cmds.listRelatives(shape, parent=True, fullPath=True) or [shape])[0]
+        base_name = re.sub(r"[^A-Za-z0-9_]", "_", "toolanimSculpt_" + shape.split("|")[-1].split(":")[-1])
+        try:
+            bs = cmds.blendShape(shape, name=base_name, after=True)[0]
+        except TypeError:
+            bs = cmds.blendShape(shape, name=base_name, frontOfChain=False)[0]
+        for i, (f, idx, vals) in enumerate(e["frames"]):
+            M = cmds.getAttr(xf + ".worldInverseMatrix", time=f)        # row vectors: object = world . M
+            R = [M[0:3], M[4:7], M[8:11]]
+            pts = []
+            for k in range(len(idx)):
+                x, y, z = vals[3 * k], vals[3 * k + 1], vals[3 * k + 2]
+                pts.append((x * R[0][0] + y * R[1][0] + z * R[2][0],
+                            x * R[0][1] + y * R[1][1] + z * R[2][1],
+                            x * R[0][2] + y * R[1][2] + z * R[2][2], 1.0))
+            item = "%s.inputTarget[0].inputTargetGroup[%d].inputTargetItem[6000]" % (bs, i)
+            cmds.setAttr(item + ".inputPointsTarget", len(pts), *pts, type="pointArray")
+            comps = ["vtx[%d]" % v for v in idx]
+            cmds.setAttr(item + ".inputComponentsTarget", len(comps), *comps, type="componentList")
+            w = "%s.weight[%d]" % (bs, i)
+            cmds.setAttr(w, 0.0)
+            try:
+                cmds.aliasAttr(("sculpt_f%d" % f).replace("-", "m"), w)
+            except Exception:
+                pass
+            for t, v in ((f - 1, 0.0), (f, 1.0), (f + 1, 0.0)):
+                cmds.setKeyframe(bs, attribute="weight[%d]" % i, time=t, value=v,
+                                 inTangentType="linear", outTangentType="linear")
+        made.append(bs)
+    return made
 
 
 def import_deformers(defs, namespace=None):
