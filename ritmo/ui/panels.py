@@ -61,13 +61,76 @@ class ChannelBox(QtWidgets.QTableWidget):
         return nice
 
     # Maya's channel box colours: (background, text)
+    # (Maya's table: Channel Box colors. Animation clip = Light Orange, used for toolanim's time warps)
     STATE_COLORS = {"locked": ((92, 104, 116), (200, 200, 200)), "blend": ((140, 190, 130), (20, 20, 20)),
-                    "constraint": ((110, 160, 220), (20, 20, 20)), "connected": ((241, 241, 165), (20, 20, 20)),
-                    "expression": ((204, 153, 255), (20, 20, 20)), "driven": ((90, 140, 200), (20, 20, 20)),
-                    "nonkeyable": ((60, 60, 60), (170, 170, 170)), "muted": ((203, 143, 72), (20, 20, 20))}
+                    "constraint": ((128, 186, 238), (20, 20, 20)), "connected": ((241, 241, 165), (20, 20, 20)),
+                    "expression": ((204, 153, 255), (20, 20, 20)), "driven": ((80, 125, 215), (20, 20, 20)),
+                    "nonkeyable": ((60, 60, 60), (170, 170, 170)), "muted": ((203, 143, 72), (20, 20, 20)),
+                    "layer": ((92, 176, 92), (20, 20, 20)), "warp": ((240, 182, 112), (20, 20, 20))}
     STATE_TIPS = {"locked": "locked", "blend": "blended (pairBlend: keys + constraint, blendParent)",
                   "constraint": "driven by a constraint", "connected": "connected to another node",
-                  "expression": "driven by an expression", "driven": "set driven key", "nonkeyable": "non-keyable"}
+                  "expression": "driven by an expression", "driven": "set driven key", "nonkeyable": "non-keyable",
+                  "muted": "muted", "layer": "animated on another animation layer",
+                  "warp": "keys played through a time warp"}
+
+    def _channel_states(self, inst, ri):
+        """{channel id: state} of what drives a channel besides its own keys: toolanim's constraints (blended when
+        the channel is keyed too, as Maya's pairBlend), nodes connected by scripts / tools (graph edits),
+        other animation layers, time warps. Built once per refresh."""
+        from ..core.constraints import DRIVES
+        s = self.app.scene
+        g0 = inst.attr_edits.get("graph") or {}
+        key = (inst._anim_sig(), len(g0.get("connect") or ()), len(g0.get("nodes") or ()),
+               tuple((c.get("name"), c.get("type")) for c in getattr(s, "constraints", ()) or ()), inst.active,
+               id(inst.warp), len(inst.layer_curves))
+        memo = inst.__dict__.get("_cb_states")
+        if memo is not None and memo[0] == key:
+            return memo[1]
+        out = {}
+        for c in getattr(s, "constraints", ()) or ():
+            if c.get("driven", [None])[0] != inst.namespace:
+                continue
+            node = c["driven"][1]
+            for a in DRIVES.get(c.get("type"), ()):
+                cid = "%s.%s" % (node, a)
+                out[cid] = "blend" if inst.layer_curves[0].get(cid) is not None and inst.layer_curves[0][cid].keys \
+                    else "constraint"
+        g = inst.attr_edits.get("graph") or {}
+        types = {n["name"]: n.get("type", "") for n in g.get("nodes") or ()}
+        comp_attr = {"translate": "translate", "rotate": "rotate", "scale": "scale"}
+        for con in g.get("connect") or ():
+            src, dst, plug, comp = con[0], con[3], con[4], con[5]
+            base = comp_attr.get(plug)
+            attr = (base + "XYZ"[comp]) if base and 0 <= comp < 3 else plug
+            cid = "%s.%s" % (dst, attr)
+            if cid not in inst.rig.channels:
+                continue
+            t = types.get(src, "")
+            if t.endswith("Constraint"):
+                st = "blend" if inst.layer_curves[0].get(cid) is not None and inst.layer_curves[0][cid].keys else "constraint"
+            elif t.startswith("animCurveU") or t == "blendWeighted":
+                st = "driven"
+            elif t == "expression":
+                st = "expression"
+            elif t == "pairBlend":
+                st = "blend"
+            else:
+                st = "connected"
+            out.setdefault(cid, st)
+        if len(inst.layer_curves) > 1:
+            for li, curves in enumerate(inst.layer_curves):
+                if li == inst.active:
+                    continue
+                for cid, c in curves.items():
+                    if c is not None and c.keys:
+                        out.setdefault(cid, "layer")
+        if inst.warp is not None:
+            winst, whole, cids = inst.warp
+            for cid, c in inst.curves.items():
+                if c is not None and c.keys and (whole or cid in cids):
+                    out.setdefault("~warp:" + cid, "warp")
+        inst.__dict__["_cb_states"] = (key, out)
+        return out
 
     @staticmethod
     def _node_rows(inst, name):
@@ -176,6 +239,7 @@ class ChannelBox(QtWidgets.QTableWidget):
                         keep.select(self.model().index(i, 0), self.model().index(i, 1))
                 self.selectionModel().select(keep, QtCore.QItemSelectionModel.ClearAndSelect)
         s = self.app.scene
+        states = {}
         for i, (ri, cid, an) in enumerate(self.rows):
             item = self.item(i, 1)
             if cid is None and an and an[0] == "__header__":
@@ -215,10 +279,23 @@ class ChannelBox(QtWidgets.QTableWidget):
                 item.setText(txt)
             c = s.rigs[ri].curves.get(cid)
             fg = _theme.qcolor("cb_text")
+            if ri not in states:
+                states[ri] = self._channel_states(inst_, ri)
+            drive = states[ri].get(cid)
+            warped = c is not None and c.keys and "~warp:" + cid in states[ri]
+            tip = ""
             if inst_.is_locked(cid):                     # locked here (Lock Selected) or a locked reference
                 bg, fg = (QtGui.QColor(*x) for x in self.STATE_COLORS["locked"])
+                tip = "locked"
             elif cid in inst_.muted:
                 bg, fg = (QtGui.QColor(*x) for x in self.STATE_COLORS["muted"])
+                tip = "muted"
+            elif drive in ("constraint", "blend", "connected", "driven", "expression"):
+                bg, fg = (QtGui.QColor(*x) for x in self.STATE_COLORS[drive])
+                tip = self.STATE_TIPS[drive]
+            elif warped:
+                bg, fg = (QtGui.QColor(*x) for x in self.STATE_COLORS["warp"])
+                tip = self.STATE_TIPS["warp"]
             elif (ri, cid) in s.pending:
                 bg = QtGui.QColor(*CHANGED); fg = QtGui.QColor(20, 20, 20)
             elif c and c.key_at(s.frame):
@@ -227,8 +304,14 @@ class ChannelBox(QtWidgets.QTableWidget):
                 bg = QtGui.QColor(*KEYED); fg = QtGui.QColor(20, 20, 20)
             elif cid in getattr(self, "_blend", ()):
                 bg = QtGui.QColor(*self.STATE_COLORS["blend"][0]); fg = QtGui.QColor(20, 20, 20)
+                tip = self.STATE_TIPS["blend"]
+            elif drive == "layer":
+                bg, fg = (QtGui.QColor(*x) for x in self.STATE_COLORS["layer"])
+                tip = self.STATE_TIPS["layer"]
             else:
                 bg = _theme.qcolor("ui_field")           # Maya field grey (#2b2b2b), Color Settings
+            if item.toolTip() != tip:
+                item.setToolTip(tip)
             if cid in inst_.attr_edits.get("nonkeyable", ()) and not inst_.is_locked(cid):
                 fg = QtGui.QColor(160, 160, 160)
             item.setBackground(bg)
@@ -616,6 +699,11 @@ class Outliner(QtWidgets.QWidget):
         self.show_ns.setToolTip("Show namespaces on every node (Maya: Display > Namespaces)")
         self.show_ns.toggled.connect(lambda _: self.tree.viewport().update())
         top.addWidget(self.show_ns)
+        self.only_cons = QtWidgets.QToolButton(); self.only_cons.setText("Cns"); self.only_cons.setCheckable(True)
+        self.only_cons.setToolTip("Show only the constraints made in this scene (not the ones of the referenced rigs): "
+                                  "select one to key its weights / blend")
+        self.only_cons.toggled.connect(lambda _: self.rebuild())
+        top.addWidget(self.only_cons)
         self.show_shapes = QtWidgets.QToolButton(); self.show_shapes.setText("Shapes"); self.show_shapes.setCheckable(True)
         self.show_shapes.setToolTip("Show the shape nodes under their transforms (Maya: Display > Shapes)")
         self.show_shapes.toggled.connect(lambda _: self.rebuild())
@@ -667,10 +755,48 @@ class Outliner(QtWidgets.QWidget):
             it.setFlags(it.flags() & ~QtCore.Qt.ItemIsSelectable)
         return it
 
+    def _scene_constraints(self):
+        """Only the constraints made in this scene: toolanim's (their weights and blend are keyable channels) and
+        the ones scripts / tools added on the rigs (graph edits), under the object each one drives."""
+        s = self.app.scene
+        cr = s.constraint_rig() if hasattr(s, "constraint_rig") else None
+        drv = {c["name"]: c["driven"] for c in getattr(s, "constraints", ()) or ()}
+        if cr is not None:
+            cri = s.rigs.index(cr)
+            for n in cr.rig.controls:
+                d = drv.get(n.name)
+                it = self._item(n.name, "constraint", "", None, False, (cri, n.name))
+                it.setToolTip(0, "%s  —  constrains %s" % (n.name, "%s:%s" % tuple(d) if d else "?"))
+                it.setData(0, VIS_ROLE, True)
+                it.setData(0, OBJ_ROLE, ("node", cri, n.name))
+                self.items[(cri, n.name)] = it
+                self.tree.addTopLevelItem(it)
+        for ri, inst in enumerate(s.rigs):
+            g = inst.attr_edits.get("graph") or {}
+            cons = [n for n in g.get("nodes") or () if str(n.get("type", "")).endswith("Constraint")]
+            for n in cons:
+                mc = n.get("mayaCmd") or {}
+                it = self._item(n["name"], "constraint", inst.namespace, None, False, None)
+                it.setToolTip(0, "%s  —  %s on %s:%s" % (n["name"], n.get("type"), inst.namespace, mc.get("object", "?")))
+                it.setData(0, OBJ_ROLE, ("node", ri, n["name"]))
+                it.setData(0, QtCore.Qt.UserRole + 7, (ri, n["name"]))     # its Attribute Editor
+                self.tree.addTopLevelItem(it)
+        if not self.tree.topLevelItemCount():
+            it = QtWidgets.QTreeWidgetItem(["(no constraints made in this scene)"])
+            it.setFlags(QtCore.Qt.NoItemFlags)
+            self.tree.addTopLevelItem(it)
+
     def rebuild(self):
         self._updating = True
         self.tree.clear()
         self.items = {}
+        if self.only_cons.isChecked():
+            self._scene_constraints()
+            self._updating = False
+            if self.search.text():
+                self._filter(self.search.text())
+            self.sync()
+            return
         node_items = {}                 # (namespace, node) -> item: where constraints made in toolanim go
         only = self.only_ctrls.isChecked()
         import re as _re

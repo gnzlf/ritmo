@@ -1,6 +1,6 @@
 # toolanim scripting API
 
-Generated from `ritmo/api.py` (toolanim 0.14.6). Inside toolanim: *Windows > General Editors > Script Editor*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
+Generated from `ritmo/api.py` (toolanim 0.14.7). Inside toolanim: *Windows > General Editors > Script Editor*, the *Command Line*, or any `.py` run from the script editor; `ta` and `toolanim` are already imported.
 
 ```python
 import toolanim as ta
@@ -48,6 +48,12 @@ Outside the program (no window) the same commands work on a scene of their own:
 - [Help](#help)
 
 ## Scene
+
+### `ta.export_alembic(path, start=None, end=None, step=1.0, selection=False, uv=True, normals=True, strip_namespaces=False)`
+
+Write an Alembic cache (.abc) of the characters' deformed meshes and the polygon models, without Maya
+(Cache > Alembic Cache > Export All / Selection). start / end: frames (None = the playback range).
+Returns {"file", "frames", "meshes", "samples"}.
 
 ### `ta.export_animation(path)`
 

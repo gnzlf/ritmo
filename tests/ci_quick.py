@@ -26,6 +26,7 @@ TESTS = [
     ("test_parity.py", HERO, os.path.join(ROOT, "samples", "hero_poses.json")),
     ("test_api.py", HERO),
     ("test_fileformat.py",),
+    ("test_cycles_find.py",),
 ]
 RIG = "<rig>"                       # replaced by the --rig file
 RIG_TESTS = [

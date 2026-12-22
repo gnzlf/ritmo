@@ -502,6 +502,24 @@ def export_obj(path, nodes=None, frame=None):
     return path
 
 
+@command("Scene")
+def export_alembic(path, start=None, end=None, step=1.0, selection=False, uv=True, normals=True,
+                   strip_namespaces=False):
+    """Write an Alembic cache (.abc) of the characters' deformed meshes and the polygon models, without Maya
+    (Cache > Alembic Cache > Export All / Selection). start / end: frames (None = the playback range).
+    Returns {"file", "frames", "meshes", "samples"}."""
+    from .io import alembic_write
+    s = _scene()
+    roots = None
+    if selection:
+        a = _app()
+        from .ui.alembic_export import selection_roots
+        roots = selection_roots(a) if a is not None else None
+    o = {"range": 3, "start": s.start if start is None else start, "end": s.end if end is None else end,
+         "step": step, "uvWrite": uv, "noNormals": not normals, "stripNamespaces": strip_namespaces}
+    return alembic_write.export_scene(s, path, o, roots)
+
+
 @command("Tools")
 def create_nurbs(kind="sphere", size=1.0, position=None, **params):
     """Maya Create > NURBS Primitives: "sphere", "cylinder", "cone", "plane", "torus", "circle" (Maya defaults

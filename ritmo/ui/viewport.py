@@ -306,6 +306,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         self.brush_pos = None
         # Maya: controls are hidden by the geometry in front of them; X-Ray controls draws them through it
         self.xray_controls = False
+        self.xray = False             # Maya: Shading > X-Ray, the geometry see-through
         self.select_visible = False    # Rumba: box selection only picks controls that are not hidden by meshes
         self.maya_lighting = True      # Shading > Maya default lighting (light from the camera, like Maya / a playblast)
         self.maya_gain = 1.0
@@ -882,6 +883,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                               "path": m.get("path", m["name"]), "pid": spid,
                               "pivot": pr["pivot"], "anim": m.get("anim"),
                               "vis": m.get("vis"),
+                              "deform": m if m.get("deform") else None, "remap": pr["remap"],
                               "parts": {x.split(":")[-1] for x in m.get("path", m["name"]).split("/") if x}})
 
     # ------------------------------------------------------------------ helpers
@@ -937,6 +939,28 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         self._pal_key, self._pal_bases = key, bases
         return bases
 
+    def _upload_deformed(self, gs):
+        """Animated caches of the sets (Alembic / USD / FBX meshes that deform or move): their points at this frame
+        replace the loaded ones on the graphics card (once per frame)."""
+        from ..io import animcache
+        sc = self.app.scene
+        t = round(float(scene_time(sc, sc.frame)) / float(sc.fps or 24.0), 6)
+        for g in gs:
+            if g.get("_dft") == t:
+                continue
+            g["_dft"] = t
+            md = g["deform"]
+            P = animcache.points(md, t)
+            if P is None:
+                continue
+            N = animcache.normals(md, P)
+            rm = g["remap"]
+            buf = np.ascontiguousarray(np.concatenate([P[rm].reshape(-1), N[rm].reshape(-1)]), np.float32)
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, g["dvbo"])
+            gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, buf.nbytes, buf)
+            g["bbox"] = _box_corners(P.min(0), P.max(0))
+            g["_deformed"] = P
+
     def _palette_layout(self, snaps):
         """Where every mesh's matrices live in the palette buffer. Built once per mesh list: set objects that
         never move keep a constant identity row, so a frame only rewrites what changes."""
@@ -970,7 +994,8 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                 rows.append(np.zeros((n, 16), np.float32))
                 base += n
         lay = {"key": key, "bases": bases, "data": np.ascontiguousarray(np.vstack(rows), np.float32) if rows else None,
-               "var_static": var_static, "rig_pal": rig_pal, "dyn": dyn}
+               "var_static": var_static, "rig_pal": rig_pal, "dyn": dyn,
+               "deform": [g for g in self.mesh_gpu if g.get("static") and g.get("deform") is not None]}
         self._pal_layout = lay
         return lay
 
@@ -981,6 +1006,8 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             data[row] = self.set_matrix(g).astype(np.float32).reshape(16)
         for row, n, g in lay["rig_pal"]:
             data[row:row + n] = np.asarray(snaps[g["ri"]]["mesh"][g["mi"]], np.float32).reshape(-1, 16)
+        if lay["deform"]:
+            self._upload_deformed(lay["deform"])
         for g in lay["dyn"]:
             sn = snaps[g["ri"]]
             pts = sn["mesh"][g["mi"]]
@@ -1293,7 +1320,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         """World boxes of the set objects {k: (8, 4)}: they only move with their overrides / Alembic motion, so
         they are kept while a control is dragged and otherwise refreshed at most every half second."""
         sc = self.app.scene
-        anim = any(g.get("anim") is not None for g in self.mesh_gpu if g.get("static"))
+        anim = any(g.get("anim") is not None or g.get("deform") is not None for g in self.mesh_gpu if g.get("static"))
         key = (id(self.mesh_gpu), len(self.mesh_gpu), sc.frame if anim else None)
         memo = getattr(self, "_sbox_memo", None)
         now = time.perf_counter()
@@ -1534,11 +1561,19 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             self.crowd.draw(vp, self.app.scene.frame, getattr(self.app, "crowd_sel", ()), self.frustum_culling)
             if self.wire:
                 gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
-        if snaps:
+        if snaps or self.mesh_gpu:             # sets / props / caches show without a character too
             if self.show_mesh:
                 if self.wire:
                     gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_LINE)
-                self._draw_meshes(snaps, vp)
+                if self.xray and not self.wire:
+                    # Maya's Shading > X-Ray: the geometry see-through; it writes no depth, so the controls, joints
+                    # and everything behind it stay visible (and pickable)
+                    gl.glEnable(gl.GL_BLEND); gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+                    gl.glDepthMask(gl.GL_FALSE)
+                    self._draw_meshes(snaps, vp, alpha=0.35)
+                    gl.glDepthMask(gl.GL_TRUE); gl.glDisable(gl.GL_BLEND)
+                else:
+                    self._draw_meshes(snaps, vp)
                 if self.wire:
                     gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
             if self.ghosts:
@@ -2201,30 +2236,57 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             d2 = float(np.dot(c - o, c - o)) - tb * tb
             h = math.sqrt(max(R2 - d2, 0.0))
             q = o + r_ * (tb - h if float(np.dot(st["grab"] - c, n)) >= 0 else tb + h)
-            a, b = st["grab"] - c, q - c
+            # step by step from the previous point (not from the grab): the turn goes on past 180 degrees
+            prev = st.get("grab_prev", st["grab"])
+            st["grab_prev"] = q
+            a, b = prev - c, q - c
             a = a / max(np.linalg.norm(a), 1e-9); b = b / max(np.linalg.norm(b), 1e-9)
             w = np.cross(a, b)
             s = float(np.linalg.norm(w))
             if s > 1e-7:
-                st["D"] = mu.axis_angle_mat(w / s, math.atan2(s, float(np.dot(a, b))))[:3, :3]
-            else:
-                st["D"] = np.identity(3)
+                st["D"] = st["D"] @ mu.axis_angle_mat(w / s, math.atan2(s, float(np.dot(a, b))))[:3, :3]
             return st["D"], 0.0
         if d["axis"] == 4:
-            # trackball: the drag direction on screen turns the control around the perpendicular screen axis
-            dm = m - st["last"]
+            # Maya's free rotation (virtual trackball): the point grabbed on the sphere follows the mouse, step by
+            # step, so a drag across the sphere tumbles it and a drag around its edge rolls it about the view
+            # axis. Outside the sphere the drag goes on turning it (a full turn and more while the button is held).
+            prev = st["last"]
             st["last"] = m
-            L = float(np.linalg.norm(dm))
-            if L > 1e-6:
-                c = gf[0]
-                vinv = np.linalg.inv(self.cam.view())
-                right = vinv[0, :3] / np.linalg.norm(vinv[0, :3])
-                up = vinv[1, :3] / np.linalg.norm(vinv[1, :3])
-                n = self.cam.eye() - c; n /= max(np.linalg.norm(n), 1e-9)
-                mw = right * dm[0] - up * dm[1]
-                w = np.cross(n, mw)
-                if np.linalg.norm(w) > 1e-9:
-                    st["D"] = st["D"] @ mu.axis_angle_mat(w / np.linalg.norm(w), L / st["r_px"])[:3, :3]
+            if float(np.linalg.norm(m - prev)) < 1e-6:
+                return st["D"], 0.0
+            c = gf[0]
+            vinv = np.linalg.inv(self.cam.view())
+            right = vinv[0, :3] / np.linalg.norm(vinv[0, :3])
+            up = vinv[1, :3] / np.linalg.norm(vinv[1, :3])
+            n = self.cam.eye() - c; n /= max(np.linalg.norm(n), 1e-9)
+            r = st["r_px"]; cc = st["center"]
+
+            def on_sphere(p):
+                v = np.array([(p[0] - cc[0]) / r, -(p[1] - cc[1]) / r])
+                L2 = float(v @ v)
+                if L2 <= 1.0:
+                    return np.array([v[0], v[1], math.sqrt(1.0 - L2)]), True
+                v = v / math.sqrt(L2)
+                return np.array([v[0], v[1], 0.0]), False
+            a, ina = on_sphere(prev)
+            b, inb = on_sphere(m)
+            axis_v = np.cross(a, b)
+            ang = math.atan2(float(np.linalg.norm(axis_v)), float(np.clip(a @ b, -1, 1)))
+            if not (ina and inb):
+                # beyond the edge: the part of the drag along the edge rolls (done above), the part away from it
+                # keeps tumbling as at the edge
+                dm = (m - prev) / r
+                radial = np.array([b[0], -b[1]])
+                rad = float(dm @ radial)
+                if abs(rad) > 1e-9:
+                    mw2 = np.array([b[0], b[1], 0.0]) * (rad / max(abs(rad), 1e-12))
+                    ax2 = np.cross(np.array([0.0, 0.0, 1.0]), mw2)
+                    if np.linalg.norm(ax2) > 1e-9:
+                        Wax = (right * ax2[0] + up * ax2[1] + n * ax2[2])
+                        st["D"] = st["D"] @ mu.axis_angle_mat(Wax / np.linalg.norm(Wax), abs(rad))[:3, :3]
+            if np.linalg.norm(axis_v) > 1e-9 and ang > 1e-9:
+                w = right * axis_v[0] + up * axis_v[1] + n * axis_v[2]
+                st["D"] = st["D"] @ mu.axis_angle_mat(w / np.linalg.norm(w), ang)[:3, :3]
             return st["D"], 0.0
         ax = self._rot_axis(d["axis"], gf)
         if st.get("px_per_rad", 0.0) > 4.0:
@@ -2378,7 +2440,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             j = int(np.argmin(d)) if len(d) else -1
             if j < 0 or d[j] >= radius:
                 return None
-            if not self.xray_controls and self.show_mesh and self.sel_mask["geometry"]:
+            if not self.xray_controls and not self.xray and self.show_mesh and self.sel_mask["geometry"]:
                 # geometry selectable: the mesh in front wins over a control hidden behind it. With the geometry
                 # mask off (default) a click goes through the body to the curve, like Maya
                 near = np.nonzero(d < radius)[0]
@@ -3291,6 +3353,10 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         # the rest of the shot comes from the cache (a crowd shot must not stall the first drag event)
         scene = self.app.scene
         sel_ris = sorted({ri for ri, _n in self.app.selection})
+        for ri in sel_ris:                # incremental evaluation for the drag (with autokey nothing is "pending")
+            prog = getattr(scene.rigs[ri].rig, "prog", None)
+            if prog is not None and not getattr(prog, "_partial_ready", True):
+                prog.prepare_partial()
         snaps = list(scene.snapshot(scene.frame))
         for ri, sn in scene._eval_rigs(scene.frame, sel_ris, True, True).items():
             snaps[ri] = sn

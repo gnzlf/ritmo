@@ -1,5 +1,11 @@
 [
  {
+  "name": "export_alembic",
+  "category": "Scene",
+  "signature": "ta.export_alembic(path, start=None, end=None, step=1.0, selection=False, uv=True, normals=True, strip_namespaces=False)",
+  "doc": "Write an Alembic cache (.abc) of the characters' deformed meshes and the polygon models, without Maya\n(Cache > Alembic Cache > Export All / Selection). start / end: frames (None = the playback range).\nReturns {\"file\", \"frames\", \"meshes\", \"samples\"}."
+ },
+ {
   "name": "export_animation",
   "category": "Scene",
   "signature": "ta.export_animation(path)",

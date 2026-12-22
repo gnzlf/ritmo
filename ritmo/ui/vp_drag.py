@@ -350,16 +350,27 @@ class DragMixin:
                 self.poseEdited.emit(False)
                 self.update()
                 return
+            per_item = self.space == "local" and d["axis"] < 3 and len(d["items"]) > 1
             for it in d["items"]:
                 node = it["node"]
                 ro = int(node.values.get("rotateOrder", 0) or 0)
+                Di = D
+                if per_item:
+                    # Maya, Object space with several objects: each turns about its OWN axis by the same angle (two
+                    # mirrored clavicles both go up), not all about the first one's axis
+                    ax = np.asarray(it["world"], float)[d["axis"], :3]
+                    n_ = float(np.linalg.norm(ax))
+                    if n_ > 1e-9:
+                        Di = mu.axis_angle_mat(ax / n_, ang)[:3, :3]
                 r0 = np.array([it["vals"].get(k, 0.0) for k in ("rx", "ry", "rz")])
                 R = mu.euler_to_mat(r0, ro)[:3, :3]
                 JO = mu.euler_to_mat(np.asarray(node.values.get("jointOrient", [0, 0, 0]), float))[:3, :3] if node.type == "joint" else np.identity(3)
                 A = mu.normalize_rows(it["A"].copy())
-                Rn = R @ JO @ A @ D @ A.T @ JO.T
-                e = np.array(mu.rot3_to_euler(Rn, ro))
-                e = r0 + (e - r0 + math.pi) % (2 * math.pi) - math.pi  # closest to previous
+                Rn = R @ JO @ A @ Di @ A.T @ JO.T
+                # closest to the value of the previous step (not of the drag start): a long drag goes past 180
+                # degrees without the channels jumping, so keys made from it do not turn back
+                e = mu.euler_closest(Rn, ro, it.get("e_prev", r0))
+                it["e_prev"] = e
                 for i, k in enumerate(("rx", "ry", "rz")):
                     if k in it["chans"]:
                         scene.set_value(it["ri"], it["chans"][k], float(e[i]))

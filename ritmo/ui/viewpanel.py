@@ -149,6 +149,11 @@ def _icon(kind, size=22, color=QtGui.QColor(215, 215, 215)):
         path = QtGui.QPainterPath(QtCore.QPointF(s * 0.12, s * 0.5))
         path.cubicTo(QtCore.QPointF(s * 0.3, s * 0.2), QtCore.QPointF(s * 0.45, s * 0.75), QtCore.QPointF(s * 0.6, s * 0.55))
         p.drawPath(path)
+    elif kind == "xraymesh":
+        # a translucent body
+        p.setPen(QtGui.QPen(QtGui.QColor(220, 220, 220, 200), 1.2)); p.setBrush(QtGui.QColor(200, 200, 200, 70))
+        p.drawRoundedRect(QtCore.QRectF(s * 0.28, s * 0.12, s * 0.44, s * 0.76), s * 0.16, s * 0.16)
+        p.drawLine(QtCore.QPointF(s * 0.28, s * 0.62), QtCore.QPointF(s * 0.72, s * 0.62))
     elif kind == "xray":
         # a control circle seen through a translucent body
         p.setPen(QtCore.Qt.NoPen); p.setBrush(QtGui.QColor(200, 200, 200, 90))
@@ -315,6 +320,7 @@ class ViewportPanel(QtWidgets.QWidget):
         view.addSeparator()
         self.cam_settings = view.addMenu("Camera Settings")      # filled below with the gate / pan-zoom toggles
         shading = self.menu.addMenu("Shading")
+        toggle("xraymesh", "X-Ray (see through the geometry)", "xray", "xraymesh", shading)
         toggle("xray", "X-Ray Controls (see controls through the geometry)", "xray_controls", "xray", shading)
         toggle("selvis", "Select Visible Only (box selection ignores hidden controls)", "select_visible", "selvis", shading)
         lighting = self.menu.addMenu("Lighting")
@@ -414,7 +420,7 @@ class ViewportPanel(QtWidgets.QWidget):
         dm = QtWidgets.QMenu(b); dm.aboutToShow.connect(lambda: dof.fill_menu(dm, self.vp))
         b.setMenu(dm); b.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup); b.setMinimumWidth(42)     # the arrow: focus and amount
         divider()
-        for key in ("xray", "selvis"):
+        for key in ("xraymesh", "xray", "selvis"):
             btn(key)
         divider()
         for key in ("controls", "joints", "mesh", "sets"):
@@ -449,6 +455,7 @@ class ViewportPanel(QtWidgets.QWidget):
                     "mesh": "show_mesh", "sets": "show_sets", "floor": "floor", "ghosts": "ghosts", "trails": "show_trails",
                     "mayalight": "maya_lighting", "selvis": "select_visible", "grid": "show_grid",
                     "filmgate": "show_film_gate", "resgate": "show_res_gate", "gatemask": "gate_mask",
-                    "panzoom": "pan_zoom_ui", "dof": "show_dof", "alllights": "use_all_lights", "xray": "xray_controls"}[k]
+                    "panzoom": "pan_zoom_ui", "dof": "show_dof", "alllights": "use_all_lights", "xray": "xray_controls",
+                    "xraymesh": "xray"}[k]
             if a.isChecked() != bool(getattr(self.vp, attr)):
                 a.blockSignals(True); a.setChecked(bool(getattr(self.vp, attr))); a.blockSignals(False)

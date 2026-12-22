@@ -248,3 +248,24 @@ def as_mat(v):
     if a.size == 16:
         return a.reshape(4, 4)
     return np.identity(4)
+
+
+def euler_closest(m3, order, prev):
+    """Euler angles of rotation m3 closest to prev (radians): of the two equivalent solutions (first and last axes
+    + 180, the middle one 180 - b) and their whole turns, the nearest. Keeps a rotation continuous past 180 degrees
+    while it is dragged, like Maya (rx goes on to 270, 360... instead of jumping to -90)."""
+    import math as _m
+    o = ORDERS[int(order)]
+    idx = {"x": 0, "y": 1, "z": 2}
+    i, j, k = idx[o[0]], idx[o[1]], idx[o[2]]
+    e = np.array(rot3_to_euler(m3, order), float)
+    alt = e.copy()
+    alt[i] += _m.pi; alt[k] += _m.pi; alt[j] = _m.pi - e[j]
+    prev = np.asarray(prev, float)
+    best, bd = None, None
+    for cand in (e, alt):
+        c = cand + 2 * _m.pi * np.round((prev - cand) / (2 * _m.pi))
+        d = float(np.sum((c - prev) ** 2))
+        if bd is None or d < bd - 1e-12:
+            best, bd = c, d
+    return best

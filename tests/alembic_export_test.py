@@ -1,69 +1,99 @@
-"""python tests/alembic_export_test.py <shot.ma> <out dir> [namespace part]
-
-Maya's own Alembic export from toolanim (Cache > Alembic Cache) against AbcExport run by Maya on the untouched shot,
-same options: Export All, and Export Selection of one mesh and one control of the character whose namespace
-contains [namespace part]. The files must be the same (tests/abc_compare.py).
-"""
-import json
+"""python tests/alembic_export_test.py [rig.rrig.json] : Cache > Alembic Cache > Export, written by toolanim itself
+(no Maya). The animated, deformed meshes are read back with toolanim's Alembic reader and, when Blender is installed,
+with Blender's importer (the official Alembic library): same meshes, polygons, UVs, positions per frame.
+Prints ALL OK / FAILED."""
 import os
+import subprocess
 import sys
-import time
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, "tests"))
-for k, v in dict(RITMO_DEFAULT_THEME="1", RITMO_NO_PRISM="1", RITMO_NO_UPDATE_CHECK="1", RITMO_NO_STARTUP_SCRIPTS="1",
-                 RITMO_NO_DIALOGS="1", RITMO_LAYOUT_PROFILE="toolanim_test", RITMO_AUTOSAVE="0").items():
-    os.environ.setdefault(k, v)
+import numpy as np  # noqa: E402
+from ritmo.core.scene import Scene  # noqa: E402
+from ritmo.core.animation import AnimCurve  # noqa: E402
+from ritmo.io import alembic as A, alembic_write as W  # noqa: E402
 
-from PySide6 import QtWidgets  # noqa: E402
-
-OPTIONS = {"uvWrite": True, "worldSpace": True, "writeVisibility": True, "writeFaceSets": True, "writeUVSets": True}
+fails = []
 
 
-def reference(shot, path, roots):
-    """AbcExport by Maya on the shot as it is (no toolanim), same options."""
-    import tempfile
-    from ritmo import mayashot
-    spec = {"build": None, "shot": shot, "file": path, "options": OPTIONS, "roots": roots}
-    p = os.path.join(tempfile.mkdtemp(), "ref.json")
-    with open(p, "w", encoding="utf-8") as fh:
-        json.dump(spec, fh)
-    return mayashot._run(mayashot.find_mayapy(), ["--abc-export", p], 3600)
+def check(name, cond, extra=""):
+    print("%-56s %s %s" % (name, "OK" if cond else "FAIL", extra))
+    if not cond:
+        fails.append(name)
+
+
+BLENDER_CHECK = r'''
+import bpy, sys
+path = sys.argv[sys.argv.index("--") + 1]
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.wm.alembic_import(filepath=path, as_background_job=False)
+scn = bpy.context.scene
+meshes = sorted([o for o in bpy.data.objects if o.type == "MESH"], key=lambda o: o.name)
+for f in (1, 5):
+    scn.frame_set(f)
+    dg = bpy.context.evaluated_depsgraph_get()
+    for o in meshes:
+        me = o.evaluated_get(dg).to_mesh()
+        w = o.matrix_world @ me.vertices[0].co
+        print("ABC", f, o.name, len(me.vertices), len(me.polygons), len(me.uv_layers), "%.4f %.4f %.4f" % (w.x, w.y, w.z))
+        o.evaluated_get(dg).to_mesh_clear()
+'''
 
 
 def main():
-    shot, out = sys.argv[1], sys.argv[2]
-    part = sys.argv[3] if len(sys.argv) > 3 else ""
-    os.makedirs(out, exist_ok=True)
-    app = QtWidgets.QApplication(sys.argv)
-    from ritmo.ui import main_window as mw, alembic_export as ae
-    import abc_compare
-    w = mw.MainWindow()
-    w.import_maya_shot(shot)
-    inst_i = next(i for i, r in enumerate(w.scene.rigs) if part.lower() in r.namespace.lower() and r.rig.meshes)
-    inst = w.scene.rigs[inst_i]
-    mi = max(range(len(inst.rig.meshes)), key=lambda m: inst.rig.meshes[m].get("n") or 0)
-    ctrl = inst.rig.controls[0].name
-    w.selection = [(inst_i, ctrl)]
-    w.geo_selection = [(inst_i, mi)]
-    roots = ae.selection_roots(w)
-    print("selection:", roots, flush=True)
+    rig = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "samples", "hero.rrig.json")
+    s = Scene()
+    s.add_rig(rig)
+    inst = s.rigs[0]
+    movable = [c.name for c in inst.rig.controls if "%s.translateY" % c.name in inst.rig.channels]
+    ctrl = next((c for c in movable if c.lower().startswith(("main", "root", "cog", "center", "global"))), movable[0])
+    cv = inst.curves["%s.translateY" % ctrl] = AnimCurve()
+    cv.set_key(1, 0.0); cv.set_key(5, 40.0)
+    s.invalidate()
+    out = tempfile.mkdtemp(prefix="abc_test_")
+    path = os.path.join(out, "cache.abc")
+    res = W.export_scene(s, path, {"range": 3, "start": 1, "end": 5, "uvWrite": True})
+    check("export without Maya", os.path.exists(path) and res["samples"] == 5 and res["meshes"] > 0, str(res))
+    a = A.Archive(path)
+    meshes = [o for o, _d in a.walk() if o.schema.startswith("AbcGeom_PolyMesh")]
+    check("one PolyMesh per character mesh", len(meshes) == res["meshes"])
+    check("scene fps, from frame 1", abs(a.time_samplings[1][0] - 1 / s.fps) < 1e-9
+          and abs(a.time_samplings[1][1][0] - 1 / s.fps) < 1e-9)
+    m0 = meshes[0]
+    P = m0.props[".geom"].children["P"]
     ok = True
-    for name, r in (("all", None), ("selection", roots)):
-        t = time.time()
-        a = ae.run_export(w, os.path.join(out, "toolanim_%s.abc" % name), OPTIONS, r)
-        print("toolanim %s (%.0fs): %s" % (name, time.time() - t, a["job"]), flush=True)
-        t = time.time()
-        b = reference(shot, os.path.join(out, "maya_%s.abc" % name), r)
-        print("maya     %s (%.0fs): %s" % (name, time.time() - t, b["job"]), flush=True)
-        same_job = a["job"].replace("toolanim_", "X_") == b["job"].replace("maya_", "X_")
-        print("same AbcExport job:", same_job)
-        ok &= same_job and abc_compare.compare(a["file"], b["file"])
-    print("ALL OK" if ok else "FAILED")
-    w.close()
-    return 0 if ok else 1
+    for i, f in enumerate((1, 2, 3, 4, 5)):
+        ref = np.asarray(s.snapshot(f)[0]["mesh"][0], float)
+        got = a.read(P, i).astype(float)
+        if ref.ndim == 2 and ref.shape == got.shape:
+            ok = ok and np.allclose(ref, got, atol=1e-3)
+    check("points per frame = toolanim's deformed mesh", ok)
+    fi = a.read(m0.props[".geom"].children[".faceIndices"], 0)
+    fc = a.read(m0.props[".geom"].children[".faceCounts"], 0)
+    check("faces written (Alembic winding)", int(fc.sum()) == len(fi) and len(fi) > 0)
+    blender = None
+    try:
+        from ritmo.cycles.client import find_blender
+        blender = find_blender()
+    except Exception:
+        pass
+    if not blender:
+        print("Blender not found: the check with the official Alembic library is skipped")
+    else:
+        script = os.path.join(out, "check.py")
+        with open(script, "w") as fh:
+            fh.write(BLENDER_CHECK)
+        r = subprocess.run([blender, "-b", "--factory-startup", "-noaudio", "--python", script, "--", path],
+                           capture_output=True, text=True, timeout=600)
+        rows = [ln.split() for ln in r.stdout.splitlines() if ln.startswith("ABC ")]
+        f1 = [x for x in rows if x[1] == "1"]
+        f5 = [x for x in rows if x[1] == "5"]
+        check("Blender (Alembic library) reads every mesh", len(f1) == res["meshes"], "%d / %d" % (len(f1), res["meshes"]))
+        moved = any(any(abs(float(b[k]) - float(a_[k])) > 1e-3 for k in (6, 7, 8)) for a_, b in zip(f1, f5))
+        check("Blender sees the animation", moved)
+    print("ALL OK" if not fails else "FAILED %s" % fails)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

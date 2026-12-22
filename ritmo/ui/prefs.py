@@ -15,6 +15,7 @@ DEFAULTS = {
     "dof/physical": False,         # the exact blur of the camera's lens instead (Maya / Arnold)
     "geo/hideControls": True,      # Animate on Geometry: control curves out of the way
     "geo/highlight": True,         # ...and the part under the mouse lit up
+    "viewport/vsync": False,       # wait for the screen's refresh: off answers the mouse a frame or two sooner
 }
 
 

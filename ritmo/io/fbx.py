@@ -333,6 +333,7 @@ def load(path):
         return None
 
     meshes = []
+    anim = None
     for gid, g in by_id.items():
         if g.name != "Geometry" or (len(g.props) > 2 and g.props[2] not in ("Mesh", b"Mesh")):
             continue
@@ -394,9 +395,209 @@ def load(path):
             pm = mid
             while pm in by_id and by_id[pm].name == "Model":
                 chain.append(clean(by_id[pm])); pm = parent.get(pm)
-            meshes.append({"name": clean(model), "path": "/" + "/".join(reversed(chain)),
-                           "points": P.astype(np.float32), "tris": tri,
-                           "normals": None if N is None else N.astype(np.float32),
-                           "uv": None if uv_c is None else uv_c.astype(np.float32),
-                           "tri_mat": tmat, "tri_face": poly_rep, "materials": mats})
+            md = {"name": clean(model), "path": "/" + "/".join(reversed(chain)),
+                  "points": P.astype(np.float32), "tris": tri,
+                  "normals": None if N is None else N.astype(np.float32),
+                  "uv": None if uv_c is None else uv_c.astype(np.float32),
+                  "tri_mat": tmat, "tri_face": poly_rep, "materials": mats}
+            if anim is None:
+                anim = Animated(path, (root, by_id, parent, children, op, conv))
+            if anim.is_animated(gid, mid):
+                # moved by animation curves (itself, a parent) or skinned to animated joints: evaluated per frame
+                md["deform"] = {"fmt": "fbx", "file": os.path.abspath(path), "geo": int(gid), "model": int(mid)}
+                md["corner_vert"] = verts.astype(np.int64)
+            meshes.append(md)
     return meshes, {"version": version, "unit_cm": unit, "up": up}
+
+
+# ----------------------------------------------------------------------------- animation
+TICKS = 46186158000.0           # FBX time units per second
+_CHANNELS = {"Lcl Translation": "Lcl Translation", "Lcl Rotation": "Lcl Rotation", "Lcl Scaling": "Lcl Scaling"}
+
+
+def _graph(path):
+    root, _version = parse(path)
+    objects = root.find("Objects"); conns = root.find("Connections")
+    gs = _props70(root.find("GlobalSettings"))
+    unit = float(gs.get("UnitScaleFactor", 1.0) or 1.0)
+    up = int(gs.get("UpAxis", 1) or 1)
+    by_id = {}
+    for n in (objects.children if objects else []):
+        if n.props and isinstance(n.props[0], (int, np.integer)):
+            by_id[int(n.props[0])] = n
+    parent = {}; children = {}; op = {}
+    for c in (conns.children if conns else []):
+        if c.name not in ("C", "Connect") or len(c.props) < 3:
+            continue
+        kind, a, b = c.props[0], c.props[1], c.props[2]
+        try:
+            a = int(a); b = int(b)
+        except (TypeError, ValueError):
+            continue
+        children.setdefault(b, []).append(a)
+        if kind == "OO":
+            parent.setdefault(a, b)
+        elif kind == "OP":
+            op.setdefault(b, []).append((a, c.props[3] if len(c.props) > 3 else ""))
+    conv = np.identity(4)
+    conv[:3, :3] *= unit
+    if up == 2:
+        conv = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1.0]]) @ conv
+    return root, by_id, parent, children, op, conv
+
+
+def _matrix(node, key):
+    n = node.find(key)
+    if n is None or not n.props:
+        return None
+    return np.asarray(n.props[0], float).reshape(4, 4).T          # FBX stores row-vector matrices
+
+
+class Animated:
+    """FBX animation: transforms from the animation curves (linear between keys) and skin clusters (linear blend),
+    world points of a mesh at any time (seconds)."""
+
+    def __init__(self, path, graph=None):
+        self.root, self.by_id, self.parent, self.children, self.op, self.conv = graph or _graph(path)
+        self.base = {}
+        self.curves = {}               # model id -> {channel: [(times, values) or None] * 3}
+        for mid, n in self.by_id.items():
+            if n.name != "AnimationCurveNode":
+                continue
+            target = None
+            for owner, kids in self.op.items():
+                for a, prop in kids:
+                    if a == mid and prop in _CHANNELS and owner in self.by_id and self.by_id[owner].name == "Model":
+                        target = (owner, prop)
+            if target is None:
+                continue
+            axes = [None, None, None]
+            for a, prop in self.op.get(mid, []):
+                c = self.by_id.get(a)
+                if c is None or c.name != "AnimationCurve":
+                    continue
+                k = {"d|X": 0, "d|Y": 1, "d|Z": 2}.get(prop)
+                kt, kv = c.find("KeyTime"), c.find("KeyValueFloat")
+                if k is None or kt is None or kv is None:
+                    continue
+                times = np.asarray(kt.props[0], float) / TICKS
+                vals = np.asarray(kv.props[0], float)
+                if len(times) and len(times) == len(vals):
+                    axes[k] = (times, vals)
+            if any(x is not None for x in axes):
+                self.curves.setdefault(target[0], {})[target[1]] = axes
+        self.skins = {}                # geometry id -> [(bone id, indexes, weights, inv(TransformLink) @ Transform)]
+        for sid, n in self.by_id.items():
+            if n.name != "Deformer" or (len(n.props) > 2 and str(n.props[2]) != "Skin"):
+                continue
+            gid = self.parent.get(sid)
+            clusters = []
+            for cid in self.children.get(sid, []):
+                c = self.by_id.get(cid)
+                if c is None or c.name != "Deformer":
+                    continue
+                idx, w = c.find("Indexes"), c.find("Weights")
+                bone = next((b for b in self.children.get(cid, []) if b in self.by_id and self.by_id[b].name == "Model"), None)
+                T, TL = _matrix(c, "Transform"), _matrix(c, "TransformLink")
+                if idx is None or w is None or bone is None or T is None or TL is None:
+                    continue
+                clusters.append((bone, np.asarray(idx.props[0], np.int64), np.asarray(w.props[0], float),
+                                 np.linalg.inv(TL)))     # the mesh's bind matrix is added in points_at
+            if gid is not None and clusters:
+                self.skins[gid] = clusters
+        self.geo = {}
+        self._wc = {}
+        # the Model parent of each Model: a joint is also the child of its skin cluster (OO), which is not its parent
+        self.mparent = {}
+        for b, kids in self.children.items():
+            if b in self.by_id and self.by_id[b].name == "Model":
+                for a in kids:
+                    if a in self.by_id and self.by_id[a].name == "Model":
+                        self.mparent.setdefault(a, b)
+
+    def _chain_animated(self, mid):
+        while mid in self.by_id and self.by_id[mid].name == "Model":
+            if mid in self.curves:
+                return True
+            mid = self.mparent.get(mid)
+        return False
+
+    def is_animated(self, gid, mid):
+        if self._chain_animated(mid):
+            return True
+        return any(self._chain_animated(b) for b, _i, _w, _m in self.skins.get(gid, ()))
+
+    def _props(self, mid, t):
+        p = dict(self.base.get(mid) or _props70(self.by_id[mid]))
+        self.base.setdefault(mid, p)
+        p = dict(p)
+        for ch, axes in self.curves.get(mid, {}).items():
+            cur = list(np.asarray(p.get(ch, [1, 1, 1] if ch == "Lcl Scaling" else [0, 0, 0]), float))
+            for k, ax in enumerate(axes):
+                if ax is not None:
+                    cur[k] = float(np.interp(t, ax[0], ax[1]))
+            p[ch] = cur
+        return p
+
+    def world(self, mid, t):
+        key = (mid, t)
+        m = self._wc.get(key)
+        if m is not None:
+            return m
+        n = self.by_id.get(mid)
+        if n is None or n.name != "Model":
+            return np.identity(4)
+        M = _local_matrix(self._props(mid, t))
+        par = self.mparent.get(mid)
+        if par is not None:
+            M = self.world(par, t) @ M
+        if len(self._wc) > 50000:
+            self._wc.clear()
+        self._wc[key] = M
+        return M
+
+    def base_world(self, mid):
+        """World matrix from the models' own properties (no animation curves)."""
+        n = self.by_id.get(mid)
+        if n is None or n.name != "Model":
+            return np.identity(4)
+        M = _local_matrix(_props70(n))
+        par = self.mparent.get(mid)
+        return self.base_world(par) @ M if par is not None else M
+
+    def _geometry(self, gid):
+        g = self.geo.get(gid)
+        if g is None:
+            n = self.by_id[gid]
+            pts = np.asarray(n.find("Vertices").props[0], float).reshape(-1, 3)
+            pvi = np.asarray(n.find("PolygonVertexIndex").props[0], np.int64)
+            verts = np.where(pvi < 0, -pvi - 1, pvi)
+            g = self.geo[gid] = (pts, verts)
+        return g
+
+    def points_at(self, d, t):
+        gid, mid = d["geo"], d["model"]
+        pts, verts = self._geometry(gid)
+        H = np.c_[pts, np.ones(len(pts))]
+        skin = self.skins.get(gid)
+        if skin:
+            # the mesh at bind time: its own transform without animation. (The cluster's "Transform" is not used:
+            # Maya writes the mesh's bind matrix there, Blender a matrix relative to the joint.)
+            mesh_bind = self.base_world(mid) @ _geometric(_props70(self.by_id[mid]))
+            out = np.zeros((len(pts), 3)); tot = np.zeros(len(pts))
+            for bone, idx, w, inv_link in skin:
+                M = self.conv @ self.world(bone, t) @ inv_link @ mesh_bind
+                ok = idx < len(pts)
+                idx, w = idx[ok], w[:len(ok)][ok]
+                out[idx] += (H[idx] @ M.T)[:, :3] * w[:, None]
+                tot[idx] += w
+            rigid = tot < 1e-9
+            W = self.conv @ self.world(mid, t) @ _geometric(_props70(self.by_id[mid]))
+            if rigid.any():
+                out[rigid] = (H[rigid] @ W.T)[:, :3]
+            out[~rigid] /= tot[~rigid, None]
+            P = out
+        else:
+            W = self.conv @ self.world(mid, t) @ _geometric(_props70(self.by_id[mid]))
+            P = (H @ W.T)[:, :3]
+        return P[verts].astype(np.float32)

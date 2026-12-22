@@ -191,10 +191,15 @@ class Scene:
             vis = self._visibility(o)
             if vis is not None:
                 md["vis"] = vis
-            if t is None:      # rigid animation of the transforms: per-sample delta from the loaded pose
-                anim = self._rigid_anim(o, W)
-                if anim is not None:
-                    md["anim"] = anim
+            if t is None:
+                if G.get("P") is not None and G["P"].nsamples > 1:
+                    # a deforming cache (character, cloth): its points are read again at every frame
+                    md["deform"] = {"fmt": "abc", "file": self.path, "obj": o.path}
+                    md["corner_vert"] = verts.astype(np.int64)
+                else:          # rigid animation of the transforms: per-sample delta from the loaded pose
+                    anim = self._rigid_anim(o, W)
+                    if anim is not None:
+                        md["anim"] = anim
             out.append(md)
         return out
 
@@ -223,6 +228,32 @@ class Scene:
         if out.all():
             return None
         return np.asarray(ts, float), out
+
+    def points_at(self, obj_path, t):
+        """World points of a mesh at time t (seconds), one per face corner, in the order meshes() gives them."""
+        objs = self.__dict__.get("_by_path")
+        if objs is None:
+            objs = self._by_path = {o.path: o for o, _ in self.a.walk()}
+        o = objs.get(obj_path)
+        if o is None:
+            return None
+        G = o.props[".geom"].children
+        vc = self.__dict__.setdefault("_verts", {})
+        verts = vc.get(obj_path)
+        if verts is None:
+            fi = np.asarray(self._sample(G.get(".faceIndices"), None), np.int64).ravel()
+            fc = np.asarray(self._sample(G.get(".faceCounts"), None), np.int64).ravel()
+            starts = np.r_[0, np.cumsum(fc)[:-1]]
+            corner = np.arange(len(fi)); face_of = np.repeat(np.arange(len(fc)), fc)
+            verts = vc[obj_path] = fi[starts[face_of] + (fc[face_of] - 1 - (corner - starts[face_of]))]
+        P = np.asarray(self._sample(G.get("P"), t, interp=True), float).reshape(-1, 3)
+        if len(P) <= int(verts.max(initial=-1)):
+            return None                       # the topology changed (a fluid / particles): not played here
+        wc = self.__dict__.get("_world_cache")
+        if wc is not None and len(wc) > 20000:
+            wc.clear()
+        W = self.world(o, t)
+        return (np.c_[P[verts], np.ones(len(verts))] @ W)[:, :3].astype(np.float32)
 
     def _rigid_anim(self, obj, W0):
         """(times in seconds, row-vector deltas D with pts_t = pts_loaded @ D) or None when it does not move."""

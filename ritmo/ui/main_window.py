@@ -408,6 +408,8 @@ class MainWindow(QtWidgets.QMainWindow):
         act(v, "Use Default Lighting", lambda: self.set_use_all_lights(False))
         act(v, "Lighting on / off", lambda: self.vpanel.acts["lit"].toggle())
         act(v, "Cycle Background (Maya Alt+B)", lambda: self.viewport.cycle_background(), "Alt+B", vp_ctx)
+        act(v, "X-Ray (see through the geometry)", lambda: self._toggle_vp("xray"))
+        act(v, "X-Ray Controls", lambda: self._toggle_vp("xray_controls"))
         # Maya's two 2D Pan/Zoom hotkeys: the tool key (held: middle drag pans, right drag zooms; tapped: on / off)
         # and the on / off toggle. Both can be rebound in the Hotkey Editor (filter "2D" or "pan").
         pz = v.addMenu("2D Pan/Zoom")
@@ -799,7 +801,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _prepare_rigs_idle(self):
         """Idle time: get one character's incremental evaluation ready (so its first edit does not pause)."""
-        if getattr(self, "_loading", False) or self.playing or self.cache_timer.isActive()                 or self.viewport.drag or self.viewport.stroke is not None or QtWidgets.QApplication.mouseButtons():
+        if getattr(self, "_loading", False) or self.playing \
+                or self.viewport.drag or self.viewport.stroke is not None or QtWidgets.QApplication.mouseButtons():
             return
         for inst in self.scene.rigs:
             prog = getattr(inst.rig, "prog", None)
@@ -1412,7 +1415,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return fmt
 
     def open_alembic_export(self, selection):
-        """Cache > Alembic Cache > Export All / Export Selection to Alembic: Maya's own export, Maya's options."""
+        """Cache > Alembic Cache > Export All / Export Selection to Alembic: written by toolanim (no Maya), Maya's options."""
         from . import alembic_export
         return alembic_export.open_options(self, selection)
 
@@ -1612,6 +1615,15 @@ class MainWindow(QtWidgets.QMainWindow):
         msg = ("Playblast: %s" % mp4) if mp4 else ("Playblast frames in %s (ffmpeg not found: no MP4)" % out)
         self.status.showMessage(msg, 8000)
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(mp4 or out))
+
+    def _toggle_vp(self, attr):
+        """A display toggle of the active panel (Display menu, so the Hotkey Editor can give it a key)."""
+        vp = self.viewport
+        setattr(vp, attr, not getattr(vp, attr))
+        vp.update()
+        for p in [self.vpanel] + list(getattr(getattr(self, "panes", None), "panels", {}).values()):
+            if hasattr(p, "sync"):
+                p.sync()
 
     def open_console(self):
         """Windows > General Editors > Script Editor (Maya's): history, Python / MEL tabs, Echo All Commands."""
@@ -2388,6 +2400,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewport.frame_selection()
         self.refresh_panels()
         self._on_invalidate()
+        # the characters' incremental evaluation, while the user looks around (not after the whole cache fills)
+        QtCore.QTimer.singleShot(1500, self._prepare_rigs_idle)
 
     def reference_set(self, path=None, rebuild=True):
         if not path:
@@ -2893,7 +2907,9 @@ def main(argv=None):
     fmt.setVersion(3, 3)
     fmt.setProfile(QtGui.QSurfaceFormat.CompatibilityProfile)
     fmt.setSamples(8)
-    fmt.setSwapInterval(1)
+    # vertical sync off by default: the viewport answers a drag a frame or two sooner (Preferences > Viewport)
+    from . import prefs as _prefs
+    fmt.setSwapInterval(1 if _prefs.get("viewport/vsync") else 0)
     QtGui.QSurfaceFormat.setDefaultFormat(fmt)
     app = QtWidgets.QApplication(argv)
     app.setStyle("Fusion")

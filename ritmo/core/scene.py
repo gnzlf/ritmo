@@ -724,6 +724,65 @@ class Scene:
         return touched, nch, missing
 
     # ------------------------------------------------------------- references (Reference Editor)
+    def fast_unlock(self, ri, cid, unlock=True):
+        """Unlock an attribute locked in the rig file (or lock it back) without compiling the rig again: when its
+        value is a plain value already held in a slot of the compiled program (nothing drives it), the channel is
+        added to (or taken from) the running rig. False: the rig has to compile with the edit (reload_rig)."""
+        inst = self.rigs[ri]
+        rig = inst.rig
+        prog = getattr(rig, "prog", None)
+        if prog is None or not hasattr(rig, "nodes"):
+            return False
+        c = prog.compiler
+        node, attr = cid.split(".", 1)
+        byname = c.__dict__.get("_nodes_by_name")
+        if byname is None:
+            byname = c._nodes_by_name = {n["name"]: n for n in c.data["nodes"]}
+        nd = byname.get(node)
+        row = next((r for r in (nd or {}).get("channelBox") or () if r[0] == attr), None)
+        if nd is None or row is None or row[2] != "free":
+            return False
+        plug, comp = row[7], row[8] if row[8] is not None else -1
+        en = rig.nodes.get(node)
+        if unlock:
+            if cid in rig.channels:
+                row[3] = False
+                return True
+            if (node, plug) not in c.vslots or en is None:
+                return False                       # the value was folded into the program: compile
+            from ..engine.adapter import EngineChannel
+            meta = {"plug": plug, "comp": comp, "type": row[5], "nice": row[1], "keyable": True}
+            if row[5] == "enum" and len(row) > 9 and row[9]:
+                meta["enum"] = row[9]
+            row[3] = False
+            nd.setdefault("attrs", {})[attr] = meta
+            en.attrs[attr] = meta
+            slot = c.vslots[(node, plug)][0] + (comp if comp >= 0 else 0)
+            prog.channels[cid] = (slot, meta)
+            if hasattr(prog, "_watch_idx"):
+                prog.watch(slot, 1, node)
+            ch = rig.channels[cid] = EngineChannel(rig, en, attr, slot, meta)
+            inst.static[cid] = float(ch.get())
+        else:
+            if cid not in rig.channels:
+                row[3] = True
+                return True
+            v = float(rig.channels[cid].get())
+            row[3] = True
+            row[4] = math.degrees(v) if row[5] == "angle" else v
+            for d in (nd.get("attrs") or {}, en.attrs if en is not None else {}):
+                d.pop(attr, None)
+            prog.channels.pop(cid, None)
+            rig.channels.pop(cid, None)
+            inst.static.pop(cid, None)
+            for lc in inst.layer_curves:
+                lc.pop(cid, None)
+        for k in ("_static_memo", "_vals_memo", "_limit_memo", "_cb_states"):
+            inst.__dict__.pop(k, None)
+        rig.__dict__.pop("_cb_rows", None)
+        self.invalidate()
+        return True
+
     def reload_rig(self, ri, path=None, source=None, edits=None):
         """Read a rig again (new version of the Maya file, or another file, or with other reference edits): the
         animation, statics, sculpt, looks... stay on the controls that still exist."""

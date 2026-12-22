@@ -153,6 +153,9 @@ class Preferences(QtWidgets.QDialog):
         self._check(f, "Use gradient background", lambda: theme.option("vp_use_gradient"), lambda on: theme.set_option("vp_use_gradient", on))
         self._check(f, "Frustum culling", lambda: app.viewport.frustum_culling, app.set_frustum_culling,
                     "Skip what the camera does not see")
+        self._pref(f, "Vertical sync (takes effect at the next start)", "viewport/vsync",
+                   "On: the viewport waits for the screen's refresh. Off (default, like Maya's viewport): dragging a "
+                   "control answers the mouse a frame or two sooner")
         self._note(f, "Depth of field (the panel's button; its arrow picks the focus)")
         self._spin(f, "Blur", lambda: prefs.get("dof/blur"), lambda v: (prefs.set_("dof/blur", v), app.viewport.update()), 10, 400, " %")
         self._check(f, "Exact blur of the Maya camera", lambda: prefs.get("dof/physical"),
@@ -199,8 +202,14 @@ class Preferences(QtWidgets.QDialog):
 
     def _references(self, f):
         from . import channelbox_menu as cbm
+        self._note(f, "Maya's File References preferences (only here, as in Maya: off by default)")
+        self._check(f, "Allow edits on referenced animation curves", cbm.allow_ref_curve_edits,
+                    cbm.set_allow_ref_curve_edits,
+                    "Animation curves that live inside a referenced file (a rig's driven keys...). The controls' "
+                    "animation belongs to the scene, as in a Maya shot, and is always editable")
         self._check(f, "Allow locking and unlocking edits on referenced attributes", cbm.allow_ref_lock_edits,
-                    lambda on: self.app.ref_lock_action.setChecked(on))
+                    lambda on: self.app.ref_lock_action.setChecked(on),
+                    "Off: attributes locked in a referenced rig stay locked (Channel Box > Unlock Selected refuses)")
         self._button(f, "", "Reference Editor…", lambda: (self.app.toggle_dock("Reference Editor", True), self.app.ref_editor.rebuild()))
 
     def _files(self, f):

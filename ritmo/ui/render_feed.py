@@ -110,6 +110,7 @@ def set_topo(m):
         if m.get("normals") is not None:
             hit["normals"] = pack(np.asarray(m["normals"])[T.reshape(-1)], np.float32)
         m["_cycles_P"] = np.asarray(m["points"], np.float32)[used]
+        m["_cycles_used"] = used
         m["_cycles"] = hit
     return hit
 
@@ -167,7 +168,14 @@ class Feed:
                 if not len(m["tris"]):
                     continue
                 topo = set_topo(m)
-                yield ("set", g["set"], g["mi"]), topo, m["_cycles_P"], vp.set_matrix(g), False, mats
+                P = m["_cycles_P"]
+                if m.get("deform"):                   # an animated cache: its points at this frame
+                    from ..io import animcache
+                    from ..core.timewarp import scene_time
+                    Pt = animcache.points(m, float(scene_time(s, s.frame)) / float(s.fps or 24.0))
+                    if Pt is not None:
+                        P = Pt[m["_cycles_used"]]
+                yield ("set", g["set"], g["mi"]), topo, P, vp.set_matrix(g), False, mats
                 continue
             ri, mi = g["ri"], g["mi"]
             if ri >= len(snaps) or snaps[ri] is None:

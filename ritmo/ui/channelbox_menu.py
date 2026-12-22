@@ -6,7 +6,7 @@ Unhide Hidden Channels, Make Selected Keyable / Nonkeyable, Channel Names (Nice 
 
 Referenced attributes, like Maya's File References preference "Allow locking and unlocking edits on referenced
 attributes": every rig comes from a referenced Maya file, so locking or unlocking its attributes needs that
-preference on here (Windows > Settings/Preferences, or this menu), and the same preference on in Maya when the
+preference on here (Windows > Settings/Preferences > File References, the only place to change it, as in Maya), and the same preference on in Maya when the
 animation is applied there (ritmo_maya.import_attr_edits: Maya refuses otherwise). A locked reference (Reference
 Editor > Lock Reference) takes no edits at all. Unlock, Make Keyable and Break Connections on rig attributes change
 the rig itself: it compiles again with those edits (they are kept with the scene and sent to Maya).
@@ -28,6 +28,19 @@ def allow_ref_lock_edits():
 
 def set_allow_ref_lock_edits(on):
     QtCore.QSettings("toolanim", "toolanim").setValue(PREF_KEY, bool(on))
+
+
+CURVE_PREF_KEY = "references/allowCurveEdits"
+
+
+def allow_ref_curve_edits():
+    """Maya's File References preference "Allow edits on referenced animation curves" (off by default)."""
+    v = QtCore.QSettings("toolanim", "toolanim").value(CURVE_PREF_KEY, False)
+    return v in (True, "true", "1", 1)
+
+
+def set_allow_ref_curve_edits(on):
+    QtCore.QSettings("toolanim", "toolanim").setValue(CURVE_PREF_KEY, bool(on))
 
 
 def short_name(attr):
@@ -289,7 +302,8 @@ def lock(cb, on, hide=False):
         if on:
             if cid in inst.attr_edits.get("unlock", ()):  # unlocked here before: back as the rig had it
                 inst.set_edit("unlock", [cid], False)
-                eng.add(ri)
+                if not s.fast_unlock(ri, cid, False):
+                    eng.add(ri)
             elif not rig_locked:
                 if not allow:
                     refused.append(cid)
@@ -306,13 +320,14 @@ def lock(cb, on, hide=False):
                     refused.append(cid)
                     continue
                 inst.set_edit("unlock", [cid])
-                eng.add(ri)
+                if not s.fast_unlock(ri, cid, True):     # no compile when the value is a plain slot (instant)
+                    eng.add(ri)
     _reload(cb, eng)
     _done(cb)
     if refused:
-        _msg(cb, "Cannot %s %s: it is a referenced attribute. Turn on Windows > Settings/Preferences > "
-                 "Allow Locking and Unlocking Edits on Referenced Attributes (and the same File References "
-                 "preference in Maya)." % ("lock" if on else "unlock", ", ".join(refused[:4])))
+        _msg(cb, "Cannot %s %s: it is a referenced attribute. Turn on Windows > Settings/Preferences > File "
+                 "References > Allow Locking and Unlocking Edits on Referenced Attributes (and the same File "
+                 "References preference in Maya)." % ("lock" if on else "unlock", ", ".join(refused[:4])))
 
 
 def hide(cb):
@@ -407,7 +422,4 @@ def build_menu(cb):
     for mode in ("Nice", "Long", "Short"):
         act = nm.addAction(mode, lambda _=False, md=mode.lower(): set_names(cb, md))
         act.setCheckable(True); act.setChecked(getattr(cb, "name_mode", "nice") == mode.lower())
-    act = m.addAction("Allow Locking and Unlocking Edits on Referenced Attributes")
-    act.setCheckable(True); act.setChecked(allow_ref_lock_edits())
-    act.toggled.connect(set_allow_ref_lock_edits)
     return m

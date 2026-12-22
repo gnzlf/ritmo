@@ -1,12 +1,12 @@
-"""Cache > Alembic Cache > Export All / Export Selection to Alembic (Maya's own export).
+"""Cache > Alembic Cache > Export All / Export Selection to Alembic, written by toolanim itself (no Maya).
 
-The options window has the sections and factory settings of Maya's "Alembic Export Options"; batch Maya rebuilds the
-scene and runs AbcExport with the same job Maya's dialog builds (maya_plugin/ritmo_pipeline.py), so the file is the
-one Maya writes. The options are kept between sessions, like Maya's option variables.
+The options window has the sections and factory settings of Maya's "Alembic Export Options"; toolanim evaluates
+the scene frame by frame and writes the Alembic file with its own writer (ritmo/io/alembic_write.py, the layout
+Maya's AbcExport writes: deformed meshes in world space under their transforms, UVs, normals). The options are
+kept between sessions, like Maya's option variables.
 """
 import json
 import os
-import threading
 import time
 
 from PySide6 import QtCore, QtWidgets
@@ -160,50 +160,34 @@ class OptionsDialog(QtWidgets.QDialog):
 
 
 def run_export(app, path, options, roots=None, progress=None):
-    """Run the export in a thread while the window repaints; returns the result dict (raises on failure)."""
-    from .. import mayashot
-    box = {}
-
-    def work():
-        try:
-            box["res"] = mayashot.alembic_export(app.scene, path, options, roots)
-        except Exception as e:
-            box["err"] = e
-    th = threading.Thread(target=work, daemon=True)
-    th.start()
-    t0 = time.time()
-    while th.is_alive():
-        if progress:
-            progress(time.time() - t0)
-        QtWidgets.QApplication.processEvents()
-        th.join(0.1)
-    if "err" in box:
-        raise box["err"]
-    return box["res"]
+    """Write the Alembic file (no Maya); returns {"file", "frames", "meshes", "samples"} (raises on failure).
+    progress(i, n) -> False cancels."""
+    from ..io import alembic_write
+    if options.get("dataFormat") == "hdf":
+        options = dict(options, dataFormat="ogawa")         # HDF5 Alembic is old: toolanim writes Ogawa
+    return alembic_write.export_scene(app.scene, path, options, roots, progress)
 
 
 def export_with_progress(app, path, options, roots):
-    dlg = QtWidgets.QProgressDialog("Exporting Alembic in Maya…", None, 0, 0, app)
+    dlg = QtWidgets.QProgressDialog("Exporting Alembic…", "Cancel", 0, 100, app)
     dlg.setWindowTitle("Export Alembic"); dlg.setMinimumWidth(520)
-    dlg.setWindowModality(QtCore.Qt.WindowModal); dlg.show()
+    dlg.setWindowModality(QtCore.Qt.WindowModal); dlg.setMinimumDuration(0); dlg.show()
+    t0 = time.time()
+
+    def progress(i, n):
+        dlg.setMaximum(n); dlg.setValue(i)
+        dlg.setLabelText("Writing frame %d of %d…" % (i + 1, n))
+        QtWidgets.QApplication.processEvents()
+        return not dlg.wasCanceled()
     try:
-        res = run_export(app, path, options, roots,
-                         progress=lambda t: dlg.setLabelText("Maya is rebuilding the scene and exporting… (%ds)" % t))
+        res = run_export(app, path, options, roots, progress)
     except Exception as e:
         dlg.close()
-        QtWidgets.QMessageBox.warning(app, "Export Alembic", "The export did not run:\n%s" % e)
+        if str(e) != "export cancelled":
+            QtWidgets.QMessageBox.warning(app, "Export Alembic", "The export did not run:\n%s" % e)
         return None
     dlg.close()
-    msg = "Exported frames %g-%g:\n%s" % (res["frames"][0], res["frames"][1], res["file"])
-    if res.get("missing"):
-        msg += "\n\nNot found in Maya: %s" % ", ".join(res["missing"][:10])
-    m = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Information, "Export Alembic", msg, parent=app)
-    m.setDetailedText("AbcExport -j \"%s\"" % res["job"] + ("\n\n" + "\n".join(res.get("warnings") or [])))
-    m.exec()
+    msg = "Exported %d meshes, frames %g-%g (%.1f s):\n%s" % (res["meshes"], res["frames"][0], res["frames"][1],
+                                                            time.time() - t0, res["file"])
+    QtWidgets.QMessageBox.information(app, "Export Alembic", msg)
     return res
-
-
-def open_options(app, selection):
-    d = OptionsDialog(app, selection)
-    d.show()
-    return d

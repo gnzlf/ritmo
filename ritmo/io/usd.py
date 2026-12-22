@@ -70,12 +70,37 @@ def _facevarying(pv_or_attr, interp, counts, fi, nv, time):
     return None
 
 
+def _bake_skel(stage):
+    """Skinned characters (UsdSkel): their joints' animation is baked into the meshes' points, in the session layer
+    (the file is not touched), so they play like any other animated mesh."""
+    from pxr import UsdSkel
+    if not any(p.IsA(UsdSkel.Root) for p in stage.Traverse()):
+        return False
+    try:
+        stage.SetEditTarget(stage.GetSessionLayer())
+        UsdSkel.BakeSkinning(stage.Traverse())
+        return True
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        return False
+
+
+def _flat(pv, tc):
+    """A primvar's values per element; an indexed primvar without its indices (Blender writes some) as it is."""
+    try:
+        return pv.ComputeFlattened(tc)
+    except Exception:
+        return pv.Get(tc)
+
+
 def load(path, time=None):
     """Returns (meshes, cameras) like the FBX / Alembic readers."""
     Usd, UsdGeom, UsdShade = _pxr()
     stage = Usd.Stage.Open(path)
     if stage is None:
         raise ValueError("cannot open USD file %s" % path)
+    _bake_skel(stage)
     C = _conv(stage)
     tc = Usd.TimeCode.Default() if time is None else Usd.TimeCode(time)
     cache = UsdGeom.XformCache(tc)
@@ -103,12 +128,12 @@ def load(path, time=None):
         for nm in ("st", "map1", "uv", "st0"):
             p = pv.GetPrimvar(nm)
             if p and p.HasValue():
-                uv = _facevarying(p.ComputeFlattened(tc), p.GetInterpolation(), fc, fi, len(P), tc)
+                uv = _facevarying(_flat(p, tc), p.GetInterpolation(), fc, fi, len(P), tc)
                 break
         N = None
         npv = pv.GetPrimvar("normals")
         if npv and npv.HasValue():
-            N = _facevarying(npv.ComputeFlattened(tc), npv.GetInterpolation(), fc, fi, len(P), tc)
+            N = _facevarying(_flat(npv, tc), npv.GetInterpolation(), fc, fi, len(P), tc)
         elif m.GetNormalsAttr().HasValue():
             N = _facevarying(m.GetNormalsAttr().Get(tc), m.GetNormalsInterpolation(), fc, fi, len(P), tc)
         if uv is not None:
@@ -136,11 +161,70 @@ def load(path, time=None):
         if np.linalg.det(W[:3, :3]) < 0:
             tri = tri[:, ::-1]
         xf = prim.GetParent() if prim.GetName().endswith("Shape") else prim
-        meshes.append({"name": xf.GetName(), "path": str(xf.GetPath()), "points": pts.astype(np.float32), "tris": tri,
-                       "normals": None if N is None else N.astype(np.float32),
-                       "uv": None if uv is None else np.asarray(uv, np.float32).reshape(-1, 2),
-                       "tri_mat": face_mat[poly_rep], "tri_face": poly_rep, "materials": mats})
+        md = {"name": xf.GetName(), "path": str(xf.GetPath()), "points": pts.astype(np.float32), "tris": tri,
+              "normals": None if N is None else N.astype(np.float32),
+              "uv": None if uv is None else np.asarray(uv, np.float32).reshape(-1, 2),
+              "tri_mat": face_mat[poly_rep], "tri_face": poly_rep, "materials": mats}
+        if time is None and _is_animated(prim, m):
+            # its points or a transform above it change over time: read again at every frame
+            md["deform"] = {"fmt": "usd", "file": os.path.abspath(path), "prim": str(prim.GetPath())}
+            md["corner_vert"] = verts.astype(np.int64)
+        meshes.append(md)
     return meshes, cameras(stage, C)
+
+
+def _is_animated(prim, mesh):
+    Usd, UsdGeom, _ = _pxr()
+    if mesh.GetPointsAttr().GetNumTimeSamples() > 1:
+        return True
+    p = prim
+    while p and p.IsValid() and not p.IsPseudoRoot():
+        x = UsdGeom.Xformable(p)
+        if x and x.TransformMightBeTimeVarying():
+            return True
+        p = p.GetParent()
+    return False
+
+
+class Animated:
+    """A USD stage kept open: world points of animated meshes at any time (seconds)."""
+
+    def __init__(self, path):
+        Usd, UsdGeom, _ = _pxr()
+        self.stage = Usd.Stage.Open(path)
+        if self.stage is None:
+            raise ValueError("cannot open USD file %s" % path)
+        _bake_skel(self.stage)
+        self.C = _conv(self.stage)
+        self.tcps = self.stage.GetTimeCodesPerSecond() or 24.0
+        self.topo = {}
+
+    def points_at(self, d, t):
+        Usd, UsdGeom, _ = _pxr()
+        prim = self.stage.GetPrimAtPath(d["prim"])
+        if not prim:
+            return None
+        m = UsdGeom.Mesh(prim)
+        tc = Usd.TimeCode(float(t) * self.tcps)
+        verts = self.topo.get(d["prim"])
+        if verts is None:
+            fc = np.asarray(m.GetFaceVertexCountsAttr().Get(Usd.TimeCode.Default()) or m.GetFaceVertexCountsAttr().Get(tc), np.int64)
+            fi = np.asarray(m.GetFaceVertexIndicesAttr().Get(Usd.TimeCode.Default()) or m.GetFaceVertexIndicesAttr().Get(tc), np.int64)
+            starts = np.r_[0, np.cumsum(fc)[:-1]]
+            if m.GetOrientationAttr().Get() == UsdGeom.Tokens.leftHanded:
+                corner = np.arange(len(fi)); face_of = np.repeat(np.arange(len(fc)), fc)
+                order = starts[face_of] + (fc[face_of] - 1 - (corner - starts[face_of]))
+            else:
+                order = np.arange(len(fi))
+            verts = self.topo[d["prim"]] = fi[order]
+        P = m.GetPointsAttr().Get(tc)
+        if P is None:
+            return None
+        P = np.asarray(P, float)
+        if len(P) <= int(verts.max(initial=-1)):
+            return None
+        W = np.asarray(UsdGeom.XformCache(tc).GetLocalToWorldTransform(prim), float) @ self.C
+        return (np.c_[P[verts], np.ones(len(verts))] @ W)[:, :3].astype(np.float32)
 
 
 def cameras(stage, C=None):

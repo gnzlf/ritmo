@@ -35,7 +35,7 @@ def _apply_materials(meshes, side):
         m["materials"] = mats
 
 
-SET_CACHE_VERSION = 1      # bump when the meshes read from an Alembic change shape
+SET_CACHE_VERSION = 2      # bump when the meshes read from an Alembic change shape (2: deforming caches)
 
 
 def _cache_file(path):
