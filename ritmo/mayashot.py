@@ -34,11 +34,12 @@ def find_mayapy():
 
 
 SHOT_EXPORT_VERSION = 15     # bump when the shot exporter changes
-RIG_EXPORT_VERSION = 28      # bump when the rig exporter changes, so cached rigs are exported again
+RIG_EXPORT_VERSION = 29      # bump when the rig exporter changes, so cached rigs are exported again
 # 25: control shapes' visibility / drawing overrides (controls the rig hides through their curve shape)
 # 26: blendShape target deltas copied while Maya keeps them (older exports could hold garbage: exploded vertices)
 # 27: NURBS construction history (rebuildSurface...) exported as its geometry: ribbons / follicle rigs work
 # 28: tweaks stored on shapes with history (controlPoints / pnts) exported: face control shapes in place
+# 29: poseInterpolator outputs sampled in Maya (pose-space correctives)
 
 
 def cache_dir(*parts):

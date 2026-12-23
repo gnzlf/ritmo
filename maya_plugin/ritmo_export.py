@@ -1784,7 +1784,75 @@ def _export_ik(n, d, nodes, E, conns, blob, warnings):
 
 _EXTRA = []
 
+POSE_STEP = 10.0          # degrees between samples of a poseInterpolator's table (each rotate axis, -180..180)
+
+
+def _exp_poseinterp(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
+    """Maya poseInterpolator (Shape Editor pose space): its RBF solve is Autodesk's own, so its outputs are sampled
+    here over the driver joint's rotate (a table every POSE_STEP degrees on each axis) and toolanim interpolates it.
+    The driver is the joint whose matrix feeds driver[0]; translation-enabled interpolators are approximated by
+    their rotation."""
+    drv = None
+    for s_, p_ in inc:
+        if plug_key(p_)[0].startswith("driver[0].driverMatrix"):
+            drv = node_name(s_)
+    outs = cmds.getAttr(n + ".output", multiIndices=True) or []
+    if not drv or not outs or drv not in E:
+        warnings.append("poseInterpolator %s: no driver joint, outputs left at their values" % n)
+        export_values_generic(n, d, fn)
+        return
+    try:
+        if cmds.getAttr(n + ".enableTranslation"):
+            warnings.append("poseInterpolator %s: translation poses approximated by rotation only" % n)
+    except Exception:
+        pass
+    src_plug = cmds.listConnections(n + ".driver[0].driverMatrix", s=True, d=False, p=True) or []
+    tmp = cmds.createNode("joint", name="toolanim_pi_tmp#")
+    try:
+        for a in ("jointOrient", "rotateAxis", "translate", "scale"):
+            try:
+                cmds.setAttr(tmp + "." + a, *cmds.getAttr(drv + "." + a)[0])
+            except Exception:
+                pass
+        cmds.setAttr(tmp + ".rotateOrder", cmds.getAttr(drv + ".rotateOrder"))
+        cmds.connectAttr(tmp + ".matrix", n + ".driver[0].driverMatrix", force=True)
+        sel = om.MSelectionList(); sel.add(tmp); sel.add(n)
+        jfn = om.MFnDependencyNode(sel.getDependNode(0)); pfn = om.MFnDependencyNode(sel.getDependNode(1))
+        rp = [jfn.findPlug("rotate" + a, False) for a in "XYZ"]
+        op = pfn.findPlug("output", False)
+        oplugs = [op.elementByLogicalIndex(i) for i in outs]
+        k = int(round(360.0 / POSE_STEP)) + 1
+        angs = [math.radians(-180.0 + POSE_STEP * i) for i in range(k)]
+        vals = []
+        for ax in angs:
+            rp[0].setDouble(ax)
+            for ay in angs:
+                rp[1].setDouble(ay)
+                for az in angs:
+                    rp[2].setDouble(az)
+                    vals += [o.asDouble() for o in oplugs]
+    finally:
+        if src_plug:
+            cmds.connectAttr(src_plug[0], n + ".driver[0].driverMatrix", force=True)
+        cmds.delete(tmp)
+    d["data"]["poseTable"] = {"driver": drv, "outputs": [int(i) for i in outs], "start": -180.0, "step": POSE_STEP,
+                              "n": k, "values": blob.add(vals, "f4", [k, k, k, len(outs)])}
+    for i in outs:
+        d["values"]["output[%d]" % i] = cmds.getAttr(n + ".output[%d]" % i)
+
+
+def export_values_generic(n, d, fn):
+    for a in cmds.listAttr(n, scalar=True, multi=True) or []:
+        try:
+            v = cmds.getAttr(n + "." + a)
+            if isinstance(v, (int, float, bool)):
+                d["values"][a] = float(v)
+        except Exception:
+            pass
+
+
 SPECIAL = {
+    "poseInterpolator": _exp_poseinterp,
     "skinCluster": _exp_skin,
     "blendShape": _exp_blendshape,
     "cluster": _exp_weightgeo,

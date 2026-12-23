@@ -29,6 +29,7 @@ TESTS = [
     ("test_cycles_find.py",),
     ("test_blendshape_deltas.py",),
     ("test_follicle_nurbs.py",),
+    ("test_pose_table.py",),
 ]
 RIG = "<rig>"                       # replaced by the --rig file
 RIG_TESTS = [

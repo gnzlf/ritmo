@@ -3,7 +3,7 @@
 Este documento resume cómo funciona la capa que hace correr scripts de Maya (`maya.cmds`, `maya.mel`,
 `OpenMaya`) dentro de toolanim, en qué estado está y qué falta. Se actualiza cada vez que se agrega o se arregla algo.
 
-Última actualización: 2026-12-23 (v0.14.9).
+Última actualización: 2026-12-23 (v0.14.10).
 
 ## Cómo funciona
 
@@ -33,7 +33,12 @@ Este documento resume cómo funciona la capa que hace correr scripts de Maya (`m
 - Graph Editor con las teclas de Maya (1/2/3, T, K, Alt+Z/Y, Shift+9/0, Ctrl+Alt+,/.), regla de tiempo, zoom con caja.
 - Selección en el undo, modificadores de selección de Maya, botón del medio en el time slider, X-Ray regulable, AO con la iluminación por defecto.
 - File > Import de Alembic / FBX / USD (modelos editables), grupos keyeables de los sets y su exportación (Alembic, OBJ, Maya), Pre/Post Infinity en ciclos.
-- Pendiente: `poseInterpolator` (correctivos por pose de Maya) todavía no se evalúa.
+
+## Qué se agregó en 0.14.10
+
+- `poseInterpolator` (correctivos por pose del Shape Editor): su solución RBF es interna de Autodesk, así que el exportador muestrea sus salidas en Maya sobre la rotación del joint que lo maneja (tabla cada 10°) y el motor la interpola. Error medido en un rig de producción: pesos a ~0.02 de Maya.
+- Graph Editor: H / J bloquean y desbloquean curvas; Grab, Smooth y Smear para esculpir curvas (B + arrastre cambia el tamaño del pincel).
+- Aproximación conocida: el `deltaMush` de toolanim no es idéntico al de Maya (su algoritmo no está documentado; `inwardConstraint` no se aplica). Diferencias de unas décimas de unidad.
 
 ## Lo que falta (por prioridad)
 

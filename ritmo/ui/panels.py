@@ -1376,7 +1376,11 @@ class GraphCanvas(QtWidgets.QWidget):
                 kxy = [(self.tx(k.t), self.ty(self.disp(ch, k.v))) for k in c.keys]
                 ent = cache[ck] = (c, c.rev, path, kxy)
             path, kxy = ent[2], ent[3]
-            p.setPen(QtGui.QPen(col, 1.5))
+            if self.is_locked(ri, cid):                 # locked (H): drawn faint, dashed
+                lc = QtGui.QColor(col); lc.setAlpha(110)
+                p.setPen(QtGui.QPen(lc, 1.2, QtCore.Qt.DashLine))
+            else:
+                p.setPen(QtGui.QPen(col, 1.5))
             p.drawPath(path)
             for i, k in enumerate(c.keys):
                 x, y = kxy[i] if i < len(kxy) else (self.tx(k.t), self.ty(self.disp(ch, k.v)))
@@ -1400,6 +1404,11 @@ class GraphCanvas(QtWidgets.QWidget):
         if self.box:
             p.setPen(QtGui.QPen(QtGui.QColor(120, 200, 255), 1, QtCore.Qt.DashLine))
             p.drawRect(QtCore.QRectF(self.box[0], self.box[1]).normalized())
+        if getattr(self.ed, "sculpt_tool", None) and getattr(self, "brush_pos", None) is not None:
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 200, 80), 1))
+            p.setBrush(QtCore.Qt.NoBrush)
+            p.drawEllipse(self.brush_pos, self.BRUSH, self.BRUSH)
+            p.drawText(self.brush_pos + QtCore.QPointF(self.BRUSH + 4, -4), self.ed.sculpt_tool.capitalize())
         if getattr(self, "zbox", None) is not None:
             p.setPen(QtGui.QPen(QtGui.QColor(230, 230, 230), 1, QtCore.Qt.DashLine))
             p.drawRect(QtCore.QRectF(self.zbox[0], self.zbox[1]).normalized())
@@ -1437,12 +1446,79 @@ class GraphCanvas(QtWidgets.QWidget):
                     return (ri, cid, i, side)
         return None
 
+    def is_locked(self, ri, cid):
+        return (ri, cid) in self.ed.locked_curves
+
     def key_at(self, pos):
         for ri, cid, c, ch, col in self.curves():
+            if self.is_locked(ri, cid):            # Maya H: a locked curve's keys are not picked or edited
+                continue
             for i, k in enumerate(c.keys):
                 if abs(self.tx(k.t) - pos.x()) < 6 and abs(self.ty(self.disp(ch, k.v)) - pos.y()) < 6:
                     return (ri, cid, i)
         return None
+
+    BRUSH = 60.0
+
+    def _brush_keys(self, pos):
+        """(ri, cid, key index, falloff 0..1) of the keys of unlocked curves inside the brush."""
+        out = []
+        r = self.BRUSH
+        for ri, cid, c, ch, col in self.curves():
+            if self.is_locked(ri, cid):
+                continue
+            for i, k in enumerate(c.keys):
+                d = math.hypot(self.tx(k.t) - pos.x(), self.ty(self.disp(ch, k.v)) - pos.y())
+                if d < r:
+                    f = 1.0 - d / r
+                    out.append((ri, cid, i, f * f * (3 - 2 * f)))        # smooth falloff
+        return out
+
+    def _sculpt_begin(self, pos, mods):
+        """Maya's curve sculpting tools (Graph Editor): Grab moves the keys under the brush with the mouse, Smooth
+        evens their values, Smear drags them along the stroke. B + drag left / right sizes the brush."""
+        self.app.scene.checkpoint()
+        self.sculpt = {"start": pos, "keys": self._brush_keys(pos)}
+        if getattr(self, "brush_resize", False):
+            self.sculpt["resize"] = self.BRUSH
+
+    def _sculpt_move(self, pos, d):
+        sc = self.sculpt
+        if "resize" in sc:
+            self.BRUSH = max(8.0, sc["resize"] + (pos.x() - sc["start"].x()))
+            return
+        s = self.app.scene
+        tool = self.ed.sculpt_tool
+        dv = -d.y() / max(1, self.height()) * (self.y1 - self.y0)
+        dt = d.x() / max(1, self.width()) * (self.x1 - self.x0)
+        keys = sc["keys"] if tool == "grab" else self._brush_keys(pos)
+        touched = set()
+        for ri, cid, i, f in keys:
+            c = s.rigs[ri].curves.get(cid)
+            if c is None or i >= len(c.keys):
+                continue
+            ch = s.rigs[ri].rig.channels[cid]
+            k = c.keys[i]
+            scale = self.nscale(ch) * (math.radians(1.0) if ch.kind == "angle" else 1.0)
+            if tool == "smooth":
+                if 0 < i < len(c.keys) - 1:
+                    avg = 0.5 * (c.keys[i - 1].v + c.keys[i + 1].v)
+                    k.v += (avg - k.v) * 0.25 * f
+            elif tool == "smear":
+                k.v += dv * scale * f
+                nt = k.t + dt * f                     # keys follow the stroke in time too, never past their neighbours
+                lo = c.keys[i - 1].t + 1e-3 if i > 0 else -1e9
+                hi = c.keys[i + 1].t - 1e-3 if i + 1 < len(c.keys) else 1e9
+                k.t = min(max(nt, lo), hi)
+            else:                                     # grab: the keys picked at the start follow the mouse
+                k.v += dv * scale * f
+            touched.add((ri, cid))
+        for ri, cid in touched:
+            c = s.rigs[ri].curves[cid]
+            c._sync(); c.recompute()
+        if touched:
+            s.invalidate()
+            self.app.pose_changed(False)
 
     def _scrub_to(self, x):
         f = round(self.ft(x))
@@ -1459,6 +1535,9 @@ class GraphCanvas(QtWidgets.QWidget):
                 self.zbox = [e.position(), e.position()]            # Ctrl+Alt+LMB: box zoom
             self.nav_axis = None
             self._push_view()
+            return
+        if getattr(self.ed, "sculpt_tool", None) and e.button() == QtCore.Qt.LeftButton:
+            self._sculpt_begin(e.position(), e.modifiers())
             return
         if getattr(self, "k_held", False) or (e.button() == QtCore.Qt.LeftButton and e.position().y() < self.RULER_PX):
             self.scrub = True                                       # K + drag / the time ruler: change the time
@@ -1508,6 +1587,13 @@ class GraphCanvas(QtWidgets.QWidget):
         if getattr(self, "scrub", False) and e.buttons():
             self._scrub_to(pos.x())
             return
+        if getattr(self.ed, "sculpt_tool", None):
+            self.brush_pos = pos
+            if getattr(self, "sculpt", None) is not None and e.buttons() & QtCore.Qt.LeftButton:
+                self._sculpt_move(pos, d)
+            self.update()
+            if getattr(self, "sculpt", None) is not None:
+                return
         if getattr(self, "zbox", None) is not None:
             self.zbox[1] = pos
             self.update()
@@ -1613,6 +1699,11 @@ class GraphCanvas(QtWidgets.QWidget):
             self.update()
 
     def mouseReleaseEvent(self, e):
+        if getattr(self, "sculpt", None) is not None:
+            self.sculpt = None
+            self.app.pose_changed(True)
+            self.update()
+            return
         if getattr(self, "scrub", False):
             self.scrub = False
             return
@@ -1646,6 +1737,8 @@ class GraphCanvas(QtWidgets.QWidget):
         if self.box:
             r = QtCore.QRectF(self.box[0], self.box[1]).normalized()
             for ri, cid, c, ch, col in self.curves():
+                if self.is_locked(ri, cid):
+                    continue
                 for i, k in enumerate(c.keys):
                     if r.contains(QtCore.QPointF(self.tx(k.t), self.ty(self.disp(ch, k.v)))):
                         self.sel_keys.add((ri, cid, i))
@@ -1665,6 +1758,7 @@ class GraphCanvas(QtWidgets.QWidget):
 
     # ---------------------------------------------------------------- Maya Graph Editor keys
     MAYA_KEYS = {QtCore.Qt.Key_1, QtCore.Qt.Key_2, QtCore.Qt.Key_3, QtCore.Qt.Key_T, QtCore.Qt.Key_K, QtCore.Qt.Key_D,
+                 QtCore.Qt.Key_H, QtCore.Qt.Key_J,
                  QtCore.Qt.Key_A, QtCore.Qt.Key_F, QtCore.Qt.Key_Z, QtCore.Qt.Key_Y, QtCore.Qt.Key_ParenLeft,
                  QtCore.Qt.Key_ParenRight, QtCore.Qt.Key_9, QtCore.Qt.Key_0, QtCore.Qt.Key_Comma, QtCore.Qt.Key_Period,
                  QtCore.Qt.Key_Slash}
@@ -1676,7 +1770,7 @@ class GraphCanvas(QtWidgets.QWidget):
             alt, ctrl, shift = bool(m & QtCore.Qt.AltModifier), bool(m & QtCore.Qt.ControlModifier), bool(m & QtCore.Qt.ShiftModifier)
             k = e.key()
             ours = ((not m and k in (QtCore.Qt.Key_1, QtCore.Qt.Key_2, QtCore.Qt.Key_3, QtCore.Qt.Key_T, QtCore.Qt.Key_K,
-                                     QtCore.Qt.Key_D, QtCore.Qt.Key_A, QtCore.Qt.Key_F))
+                                     QtCore.Qt.Key_D, QtCore.Qt.Key_A, QtCore.Qt.Key_F, QtCore.Qt.Key_H, QtCore.Qt.Key_J))
                     or (alt and not ctrl and k in (QtCore.Qt.Key_Z, QtCore.Qt.Key_Y, QtCore.Qt.Key_Slash))
                     or (k in (QtCore.Qt.Key_ParenLeft, QtCore.Qt.Key_ParenRight))
                     or (shift and not alt and not ctrl and k in (QtCore.Qt.Key_9, QtCore.Qt.Key_0))
@@ -1762,6 +1856,10 @@ class GraphCanvas(QtWidgets.QWidget):
             self.k_held = True; return
         if not m and k == QtCore.Qt.Key_D:
             self.set_tangent("auto"); return
+        if not m and k in (QtCore.Qt.Key_H, QtCore.Qt.Key_J):
+            self.ed.lock_curves(k == QtCore.Qt.Key_H); return
+        if not m and k == QtCore.Qt.Key_B and getattr(self.ed, "sculpt_tool", None):
+            self.brush_resize = True; return
         if alt and not ctrl and k in (QtCore.Qt.Key_Z, QtCore.Qt.Key_Y):
             self.view_undo(redo=k == QtCore.Qt.Key_Y); return
         if alt and not ctrl and k == QtCore.Qt.Key_Slash:
@@ -1800,6 +1898,8 @@ class GraphCanvas(QtWidgets.QWidget):
     def keyReleaseEvent(self, e):
         if e.key() == QtCore.Qt.Key_K and not e.isAutoRepeat():
             self.k_held = False
+        if e.key() == QtCore.Qt.Key_B and not e.isAutoRepeat():
+            self.brush_resize = False
         if e.key() == QtCore.Qt.Key_R and not e.isAutoRepeat():
             self.scale_mode = False
         if e.key() == QtCore.Qt.Key_I and not e.isAutoRepeat():
@@ -1974,6 +2074,14 @@ class GraphEditor(QtWidgets.QWidget):
         bl.addSpacing(10)
         tb("Buffer", "Buffer Curve Snapshot: keep a copy of the shown curves (drawn grey behind them)", self.buffer_snapshot)
         tb("Swap", "Swap Buffer Curve: exchange the shown curves with their buffer copy", self.buffer_swap)
+        bl.addSpacing(10)
+        self.sculpt_btns = {}
+        for name, tip in (("grab", "Grab: drag the keys under the brush (B + drag sizes the brush)"),
+                          ("smooth", "Smooth: even out the keys under the brush"),
+                          ("smear", "Smear: drag the keys under the brush along the stroke")):
+            b = tb(name.capitalize(), "Maya curve sculpting: " + tip, lambda _=None, t=name: self.set_sculpt_tool(t))
+            b.setCheckable(True)
+            self.sculpt_btns[name] = b
         bl.addStretch(1)
         outer.addWidget(bar)
         split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
@@ -1991,6 +2099,8 @@ class GraphEditor(QtWidgets.QWidget):
         self.cids = []
         self._shown = None
         self.show_buffers = True
+        self.locked_curves = set()
+        self.sculpt_tool = None
         self.view_mode = "absolute"
         self.view_btns["absolute"].setChecked(True)
 
@@ -2001,6 +2111,37 @@ class GraphEditor(QtWidgets.QWidget):
     @normalized.setter
     def normalized(self, on):
         self.view_mode = "normalized" if on else "absolute"
+
+    def set_sculpt_tool(self, tool):
+        """Grab / Smooth / Smear brush on the curves (the same button again turns it off)."""
+        self.sculpt_tool = None if self.sculpt_tool == tool else tool
+        for t, b in self.sculpt_btns.items():
+            b.blockSignals(True); b.setChecked(t == self.sculpt_tool); b.blockSignals(False)
+        self.canvas.update()
+
+    def lock_curves(self, lock=True):
+        """Maya H / J: lock / unlock the selected curves (in the list, or the ones with selected keys; all shown
+        when nothing is selected). A locked curve's keys are not picked, moved or sculpted."""
+        cids = {(ri, cid) for ri, cid, _i in self.canvas.sel_keys}
+        sel_items = self.tree.selectedItems()
+        for it in sel_items:
+            d = it.data(0, QtCore.Qt.UserRole)
+            if d is None:                          # an object row: all its curves
+                for i in range(it.childCount()):
+                    cd = it.child(i).data(0, QtCore.Qt.UserRole)
+                    if cd:
+                        cids.add(tuple(cd))
+            elif len(d) == 2:
+                cids.add(tuple(d))
+        if not cids:
+            cids = set(self.visible_cids())
+        if lock:
+            self.locked_curves |= cids
+            self.canvas.sel_keys = {k for k in self.canvas.sel_keys if (k[0], k[1]) not in cids}
+        else:
+            self.locked_curves -= cids
+        self.canvas.update()
+        self.app.status.showMessage("%s %d curve(s)" % ("Locked" if lock else "Unlocked", len(cids)), 2000)
 
     def set_view_mode(self, mode):
         """Maya's Graph Editor views: 1 Absolute, 2 Stacked (each curve in its own lane, -1..1), 3 Normalized."""

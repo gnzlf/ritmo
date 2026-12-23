@@ -39,7 +39,7 @@ OUTPUTS = {
     "wire": {"outputGeometry"}, "shrinkWrap": {"outputGeometry"}, "wrap": {"outputGeometry"}, "nonLinear": {"outputGeometry"},
     "transformGeometry": {"outputGeometry"}, "geoPass": {"outputGeometry"}, "curveFromMeshEdge": {"outputCurve"},
     "pointOnCurveInfo": {"position", "tangent", "result"}, "motionPath": {"allCoordinates"}, "curveInfo": {"arcLength"},
-    "follicle": {"outTranslate", "outRotate"}, "locator": {"worldPosition"}, "uvPin": {"outputMatrix", "outputTranslate"},
+    "follicle": {"outTranslate", "outRotate"}, "poseInterpolator": {"output"}, "locator": {"worldPosition"}, "uvPin": {"outputMatrix", "outputTranslate"},
     "mesh": {"outMesh", "worldMesh"}, "nurbsCurve": {"local", "worldSpace"}, "nurbsSurface": {"local", "worldSpace"},
     "lattice": {"latticeOutput", "worldLattice"}, "clusterHandle": {"clusterTransforms"}, "softModHandle": {"softModTransforms"},
 }
@@ -1515,6 +1515,19 @@ class Compiler:
         self.prog.emit("CLUSTERHANDLE", [L, pw, self.oslot(nm, "softModTransforms.preMatrix", 16),
                                          self.oslot(nm, "softModTransforms.weightedMatrix", 16),
                                          self.oslot(nm, "softModTransforms.postMatrix", 16)])
+
+    def c_poseInterpolator(self, n):
+        """Maya poseInterpolator: the table the exporter sampled in Maya over the driver joint's rotate."""
+        nm = n["name"]
+        tab = (n.get("data") or {}).get("poseTable")
+        if not tab or tab.get("driver") not in self.nodes:
+            return
+        vals = np.asarray(self.blob[tab["values"]], float).reshape(-1)
+        off = self.prog.dput(vals.tolist())
+        rot = self.inp(tab["driver"], "rotate", 3)
+        outs = [self.oslot(nm, "output[%d]" % i, 1) for i in tab["outputs"]]
+        self.prog.emit("POSETABLE", [rot, off, int(tab["n"]), int(round(tab["start"])), int(round(tab["step"])),
+                                     len(outs)] + outs)
 
     def c_follicle(self, n):
         nm = n["name"]

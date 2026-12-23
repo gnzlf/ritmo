@@ -18,7 +18,7 @@ OPS = ["COPY", "COPYN", "TRANSFORM", "MULTDIV", "PMA", "REVERSE", "CONDITION", "
        "DECOMPOSE", "COMPOSE", "PICKMATRIX", "BLENDMATRIX", "AIMMATRIX", "QUAT2EULER", "EULER2QUAT", "BLENDWEIGHTED",
        "ANIMCURVE", "PARENTCON", "POINTCON", "ORIENTCON", "SCALECON", "AIMCON", "POLECON", "IKRP", "IKSPLINE",
        "GEOCOPY", "GEOXFORM", "SKIN", "BLENDSHAPE", "CLUSTER", "SOFTMOD", "FFD", "TWEAK", "CFME", "POCI",
-       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV", "TENSION", "TEXDEFORM", "DELTAMUSH", "WRAP", "NONLINEAR", "UVPIN", "UVPINMESH", "FOLLICLEMESH", "CLUSTERAI", "NEARNORMAL"]
+       "MOTIONPATH", "CURVEINFO", "FOLLICLE", "LOCATOR", "WTADDMATRIX", "CLUSTERHANDLE", "PAIRBLEND", "ARCTABLE", "BSLIVE", "V2G", "WIRE", "SHRINKWRAP", "GEOTABLE", "GEOGRID", "SPMV", "TENSION", "TEXDEFORM", "DELTAMUSH", "WRAP", "NONLINEAR", "UVPIN", "UVPINMESH", "FOLLICLEMESH", "CLUSTERAI", "NEARNORMAL", "POSETABLE"]
 OP = {n: i for i, n in enumerate(OPS)}
 for _n, _i in OP.items():
     globals()["OP_" + _n] = _i
@@ -1468,6 +1468,36 @@ def op_curveinfo(V, G, D, a):
 
 
 @njit(cache=True, error_model='numpy')
+def op_posetable(V, D, a):
+    """Maya poseInterpolator from its table sampled in Maya: args rotSlot(3, radians) tableOff n start step nout
+    [outSlot]*nout. Trilinear over the driver's rotate (degrees, each axis wrapped to -180..180)."""
+    n = a[2]; st = a[3]; sp = a[4]; no = a[5]
+    idx = np.zeros(3, np.int64); fr = np.zeros(3)
+    for k in range(3):
+        ang = math.degrees(V[a[0] + k])
+        ang = (ang + 180.0) % 360.0 - 180.0
+        u = (ang - st) / sp
+        i0 = int(math.floor(u))
+        if i0 < 0:
+            i0 = 0
+        if i0 > n - 2:
+            i0 = n - 2
+        idx[k] = i0; fr[k] = min(max(u - i0, 0.0), 1.0)
+    base = a[1]
+    for o in range(no):
+        acc = 0.0
+        for dx in range(2):
+            wx = fr[0] if dx else 1.0 - fr[0]
+            for dy in range(2):
+                wy = fr[1] if dy else 1.0 - fr[1]
+                for dz in range(2):
+                    wz = fr[2] if dz else 1.0 - fr[2]
+                    off = (((idx[0] + dx) * n + (idx[1] + dy)) * n + (idx[2] + dz)) * no + o
+                    acc += wx * wy * wz * D[base + off]
+        V[a[6 + o]] = acc
+
+
+@njit(cache=True, error_model='numpy')
 def op_follicle(V, G, D, a):
     # gsurf topo u v outT outR mode
     # Maya follicle parameterU / V are normalized (0..1 over the surface's range, e.g. 0..8 for 8 spans)
@@ -2716,6 +2746,8 @@ def run(P, V, G, D, I, start, end):
             op_cluster_ai(V, G, I, D, a)
         elif op == 71:
             op_nearnormal(V, G, I, a)
+        elif op == 72:
+            op_posetable(V, D, a)
         elif op == 56:
             # V2G vslot goff : one point written from values (add=a[2])
             if a[2] == 1:

@@ -107,6 +107,35 @@ def body():
     check("Shift+9 moves it back", inst.layer_curves[0][cid].keys[1].t == 20)
     key(QtCore.Qt.Key_Period, ca)
     check("Ctrl+Alt+. selects the next key", cv.sel_keys == {(0, cid, 2)}, str(cv.sel_keys))
+    # H / J: lock / unlock the curve of the selected keys; a locked curve's keys are not picked
+    key(QtCore.Qt.Key_H)
+    check("H locks the curve", (0, cid) in ge.locked_curves and not cv.sel_keys)
+    k1 = inst.layer_curves[0][cid].keys[1]
+    hitpos = QtCore.QPoint(int(cv.tx(k1.t)), int(cv.ty(cv.disp(inst.rig.channels[cid], k1.v))))
+    check("a locked curve's keys are not picked", cv.key_at(QtCore.QPointF(hitpos)) is None)
+    key(QtCore.Qt.Key_J)
+    check("J unlocks it", (0, cid) not in ge.locked_curves and cv.key_at(QtCore.QPointF(hitpos)) is not None)
+    # Grab: dragging the brush over a key moves its value with the mouse
+    ge.set_sculpt_tool("grab"); pe()
+    v0 = k1.v
+    QTest.mousePress(cv, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, hitpos)
+    for i in range(1, 6):
+        QTest.mouseMove(cv, hitpos + QtCore.QPoint(0, -8 * i)); pe()
+    QTest.mouseRelease(cv, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, hitpos + QtCore.QPoint(0, -40)); pe()
+    check("Grab raises the key under the brush", inst.layer_curves[0][cid].keys[1].v > v0 + 1e-3,
+          "%.3f -> %.3f" % (v0, inst.layer_curves[0][cid].keys[1].v))
+    ge.set_sculpt_tool("smooth"); pe()
+    c_ = inst.layer_curves[0][cid]
+    spread0 = abs(c_.keys[1].v - 0.5 * (c_.keys[0].v + c_.keys[2].v))
+    p1 = QtCore.QPoint(int(cv.tx(c_.keys[1].t)), int(cv.ty(cv.disp(inst.rig.channels[cid], c_.keys[1].v))))
+    QTest.mousePress(cv, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, p1)
+    for i in range(1, 8):
+        QTest.mouseMove(cv, p1 + QtCore.QPoint(i % 2, 0)); pe()
+    QTest.mouseRelease(cv, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, p1); pe()
+    spread1 = abs(c_.keys[1].v - 0.5 * (c_.keys[0].v + c_.keys[2].v))
+    check("Smooth evens the key towards its neighbours", spread1 < spread0, "%.3f -> %.3f" % (spread0, spread1))
+    ge.set_sculpt_tool("smooth")
+    check("the same button turns the tool off", ge.sculpt_tool is None)
 
 
 QtCore.QTimer.singleShot(500, run)
