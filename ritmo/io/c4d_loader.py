@@ -143,7 +143,8 @@ def play(gen, frames, fps, speed=1.0):
 
 def probe(d):
     """How this Cinema 4D reads Alembic, measured with a triangle whose point 0 is (frame + 10, 0, 1): (x sign,
-    z sign, scale, offset sign). Defaults (z mirrored, positive offset = ahead) if it cannot be measured."""
+    z sign, scale, offset sign). If it cannot be measured, what Cinema 4D 2027.1 gave: z mirrored, a
+    positive offset delays the animation."""
     fps, n = 25, DATA["probe_frames"]
     try:
         doc, top = load(os.path.join(d, "abc", "probe.abc"))
@@ -169,10 +170,10 @@ def probe(d):
         loops = at(n + 3, 0) == 3
         print("toolanim crowd: Alembic check: x %+d, z %+d, scale %g, offset %+d, loop %s"
               % (sx, sz, k, sign, "ok" if loops else "reads frame %d instead of 3" % at(n + 3, 0)))
-        return sx, sz, k, sign or 1
+        return sx, sz, k, sign or -1
     except Exception as e:
         print("toolanim crowd: Alembic check not possible (%s), using the usual values" % e)
-        return 1, -1, 1.0, 1
+        return 1, -1, 1.0, -1
 
 
 def matrix(M, sx, sz, k):
