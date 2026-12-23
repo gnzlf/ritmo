@@ -18,6 +18,10 @@ if "--uninstall" in sys.argv:
     uninstall_from_app()
     sys.exit(0)
 
+if "--mcp" in sys.argv:                  # the MCP server for Claude (docs/MCP.md): no window
+    from ritmo.mcp.server import main as mcp_main
+    sys.exit(mcp_main())
+
 if "--version" in sys.argv:
     from ritmo import __version__
     print(__version__)

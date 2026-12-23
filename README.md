@@ -205,6 +205,7 @@ ta.add_shelf_button("Off+2", "ta.shift_keys(offset=2)")
 - [docs/MAYA_COMPAT.md](docs/MAYA_COMPAT.md): la capa de compatibilidad con Maya (scripts, AnimKey): qué hay, qué falta, rendimiento y estabilidad, y cómo agregar comandos.
 - [docs/api.json](docs/api.json): la misma referencia, para editores y asistentes.
 - [examples/scripts](examples/scripts): ejemplos.
+- [docs/MCP.md](docs/MCP.md): el servidor MCP para que Claude maneje la ventana abierta (`toolanim --mcp`).
 
 Los scripts se ejecutan desde *Windows → Script* (con un menú *Examples*), desde la *Command Line* o desde botones de shelf. Los de `%LOCALAPPDATA%\toolanim\scripts\startup` se ejecutan al abrir el programa.
 

@@ -17,6 +17,8 @@ DEFAULTS = {
     "geo/highlight": True,         # ...and the part under the mouse lit up
     "viewport/xrayOpacity": 60,    # % of the geometry drawn with X-Ray on (Maya's is about this)
     "viewport/vsync": False,       # wait for the screen's refresh: off answers the mouse a frame or two sooner
+    "mcp/enabled": False,          # Windows > Claude (MCP): Claude may run scripting commands in this window
+    "mcp/python": False,           # ...and any Python code
 }
 
 

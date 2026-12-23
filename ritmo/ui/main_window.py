@@ -191,6 +191,8 @@ class MainWindow(QtWidgets.QMainWindow):
         from .. import api
         api.attach(app=self)                # scripting API: `import toolanim as ta`
         sys.modules.setdefault("toolanim", api)
+        from ..mcp import bridge as mcp_bridge
+        mcp_bridge.install(self)            # Windows > Claude (MCP): off until the user turns it on
         QtCore.QTimer.singleShot(0, self._run_startup_scripts)
         theme.notifier.changed.connect(self._on_theme_changed)
         if theme.colors() != theme.DEFAULTS:            # a saved palette: panels with their own style sheets
@@ -453,6 +455,8 @@ class MainWindow(QtWidgets.QMainWindow):
         act(ge, "Script Editor", self.open_console, "Ctrl+Shift+P")
         from . import script_editor as _se
         _se.build_user_commands_menu(self, wn.addMenu("User Commands"))
+        from ..mcp import bridge as _mcp
+        _mcp.build_menu(self, wn.addMenu("Claude (MCP)"))
         act(ge, "Collaboration (several animators, one master)", lambda: self.toggle_dock("Collaboration", True))
         act(ge, "Maya Script Compatibility Report", self.maya_compat_report)
         me = wn.addMenu("Modeling Editors")
