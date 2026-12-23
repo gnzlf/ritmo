@@ -371,6 +371,7 @@ class Timeline(QtWidgets.QWidget):
                 s.set_value(ri, cid, v, autokey=False)
             self.app.pose_changed(False)
         elif op["kind"] == "hold":
+            self._end_hold(op)
             self.app.pose_changed(False)
             self.app.status.showMessage("Pose carried to frame %g: press S to key it" % self.app.scene.frame, 4000)
         self.update()
@@ -384,19 +385,36 @@ class Timeline(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------ MMB: carry the pose
     def _begin_hold(self):
+        """Maya: middle-drag on the time slider changes the time without evaluating the animation. The whole pose
+        stays (every animated channel of every rig, not only the selection) and S keys it on the new frame."""
         s = self.app.scene
-        self._op = {"kind": "hold", "values": {(ri, cid): s.current_value(ri, cid) for ri, cid in self.targets()}}
+        held = dict(s.pending)
+        for ri, inst in enumerate(s.rigs):
+            cids = set()
+            for lc in inst.layer_curves:
+                cids.update(cid for cid, c in lc.items() if c.keys)
+            for cid in cids:
+                if (ri, cid) not in held and cid in inst.rig.channels:
+                    held[(ri, cid)] = s.current_value(ri, cid)
+        self._op = {"kind": "hold", "values": held, "from": s.frame}
 
     def _hold_to(self, f):
         s = self.app.scene
         if f != s.frame:
-            self.app.goto(f)
-        for (ri, cid), v in self._op["values"].items():
-            if abs(s.rigs[ri].channel_value(cid, s.frame) - v) > 1e-9:
-                s.set_value(ri, cid, v, autokey=False)
+            self.app.goto(f)                      # clears the unkeyed values: the held pose goes back in at once
+        s.pending.update(self._op["values"])    # unkeyed values: the display evaluates them live, no cache to drop
         self.app.viewport.update()
         self.app.channelbox.refresh()
         self.update()
+
+    def _end_hold(self, op):
+        """Keep as unkeyed edits only what differs from the new frame's animation (the Channel Box shows those)."""
+        s = self.app.scene
+        held = op["values"]
+        s.pending.clear()
+        for (ri, cid), v in held.items():
+            if abs(s.rigs[ri].channel_value(cid, s.frame) - v) > 1e-9:
+                s.pending[(ri, cid)] = v
 
     # ------------------------------------------------------------------ move / scale keys in the range
     def _begin_edit(self, kind, x):

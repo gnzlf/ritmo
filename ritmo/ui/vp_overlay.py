@@ -58,7 +58,7 @@ class OverlayMixin:
         painter.setPen(QtGui.QColor(230, 230, 230))
         painter.drawText(QtCore.QPointF((self.width() - fm.horizontalAdvance(cam_name)) / 2, self.height() - 10), cam_name)
         painter.setPen(QtGui.QColor(150, 150, 150))
-        painter.drawText(80, self.height() - 30, "%s (%s)   Alt+LMB orbit · Alt+MMB pan · Alt+RMB zoom · F frame · Ctrl+Shift+click: space" % (
+        painter.drawText(80, self.height() - 30, "%s (%s)   Alt+LMB orbit · Alt+MMB pan · Alt+RMB zoom · F frame · Ctrl+Shift+RMB: space" % (
             {"translate": "move", "scale": "scale", "rotate": "rotate", "select": "select"}.get(self.tool, self.tool),
             {"local": "object"}.get(self.space, self.space)))
         if self.tool == "skinpaint" and self.brush_pos is not None:

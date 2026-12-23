@@ -1,8 +1,12 @@
 """Animation curves (Hermite, Maya-compatible tangents; weighted curves are cubic Beziers with tangent lengths)."""
 import bisect
+import math
 import numpy as np
 
 TANGENTS = ("auto", "spline", "clamped", "linear", "flat", "step", "fixed")
+
+
+CYCLES = ("cycle", "cycleRelative", "oscillate")    # Maya infinity types that repeat the curve
 
 
 class Key:
@@ -121,6 +125,25 @@ class AnimCurve:
         ks = self.keys
         if not ks:
             return 0.0
+        if len(ks) > 1 and ((t < ks[0].t and self.pre in CYCLES) or (t > ks[-1].t and self.post in CYCLES)):
+            # Maya's Pre / Post Infinity: Cycle, Cycle with Offset, Oscillate
+            mode = self.pre if t < ks[0].t else self.post
+            t0, t1 = ks[0].t, ks[-1].t
+            span = t1 - t0
+            if span <= 1e-9:
+                return ks[0].v
+            n = math.floor((t - t0) / span)
+            u = t - n * span
+            if mode == "oscillate" and n % 2:
+                u = t1 - (u - t0)
+            v = self._eval_in(u)
+            if mode == "cycleRelative":
+                v += n * (ks[-1].v - ks[0].v)
+            return v
+        return self._eval_in(t)
+
+    def _eval_in(self, t):
+        ks = self.keys
         if t <= ks[0].t:
             if self.pre == "linear" and len(ks) > 1:
                 return ks[0].v + (t - ks[0].t) * ks[0].islope

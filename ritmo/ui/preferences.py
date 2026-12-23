@@ -156,6 +156,9 @@ class Preferences(QtWidgets.QDialog):
         self._pref(f, "Vertical sync (takes effect at the next start)", "viewport/vsync",
                    "On: the viewport waits for the screen's refresh. Off (default, like Maya's viewport): dragging a "
                    "control answers the mouse a frame or two sooner")
+        self._spin(f, "X-Ray opacity", lambda: prefs.get("viewport/xrayOpacity"),
+                   lambda v: (prefs.set_("viewport/xrayOpacity", int(v)), [x.update() for x in (getattr(app, "all_viewports", None) or [app.viewport])]),
+                   5, 95, " %", slider=True, tip="How much of the geometry stays visible with X-Ray on (Display menu)")
         self._note(f, "Depth of field (the panel's button; its arrow picks the focus)")
         self._spin(f, "Blur", lambda: prefs.get("dof/blur"), lambda v: (prefs.set_("dof/blur", v), app.viewport.update()), 10, 400, " %")
         self._check(f, "Exact blur of the Maya camera", lambda: prefs.get("dof/physical"),

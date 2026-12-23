@@ -29,6 +29,15 @@ def vertex_normals(P, T):
     return n
 
 
+# a float driving visibility becomes a bool the way Maya does it: on from 0.5. Advanced Skeleton's hybrid spine
+# controls rely on it: their shapes take the average of "IK on", "hybrid vis on" and -0.5 (0.5 only when both are on).
+VIS_ON = 0.5
+
+
+def _vis_on(v):
+    return v >= VIS_ON
+
+
 class EngineChannel:
     __slots__ = ("rig", "node", "name", "slot", "plug", "comp", "kind", "minv", "maxv", "default", "enum", "nice")
 
@@ -54,6 +63,52 @@ class EngineChannel:
             v = min(self.maxv, v)
         self.rig.prog.V[self.slot] = v
 
+
+
+def _bspline_basis(knots, p, u):
+    """Values of the B-spline basis functions of degree p at u (full knot vector)."""
+    U = np.asarray(knots, float)
+    n = len(U) - p - 1
+    N = np.zeros(len(U) - 1)
+    hi = U[n]
+    if u >= hi:
+        k = max(i for i in range(len(U) - 1) if U[i] < U[i + 1] and U[i + 1] <= hi + 1e-12)
+        N[k] = 1.0
+    else:
+        for i in range(len(U) - 1):
+            if U[i] <= u < U[i + 1]:
+                N[i] = 1.0
+    for d in range(1, p + 1):
+        M = np.zeros(len(U) - 1 - d)
+        for i in range(len(M)):
+            a = (u - U[i]) / (U[i + d] - U[i]) * N[i] if U[i + d] != U[i] else 0.0
+            b = (U[i + d + 1] - u) / (U[i + d + 1] - U[i + 1]) * N[i + 1] if U[i + d + 1] != U[i + 1] else 0.0
+            M[i] = a + b
+        N = M
+    return N[:n]
+
+
+def _curve_sampler(desc, count):
+    """Matrix (count x ncv) turning a curve's CVs into the points the exporter sampled, None for 'the CVs as
+    they are', False when the counts do not match."""
+    p, ncv = int(desc.get("degree", 3)), int(desc["n"])
+    if p == 1:
+        if count == ncv:
+            return None
+        if count == ncv + 1:
+            B = np.zeros((count, ncv)); B[np.arange(ncv), np.arange(ncv)] = 1.0; B[ncv, 0] = 1.0
+            return B
+        return False
+    kn = list(desc["knots"])
+    full = [kn[0]] + kn + [kn[-1]]
+    a, b = full[p], full[ncv]
+    spans = ncv - p
+    if count != max(8, spans * 8) + 1:
+        return False
+    B = np.zeros((count, ncv))
+    for i in range(count):
+        B[i] = _bspline_basis(full, p, a + (b - a) * i / float(count - 1))
+    return B
 
 class EngineNode:
     def __init__(self, rig, d):
@@ -133,34 +188,72 @@ class EngineRig:
             self.warnings.append("pick map: %s" % e)
 
     # ------------------------------------------------------------------ visibility (Maya: hidden by the rig)
-    def _own_vis(self, name):
-        """Visibility of one node: a V slot when the rig drives it (FK/IK switch, toggles...), else a constant."""
+    def _plug_vis(self, name, attr, default=1.0):
+        """One visibility-like plug of a node: a V slot when the rig drives it (FK/IK switch, toggles...), else a
+        constant."""
         c = self.prog.compiler
         nV = len(self.prog.V)
         node = c.nodes.get(name)
         if node is None:
-            return 1.0
-        if (name, "visibility", -1) in c.incoming:
-            kind, a, b, comp = c.resolve(name, "visibility", -1)
+            return default
+        if (name, attr, -1) in c.incoming:
+            kind, a, b, comp = c.resolve(name, attr, -1)
             k = max(comp, 0)
             if kind == "out":
                 s = c.oslots.get((a, b))
-                return s[0] + k if s is not None and s[0] + k < nV else 1.0
+                return s[0] + k if s is not None and s[0] + k < nV else default
             if kind == "val":
                 s = c.vslots.get((a, b))
                 if s is not None and s[0] + k < nV:
                     return s[0] + k
-                v = c.nodes[a]["values"].get(b, 1.0)
+                v = c.nodes[a]["values"].get(b, default)
                 v = v[k] if isinstance(v, list) and len(v) > k else v
-                return float(v) if not isinstance(v, (list, dict)) else 1.0
+                return float(v) if not isinstance(v, (list, dict)) else default
             if kind == "const":
                 return float(np.asarray(a, float).reshape(-1)[k])
-            return 1.0
-        s = c.vslots.get((name, "visibility"))           # animatable visibility channel
+            return default
+        s = c.vslots.get((name, attr))                   # animatable channel
         if s is not None and s[0] < nV:
             return s[0]
-        v = node["values"].get("visibility", 1.0)
-        return float(v) if not isinstance(v, (list, dict)) else 1.0
+        v = node["values"].get(attr, default)
+        return float(v) if not isinstance(v, (list, dict)) else default
+
+    def _node_vis_terms(self, name):
+        """What hides one node in Maya's viewport: visibility, lodVisibility and the drawing override
+        (overrideEnabled on with overrideVisibility off). Each term is a V slot or a constant; any < 0.5 hides."""
+        terms = [self._plug_vis(name, "visibility"), self._plug_vis(name, "lodVisibility")]
+        en = self._plug_vis(name, "overrideEnabled", 0.0)
+        if not isinstance(en, float) or _vis_on(en):      # a driven overrideEnabled: assume on (rigs turn it on)
+            terms.append(self._plug_vis(name, "overrideVisibility"))
+        return terms
+
+    def _shapes_of(self, name):
+        sh = self.__dict__.get("_shape_index")
+        if sh is None:
+            sh = {}
+            for n, nd in self.prog.compiler.nodes.items():
+                if nd.get("type") == "nurbsCurve" and nd.get("parent"):
+                    sh.setdefault(nd["parent"], []).append(n)
+            self._shape_index = sh
+        return sh.get(name, ())
+
+    def _own_vis(self, name):
+        """Visibility terms of one node, inherited by its children (see _node_vis_terms)."""
+        return [t for t in self._node_vis_terms(name) if not (isinstance(t, float) and _vis_on(t))]
+
+    def _shape_vis(self, name):
+        """Terms of the item's curve shapes: they hide the item itself, not its children. Rigs hide controls
+        through the shape (Advanced Skeleton's IK / hybrid spine controls). With several shapes the control is
+        hidden only when all are: exact when they are all constant or all driven the same way."""
+        terms = []
+        shapes = self._shapes_of(name)
+        if shapes:
+            per = [[t for t in self._node_vis_terms(sn) if not (isinstance(t, float) and _vis_on(t))] for sn in shapes]
+            if len(per) == 1 or all(p == per[0] for p in per):
+                terms += per[0]
+            elif all(p and all(isinstance(t, float) for t in p) for p in per):
+                terms.append(0.0)                         # every shape hidden by a constant
+        return terms
 
     def _vis_table(self, names):
         """(constant ok per item, slots, owner of each slot) over each item and all its parents."""
@@ -169,15 +262,20 @@ class EngineRig:
         slots, owners = [], []
         for i, name in enumerate(names):
             n = self.nodes.get(name)
+            for v in self._shape_vis(name) if n is not None else ():
+                if isinstance(v, float):
+                    ok[i] = False
+                else:
+                    slots.append(v); owners.append(i)
             while n is not None:
                 if n.name not in own:
                     own[n.name] = self._own_vis(n.name)
-                v = own[n.name]
-                if isinstance(v, float):
-                    if v < 0.5:
-                        ok[i] = False
-                else:
-                    slots.append(v); owners.append(i)
+                for v in own[n.name]:
+                    if isinstance(v, float):
+                        if not _vis_on(v):
+                            ok[i] = False
+                    else:
+                        slots.append(v); owners.append(i)
                 n = n.parent
         return ok, np.asarray(slots, np.int64), np.asarray(owners, np.int64)
 
@@ -189,7 +287,7 @@ class EngineRig:
         ok, slots, owners = table
         vis = ok.copy()
         if len(slots):
-            hidden = V[slots] < 0.5
+            hidden = V[slots] < VIS_ON
             vis[owners[hidden]] = False
         return vis
 
@@ -289,6 +387,37 @@ class EngineRig:
             if ch is not None:
                 V[ch.slot] = v
 
+    def _dyn_shapes(self):
+        """{(control, shape index): (G offset, cv count, sampling matrix or None)} of the control shapes a
+        deformer drives, built once. The sampling matrix gives the same points the exporter wrote (degree 1: the
+        CVs, closed with the first one; else numSpans * 8 + 1 samples over the knot domain)."""
+        d = self.__dict__.get("_dyn_shape_cache")
+        if d is not None:
+            return d
+        d = {}
+        c = self.prog.compiler
+        for n in self.controls:
+            for si, shp in enumerate(n.shapes):
+                nm = shp.get("node")
+                pts = shp.get("points") or []
+                if not nm or len(pts) < 2 or (nm, "create", -1) not in c.incoming:
+                    continue
+                go = c.gslots.get(("go", nm, "local"))
+                if go is None:
+                    continue
+                off, desc = go
+                if desc.get("kind") != "curve":
+                    continue
+                try:
+                    B = _curve_sampler(desc, len(pts))
+                except Exception:
+                    continue
+                if B is False:
+                    continue
+                d[(n.name, si)] = (off, int(desc["n"]), B)
+        self._dyn_shape_cache = d
+        return d
+
     def snapshot(self):
         V = self.prog.V
         if getattr(self, "_ctrl_idx", None) is None:
@@ -309,6 +438,16 @@ class EngineRig:
             if len(self._jidx):
                 jarr = V[self._jidx].reshape(-1, 4, 4)
                 snap["joints"] = {n: m for n, m, v in zip(self._jnames, jarr, jv) if v}
+        dyn = self._dyn_shapes()
+        if dyn:
+            # control curves whose shape a deformer moves (Advanced Skeleton face controls on transformGeometry /
+            # the squash lattice): their drawn points come from the evaluated shape, not the exported one
+            G = self.prog.G
+            sp = {}
+            for (ctrl, si), (off, ncv, B) in dyn.items():
+                cv = G[off:off + 3 * ncv].reshape(-1, 3)
+                sp[(ctrl, si)] = B @ cv if B is not None else cv
+            snap["shape_pts"] = sp
         snap["nrm"] = []
         for m in self.meshes:
             p64 = np.ascontiguousarray(self.prog.mesh_points(m["src"]), np.float64)

@@ -27,6 +27,8 @@ TESTS = [
     ("test_api.py", HERO),
     ("test_fileformat.py",),
     ("test_cycles_find.py",),
+    ("test_blendshape_deltas.py",),
+    ("test_follicle_nurbs.py",),
 ]
 RIG = "<rig>"                       # replaced by the --rig file
 RIG_TESTS = [

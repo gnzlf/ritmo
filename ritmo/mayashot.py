@@ -34,7 +34,11 @@ def find_mayapy():
 
 
 SHOT_EXPORT_VERSION = 15     # bump when the shot exporter changes
-RIG_EXPORT_VERSION = 24      # bump when the rig exporter changes, so cached rigs are exported again
+RIG_EXPORT_VERSION = 28      # bump when the rig exporter changes, so cached rigs are exported again
+# 25: control shapes' visibility / drawing overrides (controls the rig hides through their curve shape)
+# 26: blendShape target deltas copied while Maya keeps them (older exports could hold garbage: exploded vertices)
+# 27: NURBS construction history (rebuildSurface...) exported as its geometry: ribbons / follicle rigs work
+# 28: tweaks stored on shapes with history (controlPoints / pnts) exported: face control shapes in place
 
 
 def cache_dir(*parts):
@@ -107,6 +111,9 @@ def export_shading(scene, mayapy=None, timeout=1800):
         return json.load(fh)
 
 
+_EXPORT_FAILED = set()      # rig files mayapy could not export again in this session
+
+
 def _rig_cache_path(rig_file):
     return os.path.join(cache_dir("rigs"), _key(rig_file, "v%d" % RIG_EXPORT_VERSION) + ".rrig.json")
 
@@ -124,11 +131,33 @@ def export_rig_cached(rig_file, mayapy=None, timeout=3600, force=False):
     out = _rig_cache_path(rig_file)
     if os.path.exists(out) and not force:
         return out, True
+    older = _older_rig_cache(rig_file)
+    if older and not force and rig_file in _EXPORT_FAILED:     # Maya already failed on it in this session
+        return older, True
     if not mayapy:
+        if older:                       # no Maya here: the rig as an older exporter wrote it, rather than nothing
+            return older, True
         raise RuntimeError("mayapy not found")
     # the exporter writes the .rgeo first and the .rrig.json last: the json only exists after a full export
-    _run(mayapy, ["--rig", rig_file, out], timeout)
+    try:
+        _run(mayapy, ["--rig", rig_file, out], timeout)
+    except Exception:
+        if older and not force:         # Maya failed (broken install, no licence...): keep working with the old export
+            _EXPORT_FAILED.add(rig_file)
+            print("toolanim: the rig could not be exported again, using the previous export: %s" % older)
+            return older, True
+        raise
     return out, False
+
+
+def _older_rig_cache(rig_file):
+    """The newest cached export of this same rig file (same size and date) by an older exporter version."""
+    folder = os.path.dirname(_rig_cache_path(rig_file))
+    for v in range(RIG_EXPORT_VERSION - 1, 0, -1):
+        p = os.path.join(folder, _key(rig_file, "v%d" % v) + ".rrig.json")
+        if os.path.exists(p):
+            return p
+    return None
 
 
 def build_maya_scene(scene, out, mayapy=None, timeout=3600):

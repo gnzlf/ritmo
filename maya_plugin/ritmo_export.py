@@ -28,11 +28,19 @@ SKIP_TYPES = {"time", "shadingEngine", "objectSet", "groupId", "dagPose", "hyper
               "defaultRenderUtilityList", "network", "script", "partition", "standardSurface",
               "displayLayerManager", "renderLayerManager", "lightLinker", "aiOptions", "aiAOVDriver", "aiAOVFilter",
               "sequenceManager", "polyExtrudeFace", "proximityWrap", "annotationShape"}
+# NURBS construction history the engine does not rebuild: its output geometry is exported as a value (it is static in
+# rigs: rebuilt ribbon surfaces / curves made once from an Orig shape). Without it the deformer after it had no input.
+SKIP_TYPES |= {"rebuildSurface", "rebuildCurve", "makeNurbPlane", "makeNurbCylinder", "makeNurbSphere", "loft",
+               "extrude", "offsetCurve", "detachCurve", "attachCurve", "fitBspline", "insertKnotSurface",
+               "insertKnotCurve", "curveFromSurfaceIso", "reverseSurface", "reverseCurve", "nurbsTessellate"}
 GEO_PASS = {"groupParts", "createColorSet"}
 DAG_XFORMS = {"transform", "joint", "ikHandle", "ikEffector", "clusterHandle", "baseLattice", "follicle", "locator"}
 TRANSFORM_ATTRS = ["translate", "rotate", "scale", "rotateOrder", "rotateAxis", "shear", "rotatePivot",
                    "rotatePivotTranslate", "scalePivot", "scalePivotTranslate", "inheritsTransform",
-                   "offsetParentMatrix", "visibility"]
+                   "offsetParentMatrix", "visibility", "lodVisibility", "overrideEnabled", "overrideVisibility"]
+# what hides a shape in Maya's viewport: rigs hide controls through their curve shapes (Advanced Skeleton's
+# IK / hybrid spine controls), with the shape's visibility or its drawing overrides
+SHAPE_VIS_ATTRS = ["visibility", "lodVisibility", "overrideEnabled", "overrideVisibility"]
 JOINT_ATTRS = ["jointOrient", "segmentScaleCompensate", "inverseScale"]
 HEAVY_ATTRS = {"weightList", "inputTarget", "input", "outputGeometry", "originalGeometry", "cachedInputs",
                "bindPreMatrix", "matrix", "lockWeights", "paintWeights", "ptw", "influenceColor", "dropoff",
@@ -809,8 +817,28 @@ def _export_node(n, d, nodes, E, conns, blob, warnings):
         # per-point driven components (spine curves driven by locators, mesh pnts, ...)
         for s_, p_ in inc:
             pk = plug_key(p_)[0]
-            if pk.startswith(("controlPoints[", "pnts[")):
+            if pk.startswith(("controlPoints[", "pnts[")) or (t == "nurbsCurve" and pk in SHAPE_VIS_ATTRS):
                 _connect_or_bake(n, d, s_, p_, E, conns, blob)
+        if inp and t in ("nurbsCurve", "nurbsSurface", "mesh") and p.isDestination:
+            # tweaks kept on a shape that has history (Maya adds them after the deformers): controlPoints / pnts
+            tw = []
+            try:
+                cp = fn.findPlug("pnts" if t == "mesh" else "controlPoints", False)
+                for i in cp.getExistingArrayAttributeIndices():
+                    el = cp.elementByLogicalIndex(i)
+                    if el.isDestination:
+                        continue                 # driven: exported as a connection
+                    v = [el.child(k).asDouble() for k in range(3)]
+                    if abs(v[0]) + abs(v[1]) + abs(v[2]) > 1e-9:
+                        tw.append([int(i)] + v)
+            except Exception:
+                tw = []
+            if tw:
+                d["data"]["tweaks"] = tw
+        if t == "nurbsCurve":                    # its own visibility values (the driven ones are connected above)
+            for a in SHAPE_VIS_ATTRS:
+                if fn.hasAttribute(a):
+                    export_plug(fn.findPlug(a, False), d["values"])
         if t == "locator":
             export_plug(fn.findPlug("localPosition", False), d["values"])
         if t == "follicle":
@@ -1348,12 +1376,14 @@ def _exp_blendshape(n, d, fn, obj, inc, nodes, E, conns, blob, warnings):
             item = mplug(base)
             pts = comps = None
             try:
-                o = mplug(base + ".inputPointsTarget").asMObject()
-                if not o.isNull():
-                    pts = om.MFnPointArrayData(o).array()
-                o = mplug(base + ".inputComponentsTarget").asMObject()
-                if not o.isNull():
-                    comps = om.MFnComponentListData(o)
+                # copy the points while their data object is alive: MFnPointArrayData.array() points into it, and
+                # reusing the variable freed it (the export kept garbage deltas: exploded vertices in toolanim)
+                o_pts = mplug(base + ".inputPointsTarget").asMObject()
+                if not o_pts.isNull():
+                    pts = [om.MPoint(p_.x, p_.y, p_.z) for p_ in om.MFnPointArrayData(o_pts).array()]
+                o_cmp = mplug(base + ".inputComponentsTarget").asMObject()
+                if not o_cmp.isNull():
+                    comps = om.MFnComponentListData(o_cmp)
             except Exception as e:
                 warnings.append("%s target %d read failed: %s" % (n, ti, e))
             if pts is None or len(pts) == 0:

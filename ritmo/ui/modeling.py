@@ -210,9 +210,13 @@ class ModelTools:
         comp = getattr(app, "model_comp", None)
         mr = s.model_rig()
         hidden = (getattr(mr, "hidden_nodes", None) or ()) if mr is not None else ()
+        mri = s.rigs.index(mr) if mr is not None and mr in s.rigs else None
         for m in s.models:
             if m["name"] in hidden or (mr is not None and not mr.visible):
                 continue                                     # outliner eye / isolate select
+            vcid = m["name"] + ".visibility"
+            if mri is not None and vcid in mr.rig.channels and s.current_value(mri, vcid) < 0.5:
+                continue                                     # Channel Box Visibility (keyable, as in Maya)
             e = self._entry(m)
             M = self.world(m["name"])
             gl.glUniformMatrix4fv(u("model"), 1, False, np.ascontiguousarray(M, np.float32))

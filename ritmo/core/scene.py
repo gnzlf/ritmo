@@ -657,7 +657,90 @@ class Scene:
         st = {"path": os.path.abspath(path), "name": os.path.splitext(os.path.basename(path))[0], "visible": True,
               "overrides": {}}
         self.sets.append(st)
+        self.rebuild_model_rig()                   # its keyable group
         return st
+
+    def import_geometry(self, path):
+        """Maya File > Import of an Alembic / FBX / USD file (not a reference): still meshes become editable
+        polygon models saved in the scene; moving or deforming ones stay linked to the file for their animation,
+        as an imported group that moves freely. Returns {"models": [names], "animated": n, "set": index or None}."""
+        from ..io import sets as setio, importgeo
+        meshes = setio.load(path)[0]
+        static, anim = importgeo.split(meshes)
+        self.checkpoint()
+        used = {m["name"] for m in self.models}
+        names = []
+        for md in static:
+            try:
+                mesh = importgeo.model_mesh(md)
+            except Exception as e:
+                print("import: %s skipped (%s)" % (md.get("name"), e))
+                continue
+            if not mesh["faces"]:
+                continue
+            base, k = importgeo.base_name(md), 1
+            nm = base
+            while nm in used:
+                nm, k = "%s%d" % (base, k), k + 1
+            used.add(nm)
+            mats = md.get("materials") or []
+            col = list((mats[0].get("color") if mats else None) or [0.62, 0.62, 0.62])[:3]
+            self.models.append({"name": nm, "kind": "polyMesh", "mesh": mesh, "t": [0.0] * 3, "r": [0.0] * 3,
+                                "s": [1.0] * 3, "color": col, "smooth": 0, "rev": 0, "soft": True,
+                                "imported_from": os.path.abspath(path)})
+            names.append(nm)
+        si = None
+        if anim:
+            st = self.add_set(path)
+            st["imported"] = True                  # moves like any object, not a reference
+            st["exclude"] = sorted({m.get("path", m.get("name")) for m in static})
+            si = len(self.sets) - 1
+        if names:
+            self.rebuild_model_rig()
+        self.invalidate()
+        return {"models": names, "animated": len(anim), "set": si}
+
+    SET_ATTRS = ("translateX", "translateY", "translateZ", "rotateX", "rotateY", "rotateZ",
+                 "scaleX", "scaleY", "scaleZ", "visibility")
+
+    def set_attr(self, si, path, attr):
+        """Channel Box value of a referenced / imported set: the whole set (path "") or one of its groups / objects.
+        Rotations in degrees, as Maya shows them."""
+        st = self.sets[si]
+        if attr == "visibility":
+            if not path:
+                return 1.0 if st.get("visible", True) else 0.0
+            return 0.0 if path in set(st.get("hidden") or ()) else 1.0
+        ov = (st.get("xform") if not path else st.get("overrides", {}).get(path)) or {}
+        key = "t" if attr.startswith("translate") else "r" if attr.startswith("rotate") else "s"
+        dflt = [1.0, 1.0, 1.0] if key == "s" else [0.0, 0.0, 0.0]
+        return float((ov.get(key) or dflt)["XYZ".index(attr[-1])])
+
+    def set_set_attr(self, si, path, attr, value):
+        """Set a Channel Box value of a set (see set_attr): translate / rotate / scale / visibility."""
+        st = self.sets[si]
+        self.checkpoint()
+        if attr == "visibility":
+            on = float(value) > 0.5
+            if not path:
+                st["visible"] = on
+            else:
+                hid = [h for h in (st.get("hidden") or []) if h != path]
+                if not on:
+                    hid.append(path)
+                st["hidden"] = hid
+        else:
+            ov = dict((st.get("xform") if not path else st.setdefault("overrides", {}).get(path))
+                      or {"t": [0.0, 0.0, 0.0], "r": [0.0, 0.0, 0.0], "s": [1.0, 1.0, 1.0]})
+            key = "t" if attr.startswith("translate") else "r" if attr.startswith("rotate") else "s"
+            vec = list(ov.get(key) or ([1.0] * 3 if key == "s" else [0.0] * 3))
+            vec["XYZ".index(attr[-1])] = float(value)
+            ov[key] = vec
+            if path:
+                st.setdefault("overrides", {})[path] = ov
+            else:
+                st["xform"] = ov
+        self.set_rev = getattr(self, "set_rev", 0) + 1
 
     def import_animation(self, path, ri=None, reference=False):
         """Apply a .ranim.json (toolanim or Maya shot export) to the rig instances it names.
@@ -1093,6 +1176,89 @@ class Scene:
         return res
 
     # ------------------------------------------------------------- polygon models
+    def _set_group_nodes(self):
+        """A keyable group transform per referenced / imported set (Maya: the reference's or the import's top
+        node): translate / rotate / scale / visibility, animated like any control (autokey, S, Graph Editor)."""
+        from .deformers import _xform_values
+        used = {m["name"] for m in self.models}
+        out = []
+        for st in self.sets:
+            nm = st.get("node")
+            if not nm or nm in used:
+                base = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in st.get("name", "set")) + "_grp"
+                nm, k = base, 1
+                while nm in used:
+                    nm, k = "%s%d" % (base, k), k + 1
+                st["node"] = nm
+            used.add(nm)
+            xf = st.get("xform") or {}
+            attrs = {}
+            for a in ("translate", "rotate", "scale"):
+                for j, ax in enumerate("XYZ"):
+                    attrs[a + ax] = {"plug": a, "comp": j, "nice": "%s %s" % (a.capitalize(), ax),
+                                     "type": "angle" if a == "rotate" else "double"}
+            attrs["visibility"] = {"plug": "visibility", "nice": "Visibility", "type": "bool", "default": 1.0,
+                                   "min": 0.0, "max": 1.0}
+            vals = _xform_values(xf.get("t", [0, 0, 0]), xf.get("r", [0, 0, 0]), xf.get("s", [1, 1, 1]))
+            vals["visibility"] = 1.0 if st.get("visible", True) else 0.0
+            out.append({"name": nm, "type": "transform", "parent": "toolanim_models", "values": vals, "attrs": attrs,
+                        "isControl": True, "shapes": [], "isSetGroup": True})
+        return out
+
+    def set_node(self, si):
+        """(model rig index, node name) of a set's keyable group, or None."""
+        mr = self.model_rig()
+        if mr is None or si >= len(self.sets):
+            return None
+        nm = self.sets[si].get("node")
+        return (self.rigs.index(mr), nm) if nm and nm in mr.rig.nodes else None
+
+    def set_group_moves(self, si):
+        """True when set si's keyable group has keys or values off its rest (it moves or hides the set)."""
+        hit = self.set_node(si)
+        if hit is None:
+            return False
+        ri, nm = hit
+        inst = self.rigs[ri]
+        pre = nm + "."
+        for lc in inst.layer_curves:
+            for cid, c in lc.items():
+                if c.keys and cid.startswith(pre):
+                    return True
+        for cid, v in list(inst.static.items()) + [(c, v) for (r, c), v in self.pending.items() if r == ri]:
+            if cid.startswith(pre):
+                a = cid[len(pre):]
+                dflt = 1.0 if a.startswith("scale") or a == "visibility" else 0.0
+                if abs(v - dflt) > 1e-9:
+                    return True
+        return False
+
+    def set_group_export(self, si):
+        """A set's keyable group for exports: {"name", "curves": {attr: [[frame, value, in, out], ...]},
+        "static": {attr: value}} with rotations in degrees, or None when it never moves."""
+        hit = self.set_node(si)
+        if hit is None:
+            return None
+        ri, nm = hit
+        mr = self.rigs[ri]
+        out = {"name": nm, "curves": {}, "static": {}}
+        moved = False
+        for cid in mr.rig.channels:
+            node, attr = cid.split(".", 1)
+            if node != nm:
+                continue
+            conv = (lambda v: math.degrees(v)) if attr.startswith("rotate") else (lambda v: v)
+            cv = mr.layer_curves[0].get(cid)
+            if cv is not None and cv.keys:
+                out["curves"][attr] = [[k.t, conv(k.v), k.itype, k.otype] for k in cv.keys]
+                moved = True
+            else:
+                v = conv(mr.channel_value(cid, self.frame))
+                out["static"][attr] = v
+                dflt = 1.0 if attr.startswith("scale") or attr == "visibility" else 0.0
+                moved = moved or abs(v - dflt) > 1e-9
+        return out if moved else None
+
     def model_rig(self):
         for r in self.rigs:
             if getattr(r.rig, "is_model_rig", False):
@@ -1104,7 +1270,8 @@ class Scene:
         from .deformers import _xform_values
         from .graph import Rig
         old = self.model_rig()
-        if not self.models:
+        set_nodes = self._set_group_nodes()
+        if not self.models and not set_nodes:
             if old is not None:
                 self.rigs.remove(old)
                 self.invalidate()
@@ -1117,13 +1284,17 @@ class Scene:
                 for j, ax in enumerate("XYZ"):
                     attrs[a + ax] = {"plug": a, "comp": j, "nice": "%s %s" % (a.capitalize(), ax),
                                      "type": "angle" if a == "rotate" else "double"}
+            attrs["visibility"] = {"plug": "visibility", "nice": "Visibility", "type": "bool", "default": 1.0,
+                                   "min": 0.0, "max": 1.0}          # Maya: every transform has it, keyable
             vals = _xform_values(m["t"], m["r"], m["s"])
+            vals["visibility"] = 1.0 if m.get("visible", True) else 0.0
             if m.get("pivot"):                     # Maya: rotate / scale pivot, rotatePivotTranslate keeps it in place
                 vals["rotatePivot"] = list(map(float, m["pivot"]))
                 vals["scalePivot"] = list(map(float, m["pivot"]))
                 vals["rotatePivotTranslate"] = list(map(float, m.get("pivotT") or [0.0, 0.0, 0.0]))
             nodes.append({"name": m["name"], "type": "transform", "parent": "toolanim_models",
                           "values": vals, "attrs": attrs, "isControl": True, "shapes": []})
+        nodes += set_nodes
 
         class ModelRig(Rig):
             is_model_rig = True
@@ -1917,6 +2088,9 @@ class Scene:
     # a value dragged in a field (ui.dragfield): everything it changes is one undo step
     _drag_undo = None                             # None, "armed" (the next checkpoint counts) or "held" (done)
 
+    UNDO_LEVELS = 200                             # scene states kept (selection steps do not count)
+    selection_io = None                           # (get, set) of the application's selection, given by the UI
+
     def checkpoint(self):
         if Scene._drag_undo == "held":
             return
@@ -1924,9 +2098,31 @@ class Scene:
             Scene._drag_undo = "held"
         state = self._state()
         self.undo_stack.append(state)
-        if len(self.undo_stack) > 200:
-            self.undo_stack.pop(0)
+        self._trim_undo()
         self.redo_stack.clear()
+
+    def _trim_undo(self):
+        st = self.undo_stack
+        if len(st) <= self.UNDO_LEVELS:
+            return
+        full = sum(1 for x in st if "__sel__" not in x)
+        while st and (full > self.UNDO_LEVELS or len(st) > 4 * self.UNDO_LEVELS):
+            if "__sel__" not in st.pop(0):
+                full -= 1
+
+    def push_selection(self, before):
+        """A selection change is an undo step, as in Maya: Z after deselecting a control selects it again.
+        before: the selection as it was (whatever the UI's selection_io get returns)."""
+        self.undo_stack.append({"__sel__": before})
+        self._trim_undo()
+        self.redo_stack.clear()
+
+    def _swap_selection(self, entry, other_stack):
+        io = self.selection_io
+        if io is not None:
+            other_stack.append({"__sel__": io[0]()})
+            io[1](entry["__sel__"])
+        return True
 
     def _restore(self, state):
         state = self._thaw(state)
@@ -1975,7 +2171,10 @@ class Scene:
             self.display_layers = copy.deepcopy(state["displayLayers"])
             self.apply_display_layers(False)
         if "sets" in state:
+            n_before = [st.get("node") for st in self.sets]
             self.sets[:] = state["sets"]
+            if [st.get("node") for st in self.sets] != n_before:
+                self._restore_model_rig = True        # a set came or went: its keyable group too
         if getattr(self, "_restore_deformer_rig", False):
             self._restore_deformer_rig = False
             self.rebuild_deformer_rig()
@@ -2024,6 +2223,8 @@ class Scene:
     def undo(self):
         if not self.undo_stack:
             return False
+        if "__sel__" in self.undo_stack[-1]:
+            return self._swap_selection(self.undo_stack.pop(), self.redo_stack)
         self.redo_stack.append(self._state())
         self._restore(self.undo_stack.pop())
         return True
@@ -2031,6 +2232,8 @@ class Scene:
     def redo(self):
         if not self.redo_stack:
             return False
+        if "__sel__" in self.redo_stack[-1]:
+            return self._swap_selection(self.redo_stack.pop(), self.undo_stack)
         self.undo_stack.append(self._state())
         self._restore(self.redo_stack.pop())
         return True
@@ -2952,7 +3155,7 @@ class Scene:
         self.path = path
         self.undo_stack.clear(); self.redo_stack.clear()
         self.invalidate()
-        if self.models:
+        if self.models or self.sets:
             mr_ = self.rebuild_model_rig()
             ma = data.get("modelAnim") or {}
             mr_.layer_curves = [{k: AnimCurve.from_dict(c) for k, c in ma.get("curves", {}).items()}] + \
@@ -3053,6 +3256,8 @@ class Scene:
             data["sculpt"] = sculpt
         data["displayLayers"] = self.export_display_layers()
         lo, hi = self.start, self.end
+        if self.anim_range:                        # layers are baked over the whole animation range, not only playback
+            lo, hi = min(lo, int(self.anim_range[0])), max(hi, int(self.anim_range[1]))
         from . import timewarp
         data["timewarps"] = timewarp.export(self)
         if self.constraints:
@@ -3068,6 +3273,13 @@ class Scene:
             data["cameraEdits"] = ce_
         if self.models:
             data["models"] = self.export_models()
+        groups = []
+        for si, st in enumerate(self.sets):
+            g = self.set_group_export(si)
+            if g:                                  # a set moved / keyed in toolanim: a group over it in Maya
+                groups.append(dict(g, set=st.get("name"), path=st.get("source") or st.get("path")))
+        if groups:
+            data["setGroups"] = groups
         if self.materials or self.mat_assign or self.shade_nodes:
             from . import materials as _mt
             data["materials"] = _mt.export(self)
@@ -3090,9 +3302,15 @@ class Scene:
             for cid in layered:
                 # additive layers are baked per frame so Maya gets the exact result
                 # (in curve time: a time warp goes to Maya as a warp)
-                ws = [r.wt(f, cid) for f in range(self.start, self.end + 1)] if r.warp is not None else (lo, hi)
-                curves[cid] = {"keys": [[f, r.channel_value(cid, f, raw=True), "linear", "linear", 0.0, 0.0]
-                                        for f in range(int(math.floor(min(ws))), int(math.ceil(max(ws))) + 1)]}
+                ws = [r.wt(f, cid) for f in range(lo, hi + 1)] if r.warp is not None else (lo, hi)
+                ks = [[f, r.channel_value(cid, f, raw=True), "linear", "linear", 0.0, 0.0]
+                      for f in range(int(math.floor(min(ws))), int(math.ceil(max(ws))) + 1)]
+                for i, k in enumerate(ks):         # the slopes Maya writes as given: straight between frames
+                    if i > 0:
+                        k[4] = k[1] - ks[i - 1][1]
+                    if i + 1 < len(ks):
+                        k[5] = ks[i + 1][1] - k[1]
+                curves[cid] = {"keys": ks}
             # statics that differ from rest become single keys so Maya gets the pose
             for cid, v in r.static.items():
                 if cid not in curves and abs(v - r.rig.rest_values.get(cid, 0.0)) > 1e-9:

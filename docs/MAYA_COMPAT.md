@@ -3,7 +3,7 @@
 Este documento resume cómo funciona la capa que hace correr scripts de Maya (`maya.cmds`, `maya.mel`,
 `OpenMaya`) dentro de toolanim, en qué estado está y qué falta. Se actualiza cada vez que se agrega o se arregla algo.
 
-Última actualización: 2026-12-21 (después de v0.14.6).
+Última actualización: 2026-12-23 (v0.14.9).
 
 ## Cómo funciona
 
@@ -25,6 +25,15 @@ Este documento resume cómo funciona la capa que hace correr scripts de Maya (`m
 - `selectType`, `selectMode`, `viewFit`, `namespace`, `pickWalk`, `mute`, `progressWindow`, `flushUndo`, `dgeval`, `getModifiers`, `setFocus`, `displayPref`, `commandEcho`, `cycleCheck`, `ogs`, `lockNode`, `headsUpDisplay`, `shelfButton`.
 - Controles: `textScrollList`, `iconTextCheckBox`, `iconTextButton`, `symbolButton`, `tabLayout`, `radioCollection` / `radioButton`, `popupMenu`.
 - Los hotkeys de AnimKey ganan a los de toolanim (como a los de Maya). Los límites de atributos se respetan al evaluar las curvas.
+
+## Qué se agregó en 0.14.9
+
+- Rigs comparados contra Maya real (mayapy) nodo por nodo y vértice por vértice: follicles con parameterU/V normalizados, superficies y curvas NURBS periódicas, tweaks guardados en los shapes (controlPoints / pnts), historia NURBS (rebuildSurface…) exportada como geometría, constraints orient/aim bajo padres espejados (escala negativa), visibilidad de los shapes de los controles y forma deformada de los controles (transformGeometry / ffd).
+- Deltas basura de blendShape en exportaciones viejas: se ignoran (el exportador nuevo ya no los produce).
+- Graph Editor con las teclas de Maya (1/2/3, T, K, Alt+Z/Y, Shift+9/0, Ctrl+Alt+,/.), regla de tiempo, zoom con caja.
+- Selección en el undo, modificadores de selección de Maya, botón del medio en el time slider, X-Ray regulable, AO con la iluminación por defecto.
+- File > Import de Alembic / FBX / USD (modelos editables), grupos keyeables de los sets y su exportación (Alembic, OBJ, Maya), Pre/Post Infinity en ciclos.
+- Pendiente: `poseInterpolator` (correctivos por pose de Maya) todavía no se evalúa.
 
 ## Lo que falta (por prioridad)
 

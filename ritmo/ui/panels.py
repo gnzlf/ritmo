@@ -196,6 +196,10 @@ class ChannelBox(QtWidgets.QTableWidget):
             if getattr(inst, "is_model_rig", False) or getattr(inst.rig, "is_model_rig", False) or \
                     (self.app.scene.model(name) is not None and inst is self.app.scene.model_rig()):
                 cids += self._input_rows(ri, name)
+        elif getattr(self.app.viewport, "set_sel", None) is not None and self.app.viewport.set_sel[0] < len(self.app.scene.sets):
+            # a referenced / imported set, one of its groups or objects: Maya's transform channels
+            si, path = self.app.viewport.set_sel[:2]
+            cids = [(None, None, ("__set__", si, path, a)) for a in self.app.scene.SET_ATTRS]
         elif getattr(self.app, "model_comp", None) and getattr(self.app, "model_mode", "object") != "object":
             mr = self.app.scene.model_rig()        # component mode: Maya keeps showing the object's INPUTS
             if mr is not None:
@@ -205,10 +209,25 @@ class ChannelBox(QtWidgets.QTableWidget):
             self._names_shown = self.name_mode
             held = {self._attr_key(self.rows[r]) for r in {i.row() for i in self.selectedIndexes()} if r < len(self.rows)}
             self.setRowCount(len(cids))
-            self.setHorizontalHeaderLabels([sel[-1][1] if sel else "", ""])
+            hdr = sel[-1][1] if sel else ""
+            if not sel and cids and cids[0][2] and cids[0][2][0] == "__set__":
+                st_ = self.app.scene.sets[cids[0][2][1]]
+                hdr = (cids[0][2][2].rstrip("/").rsplit("/", 1)[-1] or st_.get("name", "")) if cids[0][2][2] else st_.get("name", "")
+            self.setHorizontalHeaderLabels([hdr, ""])
             for i, (ri, cid, an) in enumerate(cids):
                 if cid is None and an and an[0] in ("__header__", "__input__"):
                     self._input_items(i, an)
+                    continue
+                if cid is None and an and an[0] == "__set__":
+                    nice = {"translate": "Translate ", "rotate": "Rotate ", "scale": "Scale "}
+                    a = an[3]
+                    lab = next((v + a[-1] for k, v in nice.items() if a.startswith(k)), "Visibility")
+                    it = QtWidgets.QTableWidgetItem(self._label(a, lab))
+                    it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                    it.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                    self.setItem(i, 0, it)
+                    v = QtWidgets.QTableWidgetItem("")
+                    self.setItem(i, 1, v)
                     continue
                 if cid is None:
                     label = self._label(an[0], an[1])
@@ -243,6 +262,14 @@ class ChannelBox(QtWidgets.QTableWidget):
         for i, (ri, cid, an) in enumerate(self.rows):
             item = self.item(i, 1)
             if cid is None and an and an[0] == "__header__":
+                continue
+            if cid is None and an and an[0] == "__set__":
+                if an[1] >= len(s.sets):
+                    continue
+                v = s.set_attr(an[1], an[2], an[3])
+                txt = ("on" if v > 0.5 else "off") if an[3] == "visibility" else "%.3f" % v
+                if item.text() != txt:
+                    item.setText(txt)
                 continue
             if cid is None and an and an[0] == "__input__":
                 m = s.model(an[1])
@@ -378,6 +405,19 @@ class ChannelBox(QtWidgets.QTableWidget):
         ri, cid, an = self.rows[item.row()]
         if cid is None and an and an[0] == "__input__":
             self._input_edited(an, item.text())
+            return
+        if cid is None and an and an[0] == "__set__":
+            txt = item.text().strip().lower()
+            try:
+                val = (1.0 if txt in ("1", "on", "true", "yes") else 0.0) if an[3] == "visibility" else float(txt)
+            except ValueError:
+                self.refresh()
+                return
+            self.app.scene.set_set_attr(an[1], an[2], an[3], val)
+            for v in getattr(self.app, "all_viewports", None) or [self.app.viewport]:
+                v._pal_layout = None
+                v.update()
+            self.refresh()
             return
         if cid is None:                          # locked / driven attributes are not edited (Maya)
             self.refresh()
@@ -887,7 +927,10 @@ class Outliner(QtWidgets.QWidget):
                 for row in (outl or []):
                     if row[3]:
                         cols[row[0]] = row[3]
+                set_groups = {st.get("node") for st in self.app.scene.sets} if getattr(rig, "is_model_rig", False) else ()
                 for n in rig.controls:
+                    if n.name in set_groups:          # a set's group: its item is the set itself (below)
+                        continue
                     kind_ = "constraint" if getattr(rig, "is_constraint_rig", False) else "control"
                     if getattr(rig, "is_cam_rig", False):
                         kind_ = "camera" if self.app.scene.cam(n.name) else "locator" if n.shapes else "group"
@@ -899,6 +942,8 @@ class Outliner(QtWidgets.QWidget):
                     it.setData(0, OBJ_ROLE, ("node", ri, n.name))
                     self.items[(ri, n.name)] = it
                 for n in rig.controls:
+                    if (ri, n.name) not in self.items:
+                        continue
                     p = ctl_parent(n)
                     (self.items[(ri, p.name)] if p is not None and (ri, p.name) in self.items else top).addChild(self.items[(ri, n.name)])
             if helper:
@@ -919,7 +964,10 @@ class Outliner(QtWidgets.QWidget):
             it.setData(0, OBJ_ROLE, ("set", si))
             it.setFlags(it.flags() | QtCore.Qt.ItemIsSelectable)
             self.items[("set", si, "")] = it
-            it.setData(0, REF_ROLE, "ref" if (st.get("source") or st.get("path")) else None)
+            hit_ = self.app.scene.set_node(si)
+            if hit_ is not None:
+                self.items[hit_] = it                 # its keyable group: selected, the set item is highlighted
+            it.setData(0, REF_ROLE, "ref" if (st.get("source") or st.get("path")) and not st.get("imported") else None)
             self.tree.addTopLevelItem(it)
             self._set_children(it, si, st, sorted(set(set_paths.get(si, ()))), shapes_on)
             self._dim(it, False)
@@ -1205,27 +1253,31 @@ class GraphCanvas(QtWidgets.QWidget):
     def curves(self):
         res = []
         s = self.app.scene
-        norm = getattr(self.ed, "normalized", False)
+        mode = self.ed.view_mode
         self._norm = {}
         for i, (ri, cid) in enumerate(self.ed.visible_cids()):
             c = s.rigs[ri].curves.get(cid)
             if c and c.keys:
                 ch = s.rigs[ri].rig.channels[cid]
                 res.append((ri, cid, c, ch, axis_color(cid)))
-                if norm:                      # Maya Normalize: every curve shown in -1..1 (display only)
-                    vs = [display_value(ch, k.v) for k in c.keys]
-                    lo, hi = min(vs), max(vs)
-                    self._norm[id(ch)] = (0.5 * (lo + hi), max(0.5 * (hi - lo), 1e-6))
+        if mode != "absolute":
+            # Maya Normalized (3): every curve in -1..1; Stacked (2): each one also in its own lane (display only)
+            n = len(res)
+            for j, (ri, cid, c, ch, col) in enumerate(res):
+                vs = [display_value(ch, k.v) for k in c.keys]
+                lo, hi = min(vs), max(vs)
+                off = 2.4 * (n - 1 - j) if mode == "stacked" else 0.0
+                self._norm[id(ch)] = (0.5 * (lo + hi), max(0.5 * (hi - lo), 1e-6), off)
         return res
 
     def disp(self, ch, v):
         v = display_value(ch, v)
-        n = getattr(self, "_norm", {}).get(id(ch)) if getattr(self.ed, "normalized", False) else None
-        return (v - n[0]) / n[1] if n else v
+        n = getattr(self, "_norm", {}).get(id(ch)) if self.ed.view_mode != "absolute" else None
+        return (v - n[0]) / n[1] + n[2] if n else v
 
     def nscale(self, ch):
-        """Display units per channel unit beyond degrees (normalized view: the curve's half range)."""
-        n = getattr(self, "_norm", {}).get(id(ch)) if getattr(self.ed, "normalized", False) else None
+        """Display units per channel unit beyond degrees (normalized / stacked view: the curve's half range)."""
+        n = getattr(self, "_norm", {}).get(id(ch)) if self.ed.view_mode != "absolute" else None
         return n[1] if n else 1.0
 
     def frame_all(self, everything=False):
@@ -1282,6 +1334,12 @@ class GraphCanvas(QtWidgets.QWidget):
         s = self.app.scene
         p.setPen(QtGui.QPen(QtGui.QColor(220, 60, 60), 1.5))
         p.drawLine(QtCore.QPointF(self.tx(s.frame), 0), QtCore.QPointF(self.tx(s.frame), self.height()))
+        # Maya's time ruler on top: click / drag it to change the time (K + drag does it anywhere)
+        p.fillRect(QtCore.QRectF(0, 0, self.width(), self.RULER_PX), QtGui.QColor(0, 0, 0, 70))
+        p.setPen(QtGui.QColor(230, 230, 230))
+        fx = self.tx(s.frame)
+        p.fillRect(QtCore.QRectF(fx - 14, 0, 28, self.RULER_PX), QtGui.QColor(200, 55, 55))
+        p.drawText(QtCore.QRectF(fx - 14, 0, 28, self.RULER_PX), QtCore.Qt.AlignCenter, "%g" % s.frame)
         # curves
         view = (self.x0, self.x1, self.y0, self.y1, self.width(), self.height())
         cache = getattr(self, "_pcache", None)
@@ -1342,9 +1400,13 @@ class GraphCanvas(QtWidgets.QWidget):
         if self.box:
             p.setPen(QtGui.QPen(QtGui.QColor(120, 200, 255), 1, QtCore.Qt.DashLine))
             p.drawRect(QtCore.QRectF(self.box[0], self.box[1]).normalized())
+        if getattr(self, "zbox", None) is not None:
+            p.setPen(QtGui.QPen(QtGui.QColor(230, 230, 230), 1, QtCore.Qt.DashLine))
+            p.drawRect(QtCore.QRectF(self.zbox[0], self.zbox[1]).normalized())
         p.end()
 
     HANDLE_PX = 45.0
+    RULER_PX = 16
 
     def handle_pos(self, ch, k, side, c=None, i=None):
         """Screen position of a key's tangent handle: fixed on-screen length, or on weighted curves the real
@@ -1382,10 +1444,25 @@ class GraphCanvas(QtWidgets.QWidget):
                     return (ri, cid, i)
         return None
 
+    def _scrub_to(self, x):
+        f = round(self.ft(x))
+        if f != self.app.scene.frame:
+            self.app.goto(f)
+
     def mousePressEvent(self, e):
         self.last = e.position()
+        self.press = e.position()
         self.setFocus()
-        if e.modifiers() & QtCore.Qt.AltModifier:
+        mods = e.modifiers()
+        if mods & QtCore.Qt.AltModifier:
+            if mods & QtCore.Qt.ControlModifier and e.button() == QtCore.Qt.LeftButton:
+                self.zbox = [e.position(), e.position()]            # Ctrl+Alt+LMB: box zoom
+            self.nav_axis = None
+            self._push_view()
+            return
+        if getattr(self, "k_held", False) or (e.button() == QtCore.Qt.LeftButton and e.position().y() < self.RULER_PX):
+            self.scrub = True                                       # K + drag / the time ruler: change the time
+            self._scrub_to(e.position().x())
             return
         if e.button() == QtCore.Qt.MiddleButton and getattr(self, "insert_mode", False):
             self.insert_key(e.position())
@@ -1428,14 +1505,29 @@ class GraphCanvas(QtWidgets.QWidget):
         pos = e.position()
         d = pos - (self.last or pos)
         self.last = pos
+        if getattr(self, "scrub", False) and e.buttons():
+            self._scrub_to(pos.x())
+            return
+        if getattr(self, "zbox", None) is not None:
+            self.zbox[1] = pos
+            self.update()
+            return
         if e.modifiers() & QtCore.Qt.AltModifier and e.buttons():
+            # Maya: Alt+MMB pans, Alt+RMB zooms (about the point clicked); with Shift only along the first direction
+            if e.modifiers() & QtCore.Qt.ShiftModifier and getattr(self, "nav_axis", None) is None:
+                tot = pos - getattr(self, "press", pos)
+                if tot.manhattanLength() > 4:
+                    self.nav_axis = "x" if abs(tot.x()) > abs(tot.y()) else "y"
+            ax = getattr(self, "nav_axis", None) if e.modifiers() & QtCore.Qt.ShiftModifier else None
             if e.buttons() & QtCore.Qt.MiddleButton or e.buttons() & QtCore.Qt.LeftButton:
-                dt = -d.x() / max(1, self.width()) * (self.x1 - self.x0)
-                dv = d.y() / max(1, self.height()) * (self.y1 - self.y0)
+                dt = -d.x() / max(1, self.width()) * (self.x1 - self.x0) if ax != "y" else 0.0
+                dv = d.y() / max(1, self.height()) * (self.y1 - self.y0) if ax != "x" else 0.0
                 self.x0 += dt; self.x1 += dt; self.y0 += dv; self.y1 += dv
             elif e.buttons() & QtCore.Qt.RightButton:
-                fx = 1 - d.x() * 0.006; fy = 1 + d.y() * 0.006
-                cx = (self.x0 + self.x1) / 2; cy = (self.y0 + self.y1) / 2
+                fx = 1 - d.x() * 0.006 if ax != "y" else 1.0
+                fy = 1 + d.y() * 0.006 if ax != "x" else 1.0
+                pp = getattr(self, "press", pos)
+                cx, cy = self.ft(pp.x()), self.fv(pp.y())
                 self.x0 = cx + (self.x0 - cx) * fx; self.x1 = cx + (self.x1 - cx) * fx
                 self.y0 = cy + (self.y0 - cy) * fy; self.y1 = cy + (self.y1 - cy) * fy
             self.update()
@@ -1521,6 +1613,19 @@ class GraphCanvas(QtWidgets.QWidget):
             self.update()
 
     def mouseReleaseEvent(self, e):
+        if getattr(self, "scrub", False):
+            self.scrub = False
+            return
+        zb = getattr(self, "zbox", None)
+        if zb is not None:
+            self.zbox = None
+            r = QtCore.QRectF(zb[0], zb[1]).normalized()
+            if r.width() > 4 and r.height() > 4:
+                x0, x1 = self.ft(r.left()), self.ft(r.right())
+                y0, y1 = self.fv(r.bottom()), self.fv(r.top())
+                self.x0, self.x1, self.y0, self.y1 = x0, x1, y0, y1
+            self.update()
+            return
         if self.drag and "handle" in self.drag:
             self.drag = None
             self.app.pose_changed(True)
@@ -1549,6 +1654,7 @@ class GraphCanvas(QtWidgets.QWidget):
         self.update()
 
     def wheelEvent(self, e):
+        self._push_view()
         f = 0.85 if e.angleDelta().y() > 0 else 1 / 0.85
         mx = self.ft(e.position().x()); my = self.fv(e.position().y())
         if not (e.modifiers() & QtCore.Qt.ShiftModifier):
@@ -1557,7 +1663,113 @@ class GraphCanvas(QtWidgets.QWidget):
             self.y0 = my + (self.y0 - my) * f; self.y1 = my + (self.y1 - my) * f
         self.update()
 
+    # ---------------------------------------------------------------- Maya Graph Editor keys
+    MAYA_KEYS = {QtCore.Qt.Key_1, QtCore.Qt.Key_2, QtCore.Qt.Key_3, QtCore.Qt.Key_T, QtCore.Qt.Key_K, QtCore.Qt.Key_D,
+                 QtCore.Qt.Key_A, QtCore.Qt.Key_F, QtCore.Qt.Key_Z, QtCore.Qt.Key_Y, QtCore.Qt.Key_ParenLeft,
+                 QtCore.Qt.Key_ParenRight, QtCore.Qt.Key_9, QtCore.Qt.Key_0, QtCore.Qt.Key_Comma, QtCore.Qt.Key_Period,
+                 QtCore.Qt.Key_Slash}
+
+    def event(self, e):
+        # the Graph Editor's own keys win over the application's shortcuts while it has the focus (as in Maya)
+        if e.type() == QtCore.QEvent.ShortcutOverride and e.key() in self.MAYA_KEYS:
+            m = e.modifiers() & ~QtCore.Qt.KeypadModifier
+            alt, ctrl, shift = bool(m & QtCore.Qt.AltModifier), bool(m & QtCore.Qt.ControlModifier), bool(m & QtCore.Qt.ShiftModifier)
+            k = e.key()
+            ours = ((not m and k in (QtCore.Qt.Key_1, QtCore.Qt.Key_2, QtCore.Qt.Key_3, QtCore.Qt.Key_T, QtCore.Qt.Key_K,
+                                     QtCore.Qt.Key_D, QtCore.Qt.Key_A, QtCore.Qt.Key_F))
+                    or (alt and not ctrl and k in (QtCore.Qt.Key_Z, QtCore.Qt.Key_Y, QtCore.Qt.Key_Slash))
+                    or (k in (QtCore.Qt.Key_ParenLeft, QtCore.Qt.Key_ParenRight))
+                    or (shift and not alt and not ctrl and k in (QtCore.Qt.Key_9, QtCore.Qt.Key_0))
+                    or (ctrl and alt and k in (QtCore.Qt.Key_Comma, QtCore.Qt.Key_Period)))
+            if ours:
+                e.accept()
+                return True
+        return super().event(e)
+
+    def _push_view(self):
+        v = (self.x0, self.x1, self.y0, self.y1)
+        st = self.__dict__.setdefault("_view_undo", [])
+        if not st or st[-1] != v:
+            st.append(v)
+            del st[:-50]
+        self.__dict__["_view_redo"] = []
+
+    def view_undo(self, redo=False):
+        """Maya Alt+Z / Alt+Y: undo / redo a view change (pan, zoom, framing)."""
+        a = self.__dict__.setdefault("_view_redo" if redo else "_view_undo", [])
+        b = self.__dict__.setdefault("_view_undo" if redo else "_view_redo", [])
+        if not a:
+            return
+        b.append((self.x0, self.x1, self.y0, self.y1))
+        self.x0, self.x1, self.y0, self.y1 = a.pop()
+        self.update()
+
+    def center_time(self):
+        """Maya T: the current time in the middle of the view."""
+        self._push_view()
+        f = self.app.scene.frame
+        h = 0.5 * (self.x1 - self.x0)
+        self.x0, self.x1 = f - h, f + h
+        self.update()
+
+    def nudge_keys(self, d):
+        """Maya Shift+9 / Shift+0: selected keys one frame left / right."""
+        if not self.sel_keys:
+            return
+        s = self.app.scene
+        s.checkpoint()
+        touched = set()
+        for ri, cid, i in self.sel_keys:
+            k = s.rigs[ri].curves[cid].keys[i]
+            k.t += d
+            touched.add((ri, cid))
+        for ri, cid in touched:
+            c = s.rigs[ri].curves[cid]
+            c._sync(); c.recompute()
+        s.invalidate()
+        self.app.pose_changed(True)
+        self.update()
+
+    def step_key_selection(self, d):
+        """Maya Ctrl+Alt+, / .: select the previous / next key of the curves with selected keys."""
+        s = self.app.scene
+        new = set()
+        for ri, cid, i in self.sel_keys:
+            n = len(s.rigs[ri].curves[cid].keys)
+            new.add((ri, cid, max(0, min(n - 1, i + d))))
+        if new:
+            self.sel_keys = new
+            self.ed.update_stats()
+            self.update()
+
+    def snap_time_to_key(self):
+        """Maya Alt+/: the time marker to the selected key."""
+        s = self.app.scene
+        ts = sorted(s.rigs[ri].curves[cid].keys[i].t for ri, cid, i in self.sel_keys)
+        if ts:
+            self.app.goto(ts[0])
+
     def keyPressEvent(self, e):
+        m = e.modifiers() & ~QtCore.Qt.KeypadModifier
+        k = e.key()
+        alt, ctrl, shift = bool(m & QtCore.Qt.AltModifier), bool(m & QtCore.Qt.ControlModifier), bool(m & QtCore.Qt.ShiftModifier)
+        if not m and k in (QtCore.Qt.Key_1, QtCore.Qt.Key_2, QtCore.Qt.Key_3):
+            self.ed.set_view_mode({QtCore.Qt.Key_1: "absolute", QtCore.Qt.Key_2: "stacked", QtCore.Qt.Key_3: "normalized"}[k])
+            return
+        if not m and k == QtCore.Qt.Key_T:
+            self.center_time(); return
+        if not m and k == QtCore.Qt.Key_K:
+            self.k_held = True; return
+        if not m and k == QtCore.Qt.Key_D:
+            self.set_tangent("auto"); return
+        if alt and not ctrl and k in (QtCore.Qt.Key_Z, QtCore.Qt.Key_Y):
+            self.view_undo(redo=k == QtCore.Qt.Key_Y); return
+        if alt and not ctrl and k == QtCore.Qt.Key_Slash:
+            self.snap_time_to_key(); return
+        if k in (QtCore.Qt.Key_ParenLeft, QtCore.Qt.Key_ParenRight) or (shift and not alt and not ctrl and k in (QtCore.Qt.Key_9, QtCore.Qt.Key_0)):
+            self.nudge_keys(-1 if k in (QtCore.Qt.Key_ParenLeft, QtCore.Qt.Key_9) else 1); return
+        if ctrl and alt and k in (QtCore.Qt.Key_Comma, QtCore.Qt.Key_Period):
+            self.step_key_selection(-1 if k == QtCore.Qt.Key_Comma else 1); return
         if e.modifiers() & QtCore.Qt.ShiftModifier:
             # Rumba curve editor tangent shortcuts
             tmap = {QtCore.Qt.Key_A: "auto", QtCore.Qt.Key_S: "spline", QtCore.Qt.Key_C: "clamped",
@@ -1573,9 +1785,9 @@ class GraphCanvas(QtWidgets.QWidget):
         if e.key() == QtCore.Qt.Key_I and not e.isAutoRepeat():
             self.insert_mode = True
         if e.key() == QtCore.Qt.Key_A:
-            self.frame_all(True)
+            self._push_view(); self.frame_all(True)
         elif e.key() == QtCore.Qt.Key_F:
-            self.frame_all()
+            self._push_view(); self.frame_all()
         elif e.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace):
             self.delete_selected()
         elif e.key() == QtCore.Qt.Key_B:
@@ -1586,6 +1798,8 @@ class GraphCanvas(QtWidgets.QWidget):
             super().keyPressEvent(e)
 
     def keyReleaseEvent(self, e):
+        if e.key() == QtCore.Qt.Key_K and not e.isAutoRepeat():
+            self.k_held = False
         if e.key() == QtCore.Qt.Key_R and not e.isAutoRepeat():
             self.scale_mode = False
         if e.key() == QtCore.Qt.Key_I and not e.isAutoRepeat():
@@ -1751,9 +1965,12 @@ class GraphEditor(QtWidgets.QWidget):
         tb("Weighted", "Weighted Tangents: the selected curves' handles get a length (drag it to shape the curve)",
            lambda: self.canvas.set_weighted(True))
         tb("Non-weighted", "Non-Weighted Tangents on the selected curves", lambda: self.canvas.set_weighted(False))
-        self.norm_b = tb("Normalize", "Normalize: show every curve in -1..1 to compare their timing (display only)",
-                         self._toggle_normalize)
-        self.norm_b.setCheckable(True)
+        self.view_btns = {}
+        for mode, label, key in (("absolute", "Absolute", "1"), ("stacked", "Stacked", "2"), ("normalized", "Normalized", "3")):
+            b = tb(label, "Maya %s view (%s)" % (label, key), lambda _=None, m=mode: self.set_view_mode(m))
+            b.setCheckable(True)
+            self.view_btns[mode] = b
+        self.norm_b = self.view_btns["normalized"]
         bl.addSpacing(10)
         tb("Buffer", "Buffer Curve Snapshot: keep a copy of the shown curves (drawn grey behind them)", self.buffer_snapshot)
         tb("Swap", "Swap Buffer Curve: exchange the shown curves with their buffer copy", self.buffer_swap)
@@ -1774,12 +1991,28 @@ class GraphEditor(QtWidgets.QWidget):
         self.cids = []
         self._shown = None
         self.show_buffers = True
-        self.normalized = False
+        self.view_mode = "absolute"
+        self.view_btns["absolute"].setChecked(True)
+
+    @property
+    def normalized(self):
+        return self.view_mode == "normalized"
+
+    @normalized.setter
+    def normalized(self, on):
+        self.view_mode = "normalized" if on else "absolute"
+
+    def set_view_mode(self, mode):
+        """Maya's Graph Editor views: 1 Absolute, 2 Stacked (each curve in its own lane, -1..1), 3 Normalized."""
+        self.view_mode = mode
+        for m, b in self.view_btns.items():
+            b.blockSignals(True); b.setChecked(m == mode); b.blockSignals(False)
+        self.canvas._pcache = {}
+        self.canvas._push_view()
+        self.canvas.frame_all(True)
 
     def _toggle_normalize(self):
-        self.normalized = self.norm_b.isChecked()
-        self.canvas._pcache = {}
-        self.canvas.frame_all(True)
+        self.set_view_mode("absolute" if self.view_mode == "normalized" else "normalized")
 
     # compatibility: old code / tests used .list
     @property

@@ -450,6 +450,54 @@ def _model_meshes(scene, roots):
     return out
 
 
+def _set_meshes(scene, roots):
+    """Referenced / imported sets (Alembic, FBX, USD): their meshes as polygons, in world space at every frame
+    (deforming caches, rigid motion, overrides and the set's keyable group), hidden ones left out."""
+    if roots or not getattr(scene, "sets", None):
+        return []
+    from . import sets as setio, importgeo, setxform
+    out = []
+    for si, st in enumerate(scene.sets):
+        if not st.get("visible", True):
+            continue
+        try:
+            meshes = setio.load(st["path"])[0]
+        except Exception as e:
+            print("alembic export: set %s skipped (%s)" % (st.get("name"), e))
+            continue
+        skip = set(st.get("exclude") or ())
+        grp = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in st.get("name", "set"))
+        for md in meshes:
+            if md.get("path", md.get("name")) in skip or not len(md.get("tris", ())):
+                continue
+            if not setxform.visible(scene, si, md, scene.frame):     # hidden in the outliner / Channel Box
+                continue
+            try:
+                mm = importgeo.model_mesh(md)
+            except Exception:
+                continue
+            counts = np.array([len(f) for f in mm["faces"]], np.int32)
+            faces = np.array([v for f in mm["faces"] for v in f], np.int64)
+            uv = None
+            if mm.get("uvs") and mm.get("fuv"):
+                uv = np.asarray(mm["uvs"], float).reshape(-1, 2)[[i for f in mm["fuv"] for i in f]]
+            cv = md.get("corner_vert")
+            if cv is None or len(cv) != len(md["points"]):
+                _u, cv = np.unique(np.round(np.asarray(md["points"], float), 6), axis=0, return_inverse=True)
+            cv = np.asarray(cv, np.int64).reshape(-1)
+            nv = len(mm["points"])
+            name = grp + "_" + importgeo.base_name(md)
+
+            def points(snaps, si=si, md=md, cv=cv, nv=nv):
+                P = setxform.corner_points(scene, md, scene.frame)
+                V = np.zeros((nv, 3))
+                V[cv] = P
+                W = setxform.object_matrix(scene, si, md, scene.frame, snaps)
+                return (np.c_[V, np.ones(nv)] @ W)[:, :3]
+            out.append((name, name + "Shape", counts, faces, uv, points))
+    return out
+
+
 def frame_range(scene, options):
     r = int(options.get("range", 2))
     if r == 3:
@@ -474,7 +522,8 @@ def export_scene(scene, path, options=None, roots=None, progress=None):
     frames, f = [], start
     while f <= end + 1e-6:
         frames.append(round(f, 6)); f += step
-    items = _rig_meshes(scene, roots, bool(o.get("stripNamespaces"))) + _model_meshes(scene, roots)
+    items = (_rig_meshes(scene, roots, bool(o.get("stripNamespaces"))) + _model_meshes(scene, roots)
+             + _set_meshes(scene, roots))
     if not items:
         raise ValueError("nothing to export: no character or polygon meshes%s" % (" in the selection" if roots else ""))
     from .. import __version__
@@ -496,6 +545,7 @@ def export_scene(scene, path, options=None, roots=None, progress=None):
         for i, fr in enumerate(frames):
             if progress is not None and progress(i, len(frames)) is False:
                 raise RuntimeError("export cancelled")
+            scene.frame = fr                     # set caches / groups read the frame from the scene
             snaps = scene.snapshot(fr)
             lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
             for x, m, points in objs:

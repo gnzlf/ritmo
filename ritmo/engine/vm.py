@@ -562,7 +562,21 @@ def to_local_rot(V, R3, cpim, cjo, cro, full=False):
     pinv = getm(V, cpim)
     if not full:
         # orient/aim constraints: pure rotation of the parent world
-        local = R3 @ rot_part(inv4(pinv)).T
+        P = inv4(pinv)
+        if det3(P[:3, :3]) < 0:
+            # mirrored parent (negative scale, e.g. the right side of a mirrored rig): Maya keeps the aim and up
+            # axes and lets the third follow the mirror: the target orientation's Z is flipped, taken into the parent
+            # with its full inverse (scale / shear) and made orthonormal X first
+            R3m = R3.copy()
+            R3m[2] = -R3m[2]
+            M = R3m @ pinv[:3, :3]
+            x = M[0] / max(math.sqrt(np.dot(M[0], M[0])), 1e-300)
+            y = M[1] - np.dot(M[1], x) * x
+            y = y / max(math.sqrt(np.dot(y, y)), 1e-300)
+            local = np.empty((3, 3))
+            local[0] = x; local[1] = y; local[2] = np.cross(x, y)
+        else:
+            local = R3 @ rot_part(P).T
         jo = getv(V, cjo)
         if jo[0] != 0 or jo[1] != 0 or jo[2] != 0:
             local = local @ euler_mat(jo[0], jo[1], jo[2], 0)[:3, :3].T
@@ -1456,7 +1470,13 @@ def op_curveinfo(V, G, D, a):
 @njit(cache=True, error_model='numpy')
 def op_follicle(V, G, D, a):
     # gsurf topo u v outT outR mode
-    P, Pu, Pv = surface_eval(D, a[1], G, a[0], V[a[2]], V[a[3]])
+    # Maya follicle parameterU / V are normalized (0..1 over the surface's range, e.g. 0..8 for 8 spans)
+    topo = a[1]
+    pu = int(D[topo]); pv = int(D[topo + 1]); nu = int(D[topo + 2]); nv = int(D[topo + 3])
+    nku = int(D[topo + 4])
+    u0 = D[topo + 6 + pu]; u1 = D[topo + 6 + nu]
+    v0 = D[topo + 6 + nku + pv]; v1 = D[topo + 6 + nku + nv]
+    P, Pu, Pv = surface_eval(D, topo, G, a[0], u0 + V[a[2]] * (u1 - u0), v0 + V[a[3]] * (v1 - v0))
     WM = getm(V, a[7])
     P = xform_pt(P, WM)
     Pu = xform_vec(Pu, WM)

@@ -238,6 +238,56 @@ def norm_edits(edits):
     return out or None
 
 
+
+
+def _sane_deltas(D):
+    """Real blendShape deltas: finite, not astronomically large, and no denormal floats (the signature of memory
+    read after Maya freed it)."""
+    D = np.asarray(D, float)
+    if not np.isfinite(D).all():
+        return False
+    a = np.abs(D)
+    return not ((a > 1e7).any() or ((a > 0) & (a < 1e-200)).any())
+
+
+def _periodic_copies(desc):
+    """(source point, destination point, count) copies that make a periodic NURBS curve / surface consistent: Maya
+    stores the wrapped CVs (degree of them) again at the end."""
+    out = []
+    k = desc.get("kind")
+    if k == "curve" and int(desc.get("form", 0)) == 3:
+        p, n = int(desc.get("degree", 3)), int(desc["n"])
+        if n > 2 * p:
+            out.append((0, n - p, p))
+    elif k == "surface":
+        pu, pv = int(desc.get("degreeU", 3)), int(desc.get("degreeV", 3))
+        nu, nv = int(desc.get("nu", 0)), int(desc.get("nv", 0))
+        if nu * nv != int(desc.get("n", 0)):
+            return out
+        if int(desc.get("formU", 0)) == 3 and nu > 2 * pu:
+            out.append((0, (nu - pu) * nv, pu * nv))             # rows are contiguous (index = u * nv + v)
+        if int(desc.get("formV", 0)) == 3 and nv > 2 * pv:
+            out += [(iu * nv, iu * nv + nv - pv, pv) for iu in range(nu)]
+    return out
+
+def _hybrid_vis_fix(data, nodes):
+    """Rigs exported before the exporter kept the visibility of control shapes (rig export v24 and older) lose
+    what hides Advanced Skeleton's IK hybrid spine controls: FKIKBlend<Part>HybridVisPMA_<side>.output1D drives the
+    visibility of the IKhybrid<Part><n>_<side> curve shapes. Put those connections back."""
+    import re
+    if any(nodes.get(c[3], {}).get("type") == "nurbsCurve" and c[4] == "visibility" for c in data["connections"]):
+        return                                     # a newer export: it has them
+    used = {c[0] for c in data["connections"]}
+    for name in list(nodes):
+        m = re.match(r"^(.*?)FKIKBlend(\w+?)HybridVisPMA_(\w+)$", name)
+        if not m or name in used or nodes[name].get("type") != "plusMinusAverage":
+            continue
+        ns, part, side = m.groups()
+        pat = re.compile(r"^%sIKhybrid%s\d+_%sShape$" % (re.escape(ns), re.escape(part), re.escape(side)))
+        for sh in nodes:
+            if pat.match(sh) and nodes[sh].get("type") == "nurbsCurve":
+                data["connections"].append([name, "output1D", -1, sh, "visibility", -1])
+
 class Compiler:
     def __init__(self, path, edits=None):
         with open(path) as f:
@@ -256,6 +306,7 @@ class Compiler:
         if self.edits.get("graph"):
             self._apply_graph(self.edits["graph"])
         self.nodes = {n["name"]: n for n in self.data["nodes"]}
+        _hybrid_vis_fix(self.data, self.nodes)
         self.incoming = {}
         self.comp_in = defaultdict(list)
         for sn, sp, sc, dn, dp, dc in self.data["connections"]:
@@ -1395,22 +1446,32 @@ class Compiler:
         inp, loc, world = SHAPE_OUT[n["type"]]
         if self.part == "local":
             g = self.ginp(nm, inp, world_space=True)
+            baked = (nm, inp, -1) not in self.incoming      # a baked input: its tweaks are already in it
             if g is None:
                 gd = n["data"].get("geo")
                 if gd is None:
                     return
                 g = self.geo_const(gd)
+                baked = True                          # the shape as Maya had it: its tweaks are already in it
             off, desc = g
             if desc.get("kind") in ("curve", "surface") and n["data"].get("geo"):
                 desc = dict(n["data"]["geo"])
             cps = self.point_conns.get(nm)
-            if cps:
+            wrap = _periodic_copies(desc)
+            tweaks = [] if baked else [t_ for t_ in (n["data"].get("tweaks") or ()) if int(t_[0]) < desc["n"]]
+            if cps or wrap or tweaks:
                 no = self.prog.galloc(desc["n"])
                 self.prog.emit("GEOCOPY", [off, no, desc["n"]])
                 off = no
-                for plug, idx, add in cps:
+                for plug, idx, add in cps or ():
                     if idx < desc["n"]:
                         self.prog.emit("V2G", [self.inp(nm, plug, 3), off + 3 * idx, add])
+                # periodic curve / surface: its last degree CVs are the first ones again (Maya keeps them equal;
+                # a deformer only moves the unique ones, the copies stayed at rest: follicles at u = 1 fell off)
+                for t_ in tweaks:                       # the shape's own tweaks, added after its history (Maya)
+                    self.prog.emit("V2G", [self.const([float(t_[1]), float(t_[2]), float(t_[3])]), off + 3 * int(t_[0]), 1])
+                for src, dst, cnt in wrap:
+                    self.prog.emit("GEOCOPY", [off + 3 * src, off + 3 * dst, cnt])
             self.gout_set(nm, loc, off, desc)
             return
         lg = self.gout_get(nm, loc)
@@ -1618,6 +1679,16 @@ class Compiler:
         def emit(nm, gi, off, out, desc):
             tg = d.get("t%d" % gi, [])
             stored = [t for t in tg if not t.get("live")]
+            ok = []
+            for t in stored:
+                if t["n"] and not _sane_deltas(self.blob[t["deltas"]]):
+                    # rigs exported before v26 could keep garbage deltas (memory freed while reading them in
+                    # Maya): those vertices went to infinity. The target is left out until the rig is exported again
+                    self.warnings.append("%s %s: invalid target deltas, target ignored (export the rig again)"
+                                         % (nm, t["weight"]))
+                    continue
+                ok.append(t)
+            stored = ok
             env = self.inp(nm, "envelope", 1, 1.0)
             a = [off, out, desc["n"], env, len(stored)]
             for t in stored:

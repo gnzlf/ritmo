@@ -903,6 +903,12 @@ LAST_IMPORT = {"missing": [], "driven": []}
 def _write_keys(fn, cd, sec_per_frame):
     """toolanim keys [frame, value, in, out, in slope, out slope] on an MFnAnimCurve, with the exact slopes."""
     keys = cd["keys"]
+    inf = {"constant": 0, "linear": 1, "cycle": 3, "cycleRelative": 4, "oscillate": 5}
+    try:                                         # Pre / Post Infinity (cycles made in toolanim or read from a shot)
+        fn.setPreInfinityType(inf.get(cd.get("pre"), 0))
+        fn.setPostInfinityType(inf.get(cd.get("post"), 0))
+    except Exception:
+        pass
     for k in keys:
         fn.addKey(om.MTime(k[0], om.MTime.uiUnit()), k[1],
                   oma.MFnAnimCurve.kTangentFixed, oma.MFnAnimCurve.kTangentFixed)
@@ -1156,6 +1162,8 @@ def import_animation(path=None, namespace=None):
         print("toolanim: cameras: %s" % ", ".join(cms))
     if data.get("cameraEdits"):
         import_camera_edits(data["cameraEdits"])
+    if data.get("setGroups"):
+        import_set_groups(data["setGroups"])
     mds = import_models(data.get("models") or [])
     if mds:
         print("toolanim: models: %s" % ", ".join(mds))
@@ -1190,6 +1198,36 @@ def import_animation(path=None, namespace=None):
     print("toolanim: applied %d curves%s%s" % (count, (", missing: %s" % missing[:10]) if missing else "",
                                                 (", deformers: %s" % ", ".join(made)) if made else ""))
     return count
+
+
+def import_set_groups(defs):
+    """Sets (Alembic / FBX / USD references) moved or keyed in toolanim: a group over the reference's top nodes
+    with toolanim's values and keys."""
+    import ritmo_shot
+    refs = {}
+    for r in cmds.ls(type="reference") or []:
+        try:
+            fn = cmds.referenceQuery(r, filename=True, withoutCopyNumber=True)
+            ns = cmds.referenceQuery(r, namespace=True).lstrip(":")
+        except Exception:
+            continue
+        refs[os.path.normcase(os.path.abspath(fn))] = ns
+        refs.setdefault(os.path.basename(fn).lower(), ns)
+    warnings, made = [], []
+    for g in defs:
+        p = g.get("path") or ""
+        ns = refs.get(os.path.normcase(os.path.abspath(p))) if p else None
+        ns = ns or refs.get(os.path.basename(p).lower())
+        if not ns:
+            warnings.append("set %s: not referenced in this scene" % g.get("set")); continue
+        grp = ritmo_shot.apply_set_group({"name": g.get("set"), "group": g}, ns, None, warnings)
+        if grp:
+            made.append(grp)
+    for w in warnings:
+        print("toolanim:", w)
+    if made:
+        print("toolanim: set groups: %s" % ", ".join(made))
+    return made
 
 
 # ----------------------------------------------------------------------------- polygon models made in toolanim

@@ -87,7 +87,8 @@ class NavigationMixin:
         if self.set_sel is not None and not self.app.selection:
             pts = []
             for g in self._set_meshes(*self.set_sel):
-                B = np.asarray(g["bbox"], float).reshape(-1, 3)
+                B = np.asarray(g["bbox"], float)
+                B = B[:, :3] if B.ndim == 2 else B.reshape(-1, 3)     # box corners are stored (8, 4) homogeneous
                 pts.append((np.c_[B, np.ones(len(B))] @ self.set_matrix(g))[:, :3])
             if pts:
                 return np.concatenate(pts)

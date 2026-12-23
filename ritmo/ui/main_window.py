@@ -43,6 +43,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.resize(1600, 950)
         self.scene = Scene()
         self.selection = []
+        self.scene.selection_io = (self._sel_state, self._set_sel_state)
+        self._sel_restoring = False
         self.autokey = True
         self.playing = False
         self._chan_cache = {}
@@ -300,6 +302,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addSeparator()
         act(f, "Reference Editor…", lambda: (self.toggle_dock("Reference Editor", True), self.ref_editor.rebuild()))
         act(f, "Load Rig (.rrig.json)…", self.open_rig, "Ctrl+I")
+        act(f, "Import… (Alembic, FBX, USD: into the scene, editable)", self.import_geometry_dialog)
         act(f, "Create Reference: Set / Prop (FBX, Alembic, USD)…", self.reference_set, "Ctrl+Shift+R")
         self.sets_menu = f.addMenu("Set References")
         self.sets_menu.aboutToShow.connect(self._fill_sets_menu)
@@ -409,6 +412,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act(v, "Lighting on / off", lambda: self.vpanel.acts["lit"].toggle())
         act(v, "Cycle Background (Maya Alt+B)", lambda: self.viewport.cycle_background(), "Alt+B", vp_ctx)
         act(v, "X-Ray (see through the geometry)", lambda: self._toggle_vp("xray"))
+        act(v, "X-Ray Opacity…", self.xray_opacity_dialog)
         act(v, "X-Ray Controls", lambda: self._toggle_vp("xray_controls"))
         # Maya's two 2D Pan/Zoom hotkeys: the tool key (held: middle drag pans, right drag zooms; tapped: on / off)
         # and the on / off toggle. Both can be rebound in the Hotkey Editor (filter "2D" or "pan").
@@ -681,8 +685,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ----------------------------------------------------------------- selection
     def select(self, hits, mods=QtCore.Qt.NoModifier):
+        """Maya: Shift toggles, Ctrl removes, Ctrl+Shift adds, nothing replaces (clicks and boxes alike)."""
         hits = [h for h in hits if h]
-        if mods & QtCore.Qt.ShiftModifier:
+        if mods & QtCore.Qt.ShiftModifier and mods & QtCore.Qt.ControlModifier:
+            sel = list(self.selection) + [h for h in hits if h not in self.selection]
+        elif mods & QtCore.Qt.ShiftModifier:
             sel = list(self.selection)
             for h in hits:
                 if h in sel:
@@ -695,7 +702,53 @@ class MainWindow(QtWidgets.QMainWindow):
             sel = hits
         self.set_selection(sel)
 
+    # ----------------------------------------------------------------- selection in the undo queue (as in Maya)
+    def _sel_state(self):
+        vp = self.viewport
+        return (tuple(self.selection), tuple(tuple(g) for g in (getattr(self, "geo_selection", None) or [])),
+                getattr(vp, "set_sel", None), getattr(self, "_last_sel_kind", "ctrl"), getattr(self, "geo_clicked", None))
+
+    def _note_selection(self, before):
+        """After a selection change made by the user or a script: one undo step (Z selects back)."""
+        if self._sel_restoring or before == self._sel_state():
+            return
+        from .. import api
+        if api._STATE.get("chunk") or Scene._drag_undo == "held":    # inside a script's undo chunk / a drag
+            return
+        self.scene.push_selection(before)
+
+    def _set_sel_state(self, st):
+        sel, geo, set_sel, kind, clicked = st
+        s = self.scene
+        self._sel_restoring = True
+        try:
+            self.selection = [(ri, n) for ri, n in sel if ri < len(s.rigs) and n in s.rigs[ri].rig.nodes]
+            self.geo_selection = [tuple(g) for g in geo if g[0] < len(s.rigs)]
+            self._last_sel_kind = kind
+            self.geo_clicked = clicked
+            for v in getattr(self, "all_viewports", None) or [self.viewport]:
+                v.set_sel = set_sel if set_sel is not None and set_sel[0] < len(s.sets) else None
+            from . import script_editor
+            script_editor.echo_selection(self, self.selection)
+            self.outliner.sync()
+            if hasattr(self, "picker"):
+                self.picker.sync()
+            self.refresh_panels()
+            if hasattr(self, "attr_editor"):
+                self.attr_editor.refresh(force=True)
+            self._sync_hypershade()
+            for v in getattr(self, "all_viewports", None) or [self.viewport]:
+                v.update()
+        finally:
+            self._sel_restoring = False
+        self.maya_event("SelectionChanged")
+
     def set_selection(self, sel, from_outliner=False):
+        before = self._sel_state()
+        self._set_selection(sel, from_outliner)
+        self._note_selection(before)
+
+    def _set_selection(self, sel, from_outliner=False):
         self._inspected = None
         if from_outliner:
             self.geo_clicked = None
@@ -757,10 +810,10 @@ class MainWindow(QtWidgets.QMainWindow):
         QtCore.QSettings("toolanim", "toolanim").setValue("viewport/frustumCulling", bool(on))
         self.viewport.update()
 
-    def pose_changed(self, final=True):
+    def pose_changed(self, final=True, autokey=True):
         if final and hasattr(self, "sculpt_panel"):
             self.sculpt_panel.refresh()
-        if final and self.autokey and self.scene.pending:
+        if final and autokey and self.autokey and self.scene.pending:
             by = {}
             for (ri, cid) in list(self.scene.pending):
                 by.setdefault(ri, []).append(cid)
@@ -992,9 +1045,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def select_geometry(self, items, mods=QtCore.Qt.NoModifier):
         """Rig meshes selected (Maya: clicking geometry): [(rig index, mesh index)]. Shift adds, Ctrl removes."""
+        before = self._sel_state()
+        self._select_geometry(items, mods)
+        self._note_selection(before)
+
+    def _select_geometry(self, items, mods=QtCore.Qt.NoModifier):
         cur = list(getattr(self, "geo_selection", []) or [])
-        if mods & QtCore.Qt.ShiftModifier:
+        if mods & QtCore.Qt.ShiftModifier and mods & QtCore.Qt.ControlModifier:      # Maya: Ctrl+Shift adds
             sel = cur + [x for x in items if x not in cur]
+        elif mods & QtCore.Qt.ShiftModifier:                                        # Shift toggles
+            sel = [x for x in cur if x not in items] + [x for x in items if x not in cur]
         elif mods & QtCore.Qt.ControlModifier:
             sel = [x for x in cur if x not in items]
         else:
@@ -1027,6 +1087,23 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def select_set(self, si, path="", from_outliner=False):
         """An object of a referenced set (environment, props), a group of it, or the whole set (path "")."""
+        before = self._sel_state()
+        self._select_set(si, path, from_outliner)
+        self._note_selection(before)
+
+    def _select_set(self, si, path="", from_outliner=False):
+        hit = self.scene.set_node(si) if not path else None
+        if hit is not None:
+            # the whole set: its keyable group is what is selected (Channel Box keys, manipulator), like Maya's
+            # top node of a reference / import; the set stays highlighted
+            self.geo_selection = []
+            self.geo_clicked = None
+            self._set_selection([hit], from_outliner)
+            for v in getattr(self, "all_viewports", None) or [self.viewport]:
+                v.set_sel = (si, "")
+                v.update()
+            self._sync_hypershade()
+            return
         self.geo_selection = []
         self.geo_clicked = None
         self._inspected = None
@@ -1475,6 +1552,26 @@ class MainWindow(QtWidgets.QMainWindow):
             crashlog.warn("window layout not saved")
         super().closeEvent(e)
 
+    def xray_opacity_dialog(self):
+        """Display > X-Ray Opacity: a slider that changes the see-through geometry live (and turns X-Ray on)."""
+        from . import prefs as _p
+        if not self.viewport.xray:
+            self._toggle_vp("xray")
+        d = QtWidgets.QDialog(self); d.setWindowTitle("X-Ray Opacity")
+        lay = QtWidgets.QHBoxLayout(d)
+        sl = QtWidgets.QSlider(QtCore.Qt.Horizontal); sl.setRange(5, 95); sl.setValue(int(_p.get("viewport/xrayOpacity")))
+        lab = QtWidgets.QLabel("%d %%" % sl.value()); lab.setMinimumWidth(40)
+
+        def changed(v):
+            _p.set_("viewport/xrayOpacity", int(v)); lab.setText("%d %%" % v)
+            for vp in getattr(self, "all_viewports", None) or [self.viewport]:
+                vp.update()
+        sl.valueChanged.connect(changed)
+        lay.addWidget(sl, 1); lay.addWidget(lab)
+        d.resize(320, 60); d.show()
+        self._xray_dlg = d
+        return d
+
     def goto(self, f):
         f = int(round(f)) if abs(f - round(f)) < 1e-4 else round(float(f), 3)      # sub-frames stay
         self.scene.set_frame(f)
@@ -1799,7 +1896,8 @@ class MainWindow(QtWidgets.QMainWindow):
         for ri, cids in by.items():
             self.scene.set_key(ri, cids)
         self.status.showMessage("Key set on %d channels" % sum(len(c) for c in by.values()), 2000)
-        self.pose_changed(True)
+        # Maya: S keys what is selected; other unkeyed values (a pose held with the middle button) stay unkeyed
+        self.pose_changed(True, autokey=False)
 
     def delete_key_selected(self):
         self.scene.checkpoint()
@@ -2192,14 +2290,18 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def undo(self):
         n = len(self.scene.rigs)
+        only_sel = bool(self.scene.undo_stack) and "__sel__" in self.scene.undo_stack[-1]
         if self.scene.undo():
-            self._after_history(n)
+            if not only_sel:                       # a selection step restored itself (Maya: Z selects back)
+                self._after_history(n)
             self.maya_event("Undo")
 
     def redo(self):
         n = len(self.scene.rigs)
+        only_sel = bool(self.scene.redo_stack) and "__sel__" in self.scene.redo_stack[-1]
         if self.scene.redo():
-            self._after_history(n)
+            if not only_sel:
+                self._after_history(n)
             self.maya_event("Redo")
 
     def _after_history(self, nrigs_before):
@@ -2328,7 +2430,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def autosave(self):
         if not self.scene.rigs:
             return
-        mark = (len(self.scene.undo_stack), id(self.scene.undo_stack[-1]) if self.scene.undo_stack else 0)
+        full = [x for x in self.scene.undo_stack[-5:] if "__sel__" not in x]   # selection steps change nothing to save
+        mark = (sum(1 for x in self.scene.undo_stack if "__sel__" not in x), id(full[-1]) if full else 0)
         if mark == self._autosave_mark:
             return
         self._autosave_mark = mark
@@ -2402,6 +2505,30 @@ class MainWindow(QtWidgets.QMainWindow):
         self._on_invalidate()
         # the characters' incremental evaluation, while the user looks around (not after the whole cache fills)
         QtCore.QTimer.singleShot(1500, self._prepare_rigs_idle)
+
+    def import_geometry_dialog(self, path=None):
+        """Maya File > Import: the file's meshes come into the scene (editable models; caches that deform or move
+        keep their animation) instead of a reference."""
+        if not path:
+            from ..io.sets import SET_FILTER
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Import", "", SET_FILTER)
+        if not path:
+            return None
+        t0 = time.time()
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            res = self.scene.import_geometry(path)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self._chan_cache = {}
+        self.viewport.rebuild()
+        self.outliner.rebuild()
+        self.refresh_panels()
+        msg = "Imported %s: %d editable meshes" % (os.path.basename(path), len(res["models"]))
+        if res["animated"]:
+            msg += ", %d animated (they keep reading their animation from the file)" % res["animated"]
+        self.status.showMessage(msg + " in %.1fs" % (time.time() - t0), 6000)
+        return res
 
     def reference_set(self, path=None, rebuild=True):
         if not path:
@@ -2683,7 +2810,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _remove_set(self, i):
         del self.scene.sets[i]
+        self.scene.rebuild_model_rig()
+        self.selection = [s for s in self.selection if s[0] < len(self.scene.rigs)]
         self.viewport.rebuild()
+        self.outliner.rebuild()
 
     def open_rig(self):
         p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load rig", "", "Rig (*.rrig.json)")
@@ -2848,7 +2978,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not updater.can_self_update():
             QtWidgets.QMessageBox.information(self, "Updates", "Running from source: update with git pull.\n" + info["url"])
             return
-        if self.scene.rigs and self.scene.undo_stack:
+        if self.scene.rigs and any("__sel__" not in x for x in self.scene.undo_stack):
             r = QtWidgets.QMessageBox.question(self, "Save", "Save the scene before updating?",
                                                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.Cancel)
             if r == QtWidgets.QMessageBox.Cancel:

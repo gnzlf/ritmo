@@ -497,6 +497,31 @@ def export_obj(path, nodes=None, frame=None):
             lines += ["v %.6f %.6f %.6f" % tuple(p) for p in P]
             lines += ["f " + " ".join(str(v + base) for v in fc) for fc in mesh.faces]
             base += len(P)
+    from .io import sets as setio, importgeo, setxform
+    for si, st in enumerate(getattr(s, "sets", None) or []):      # referenced / imported sets, where they are
+        if want is not None and st.get("name") not in want and st.get("node") not in want:
+            continue
+        try:
+            meshes = setio.load(st["path"])[0]
+        except Exception:
+            continue
+        skip = set(st.get("exclude") or ())
+        for md in meshes:
+            if md.get("path", md.get("name")) in skip or not setxform.visible(s, si, md, f):
+                continue
+            mm = importgeo.model_mesh(md)
+            cv = md.get("corner_vert")
+            if cv is None or len(cv) != len(md["points"]):
+                _u, cv = np.unique(np.round(np.asarray(md["points"], float), 6), axis=0, return_inverse=True)
+            cv = np.asarray(cv, np.int64).reshape(-1)
+            V = np.zeros((len(mm["points"]), 3))
+            V[cv] = setxform.corner_points(s, md, f)
+            W = setxform.object_matrix(s, si, md, f, snaps)
+            P = (np.c_[V, np.ones(len(V))] @ W)[:, :3]
+            lines.append("o %s:%s" % (st.get("name", "set"), importgeo.base_name(md)))
+            lines += ["v %.6f %.6f %.6f" % tuple(p) for p in P]
+            lines += ["f " + " ".join(str(v + base) for v in fc) for fc in mm["faces"]]
+            base += len(P)
     with open(path, "w") as fh:
         fh.write("\n".join(lines) + "\n")
     return path

@@ -277,6 +277,18 @@ def _pz_key(app, e, release=False):
     return release or (e.modifiers() & _MODS) == (kc.keyboardModifiers() & _MODS)
 
 
+
+def _ancestors(path):
+    """Group paths above a set object, innermost first ("/a/b/mesh" -> "/a/b", "/a")."""
+    out = []
+    p = path.rstrip("/")
+    while "/" in p:
+        p = p.rsplit("/", 1)[0]
+        if not p:
+            break
+        out.append(p)
+    return out
+
 class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, MotionTrailMixin, SculptMixin, CrowdEditMixin,
                QOpenGLWidget):
     selectionChanged = QtCore.Signal()
@@ -694,7 +706,10 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             except Exception as e:
                 print("set reference failed:", st["path"], e)
                 continue
+            skip = set(st.get("exclude") or ())         # Import: the still meshes became models
             for mi, m in enumerate(meshes):
+                if skip and m.get("path", m.get("name")) in skip:
+                    continue
                 self._upload_static(m, si, mi, os.path.dirname(st["path"]))
         if curve_data:
             self._upload(self.curve_vao, self.curve_vbo, np.array(curve_data, np.float32), [(0, 3), (1, 3)])
@@ -705,7 +720,8 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         """Which GPU meshes are drawn on this frame (rig / set visibility, display layers, keyed visibility)."""
         scene = self.app.scene
         base_key = (id(self.mesh_gpu), len(self.mesh_gpu), self.show_sets, tuple(r.visible for r in scene.rigs),
-                    tuple((st.get("visible", True), repr(st.get("layers")), tuple(st.get("hidden") or ())) for st in scene.sets),
+                    tuple((st.get("visible", True) and self.set_group_visible(si_), repr(st.get("layers")),
+                           tuple(st.get("hidden") or ())) for si_, st in enumerate(scene.sets)),
                     tuple(id(r.mesh_vis) for r in scene.rigs))
         key = (scene.frame, base_key)
         if key == self._vis_key:
@@ -715,6 +731,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         def one(g):
             if g.get("static"):
                 return (g["set"] < len(sets) and sets[g["set"]].get("visible", True) and self.show_sets
+                        and self.set_group_visible(g["set"])
                         and self._static_visible(g, sets[g["set"]]))
             return g["ri"] < len(scene.rigs) and scene.rigs[g["ri"]].visible and self._rig_mesh_visible(g)
         if getattr(self, "_vis_base_key", None) != base_key:
@@ -782,10 +799,14 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         if g["set"] >= len(sets):
             return _IDENT
         st = sets[g["set"]]
-        ov = st.get("overrides", {}).get(g["path"])
+        ovs = st.get("overrides", {})
+        ov = ovs.get(g["path"])
         anim = g.get("anim")
         place = st.get("matrix")              # a GPU cache / USD stage: where its node is in the Maya shot
-        if not ov and anim is None and place is None:
+        # groups above the object and the whole import / reference (Channel Box, manipulator): like Maya parents
+        parents = [p_ for p_ in _ancestors(g["path"]) if ovs.get(p_)] if ovs else []
+        root = self._set_root(st)
+        if not ov and anim is None and place is None and not parents and root is None:
             return _IDENT
         M = np.identity(4)
         if ov:
@@ -800,7 +821,74 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             M = M @ (D[i - 1] * (1.0 - f) + D[i] * f)
         if place is not None:
             M = M @ np.asarray(place, float).reshape(4, 4)
+        if parents or root is not None:
+            from ..io.sets import override_matrix
+            for p_ in parents:                 # innermost group first, then its parents, then the whole set
+                M = M @ override_matrix(ovs[p_], (0.0, 0.0, 0.0))
+            if root is not None:
+                M = M @ root
         return M
+
+    def _set_root(self, st):
+        """World matrix of a set's keyable group (model rig node), None when it does not move it. Looked up once
+        per frame and set (a set has hundreds of objects)."""
+        nm = st.get("node")
+        sc = self.app.scene
+        if not nm or not self.snaps:
+            return None
+        memo = self.__dict__.setdefault("_root_memo", {})
+        key = (id(self.snaps), nm)
+        if key in memo:
+            return memo[key]
+        if len(memo) > 64:
+            memo.clear()
+        memo[key] = r = self._set_root_now(st, nm)
+        return r
+
+    def _set_root_now(self, st, nm):
+        sc = self.app.scene
+        mr = sc.model_rig()
+        if mr is None or mr not in sc.rigs:
+            return None
+        ri = sc.rigs.index(mr)
+        if ri >= len(self.snaps) or self.snaps[ri] is None:
+            return None
+        W = self.snaps[ri]["ctrl"].get(nm)
+        if W is None:
+            return None
+        W = np.asarray(W, float)
+        return None if np.allclose(W, _IDENT) else W
+
+    def _group_moves(self, si):
+        """Set si's group has keys or is moved: its objects follow it every frame (else they never move)."""
+        sc = self.app.scene
+        hit = sc.set_node(si)
+        if hit is None:
+            return False
+        ri, nm = hit
+        inst = sc.rigs[ri]
+        pre = nm + "."
+        key = (si, nm, tuple(len(lc) for lc in inst.layer_curves),
+               tuple(v for c, v in inst.static.items() if c.startswith(pre)),
+               tuple(v for (r, c), v in sc.pending.items() if r == ri and c.startswith(pre)))
+        memo = self.__dict__.setdefault("_gm_memo", {})
+        if memo.get(si, (None,))[0] != key:
+            memo[si] = (key, sc.set_group_moves(si))
+        return memo[si][1]
+
+    def set_group_visible(self, si):
+        """The Visibility channel of a set's group (keyable)."""
+        sc = self.app.scene
+        hit = sc.set_node(si)
+        if hit is None:
+            return True
+        cid = hit[1] + ".visibility"
+        return cid not in sc.rigs[hit[0]].rig.channels or sc.current_value(hit[0], cid) >= 0.5
+
+    def _set_movable(self, si):
+        """Imported sets move like any object (Maya Import); referenced ones only with Set Dressing on."""
+        sets = self.app.scene.sets
+        return si < len(sets) and bool(sets[si].get("imported"))
 
     def _set_mesh(self, si, path):
         for g in self.mesh_gpu:
@@ -966,7 +1054,8 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         never move keep a constant identity row, so a frame only rewrites what changes."""
         sets = self.app.scene.sets
         key = (id(self.mesh_gpu), len(self.mesh_gpu), tuple(len(st.get("overrides", {})) for st in sets),
-               tuple(st.get("matrix") is not None for st in sets),
+               tuple(st.get("matrix") is not None or bool(st.get("xform")) or self._group_moves(si_)
+                     for si_, st in enumerate(sets)),
                tuple(len(snaps[g["ri"]]["mesh"][g["mi"]]) if not g.get("static") and not g.get("dynamic") else 0
                      for g in self.mesh_gpu if not g.get("static")))
         lay = getattr(self, "_pal_layout", None)
@@ -977,8 +1066,11 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         for g in self.mesh_gpu:
             if g.get("static"):
                 bases[(g["ri"], g["mi"], g.get("set"))] = base
-                ov = sets[g["set"]].get("overrides", {}).get(g["path"]) if g["set"] < len(sets) else None
-                if ov or g.get("anim") is not None or (g["set"] < len(sets) and sets[g["set"]].get("matrix") is not None):
+                st_ = sets[g["set"]] if g["set"] < len(sets) else {}
+                ovs_ = st_.get("overrides", {})
+                ov = ovs_.get(g["path"]) or any(ovs_.get(p_) for p_ in _ancestors(g["path"]))
+                if ov or g.get("anim") is not None or st_.get("matrix") is not None or st_.get("xform") \
+                        or self._group_moves(g["set"]):
                     var_static.append((base, g))
                 rows.append(_IDENT_ROW)
                 base += 1
@@ -1002,7 +1094,23 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
     def _upload_palettes_now(self, snaps):
         lay = self._palette_layout(snaps)
         data = lay["data"]
-        for row, g in lay["var_static"]:
+        sets = self.app.scene.sets
+        split = lay.get("_vs_split")
+        if split is None:                            # objects only their set's group moves: one matrix for all
+            root_rows, other = {}, []
+            for row, g in lay["var_static"]:
+                st = sets[g["set"]] if g["set"] < len(sets) else {}
+                ovs = st.get("overrides") or {}
+                if (g.get("anim") is None and st.get("matrix") is None and not st.get("xform") and not ovs.get(g["path"])
+                        and not any(ovs.get(p_) for p_ in _ancestors(g["path"]))):
+                    root_rows.setdefault(g["set"], []).append(row)
+                else:
+                    other.append((row, g))
+            split = lay["_vs_split"] = ({si: np.asarray(r, np.int64) for si, r in root_rows.items()}, other)
+        for si, rows in split[0].items():
+            R = self._set_root(sets[si]) if si < len(sets) else None
+            data[rows] = (_IDENT if R is None else R).astype(np.float32).reshape(16)
+        for row, g in split[1]:
             data[row] = self.set_matrix(g).astype(np.float32).reshape(16)
         for row, n, g in lay["rig_pal"]:
             data[row:row + n] = np.asarray(snaps[g["ri"]]["mesh"][g["mi"]], np.float32).reshape(-1, 16)
@@ -1118,6 +1226,27 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             ctrl = sn["ctrl"]
             mats = np.stack([ctrl.get(nm, ident) for nm in names]) if names else np.zeros((0, 4, 4))
         rows = np.einsum("ni,nij->nj", Ph, mats[local])[:, :3].astype(np.float32)
+        sp = sn.get("shape_pts")
+        if sp:                                   # deformed control shapes: their evaluated points this frame
+            slots = self.__dict__.setdefault("_cb_dyn", {}).get(ri)
+            if slots is None or slots[0] is not self._cb_rigs:
+                owner = self._cb_owner[pts]
+                which, seen = {}, {}
+                for j, k in enumerate(ks):
+                    n = self.curve_draws[k][1]
+                    si = seen.get(n.name, -1) + 1
+                    shapes = [x for x in range(len(n.shapes)) if len(n.shapes[x].get("points") or []) >= 2]
+                    seen[n.name] = si
+                    if si < len(shapes):
+                        idx = np.nonzero(owner == k)[0]
+                        which[(n.name, shapes[si])] = (idx, j)
+                slots = self._cb_dyn[ri] = (self._cb_rigs, which)
+            for key, P in sp.items():
+                hit = slots[1].get(key)
+                if hit is None or len(hit[0]) != len(P):
+                    continue
+                W = mats[local[hit[0][0]]] if len(hit[0]) else ident
+                rows[hit[0]] = (np.c_[P, np.ones(len(P))] @ W)[:, :3]
         sn["_cbW"] = (self._cb_rigs, rows)
         return rows
 
@@ -1321,17 +1450,36 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         they are kept while a control is dragged and otherwise refreshed at most every half second."""
         sc = self.app.scene
         anim = any(g.get("anim") is not None or g.get("deform") is not None for g in self.mesh_gpu if g.get("static"))
-        key = (id(self.mesh_gpu), len(self.mesh_gpu), sc.frame if anim else None)
+        movers = any(self._group_moves(si_) for si_ in range(len(sc.sets)))     # keyed / moved set groups
+        key = (id(self.mesh_gpu), len(self.mesh_gpu), sc.frame if (anim or movers) else None,
+               getattr(sc, "set_rev", 0), id(self.snaps) if movers else None)
         memo = getattr(self, "_sbox_memo", None)
         now = time.perf_counter()
         if memo is not None and memo[0] == key and (self.drag is not None and "set" not in self.drag
                                                     or now - memo[1] < 0.5):
             return memo[2]
         out = {}
+        sets = sc.sets
+        by_set = {}
         for k, g in enumerate(self.mesh_gpu):
             if g.get("static") and g.get("bbox") is not None:
+                st = sets[g["set"]] if g["set"] < len(sets) else {}
+                ovs = st.get("overrides") or {}
+                if (g.get("anim") is None and g.get("deform") is None and st.get("matrix") is None and not st.get("xform")
+                        and not ovs.get(g["path"]) and (not ovs or not any(ovs.get(p_) for p_ in _ancestors(g["path"])))):
+                    by_set.setdefault(g["set"], []).append(k)     # only the set's group moves it
+                    continue
                 M = self.set_matrix(g)
                 out[k] = g["bbox"] if M is _IDENT else g["bbox"] @ M
+        for si, ks in by_set.items():
+            R = self._set_root(sets[si]) if si < len(sets) else None
+            if R is None:
+                for k in ks:
+                    out[k] = self.mesh_gpu[k]["bbox"]
+            else:
+                B = np.stack([self.mesh_gpu[k]["bbox"] for k in ks]) @ R
+                for k, b in zip(ks, B):
+                    out[k] = b
         self._sbox_memo = (key, now, out)
         return out
 
@@ -1570,7 +1718,8 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                     # and everything behind it stay visible (and pickable)
                     gl.glEnable(gl.GL_BLEND); gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
                     gl.glDepthMask(gl.GL_FALSE)
-                    self._draw_meshes(snaps, vp, alpha=0.35)
+                    from . import prefs as _p
+                    self._draw_meshes(snaps, vp, alpha=max(0.02, min(1.0, _p.get("viewport/xrayOpacity") / 100.0)))
                     gl.glDepthMask(gl.GL_TRUE); gl.glDisable(gl.GL_BLEND)
                 else:
                     self._draw_meshes(snaps, vp)
@@ -1910,10 +2059,26 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             P = (np.c_[np.asarray(m["mesh"]["points"], float)[vs], np.ones(len(vs))] @ M)[:, :3]
             c = P.mean(0)
             return c, np.identity(3), np.linalg.norm(self.cam.eye() - c) * 0.12 * self.manip_scale
-        if self.set_sel is not None and not self.app.selection and self.set_dressing:
+        if self.set_sel is not None and not self.app.selection and (self.set_dressing or self._set_movable(self.set_sel[0])):
             g = self._set_mesh(*self.set_sel)
             if g is None:
-                return None
+                # a group or the whole import: its pivot is the origin of its transform (Maya's group / root)
+                gs = self._set_meshes(*self.set_sel)
+                if not gs:
+                    return None
+                st = self.app.scene.sets[self.set_sel[0]]
+                from ..io.sets import override_matrix
+                path = self.set_sel[1]
+                M = np.identity(4)
+                for p_ in [path] + _ancestors(path) if path else []:
+                    ov_ = st.get("overrides", {}).get(p_)
+                    if ov_:
+                        M = M @ override_matrix(ov_, (0.0, 0.0, 0.0))
+                if st.get("xform"):
+                    M = M @ override_matrix(st["xform"], (0.0, 0.0, 0.0))
+                c = M[3, :3].copy()
+                axes = mu.normalize_rows(M[:3, :3].copy()) if self.space != "world" else np.identity(3)
+                return c, axes, np.linalg.norm(self.cam.eye() - c) * 0.12 * self.manip_scale
             M = self.set_matrix(g)
             c = (np.r_[g["pivot"], 1.0] @ M)[:3]
             axes = mu.normalize_rows(M[:3, :3].copy()) if self.space != "world" else np.identity(3)
@@ -2564,7 +2729,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
 
     def pick_mesh(self, pos):
         if not self.mesh_gpu or not self.snaps:
-            return None
+            return None, 0
         self.makeCurrent()
         dpr = self.devicePixelRatioF()
         w, h = int(self.width() * dpr), int(self.height() * dpr)
@@ -2603,16 +2768,15 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             return (ri, n.name), pid
         return None, 0
 
-    def pick_geometry(self, pos):
-        """Rig mesh under the cursor -> (rig index, mesh index) or None (Maya: clicking geometry). An object of a
-        set under the cursor is left in self.picked_set: (set index, object path)."""
-        self.picked_set = None
+    def _mesh_ids(self, x, y, w_, h_):
+        """Mesh ids (1-based into mesh_gpu) drawn in a window rectangle (device pixels from the top left)."""
         if not self.mesh_gpu or not self.snaps:
-            return None
-        self.pick_mesh(pos)                          # makes sure the pick buffer exists at this size
+            return np.zeros(0, np.int64)
+        self.pick_mesh(QtCore.QPointF(x / self.devicePixelRatioF(), y / self.devicePixelRatioF()))   # pick buffer
         self.makeCurrent()
-        dpr = self.devicePixelRatioF()
         w, h = self.pick_fbo[1]
+        x, y = max(0, min(int(x), w - 1)), max(0, min(int(y), h - 1))
+        w_, h_ = max(1, min(int(w_), w - x)), max(1, min(int(h_), h - y))
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.pick_fbo[0])
         gl.glViewport(0, 0, w, h)
         gl.glDisable(gl.GL_MULTISAMPLE)
@@ -2620,19 +2784,36 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
         gl.glEnable(gl.GL_DEPTH_TEST)
         self._draw_meshes(self.snaps, self.view_proj(), pick=True, mode=5)
-        px = np.frombuffer(gl.glReadPixels(int(pos.x() * dpr), int(h - pos.y() * dpr - 1), 1, 1, gl.GL_RGBA,
-                                           gl.GL_UNSIGNED_BYTE), np.uint8)
+        px = np.frombuffer(gl.glReadPixels(x, h - y - h_, w_, h_, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE),
+                           np.uint8).reshape(-1, 4).astype(np.int64)
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.defaultFramebufferObject())
         gl.glClearColor(*self.bg_color, 1.0)
         gl.glEnable(gl.GL_MULTISAMPLE)
         self.doneCurrent()
-        k = int(px[0]) + int(px[1]) * 256 + int(px[2]) * 65536
-        if 0 < k <= len(self.mesh_gpu):
+        k = np.unique(px[:, 0] + px[:, 1] * 256 + px[:, 2] * 65536)
+        return k[(k > 0) & (k <= len(self.mesh_gpu))]
+
+    def pick_geometry(self, pos):
+        """Rig mesh under the cursor -> (rig index, mesh index) or None (Maya: clicking geometry). An object of a
+        set under the cursor is left in self.picked_set: (set index, object path)."""
+        self.picked_set = None
+        dpr = self.devicePixelRatioF()
+        for k in self._mesh_ids(pos.x() * dpr, pos.y() * dpr, 1, 1):
             g = self.mesh_gpu[k - 1]
             if not g.get("static"):
                 return (g["ri"], g["mi"])
             self.picked_set = (g["set"], g["path"])
         return None
+
+    def geometry_in_rect(self, rect):
+        """Rig meshes seen inside a box (Maya: box-selecting geometry) -> [(rig index, mesh index)]."""
+        dpr = self.devicePixelRatioF()
+        out = []
+        for k in self._mesh_ids(rect.left() * dpr, rect.top() * dpr, rect.width() * dpr, rect.height() * dpr):
+            g = self.mesh_gpu[k - 1]
+            if not g.get("static"):
+                out.append((g["ri"], g["mi"]))
+        return out
 
     def _draw_selected_geometry(self, vp):
         """Selected meshes: Maya's green wireframe over the shaded mesh."""
@@ -2658,7 +2839,13 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                 continue
             gl.glUniform1i(self._uloc(p, "base"), bases[(g["ri"], g["mi"], g.get("set"))])
             gl.glBindVertexArray(g["vao"])
-            gl.glDrawElements(gl.GL_TRIANGLES, g["count"], gl.GL_UNSIGNED_INT, None)
+            ne = self._wire_ebo(g)
+            if ne:                                 # the polygons' edges, like Maya (no triangle diagonals)
+                gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, g["wire_ebo"])
+                gl.glDrawElements(gl.GL_LINES, ne, gl.GL_UNSIGNED_INT, None)
+                gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, g["ebo"])
+            else:
+                gl.glDrawElements(gl.GL_TRIANGLES, g["count"], gl.GL_UNSIGNED_INT, None)
         gl.glBindVertexArray(0)
         gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
         gl.glDisable(gl.GL_POLYGON_OFFSET_LINE)
@@ -2972,6 +3159,11 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             self._kscrub["x"] = e.position().x()
             self._kscrub["f0"] = self.app.scene.frame
             return
+        tl = getattr(self.app, "timeline", None)
+        if tl is not None and getattr(tl, "range", None) is not None and e.button() == QtCore.Qt.LeftButton \
+                and not (mods & QtCore.Qt.AltModifier):
+            tl.range = None                    # Maya: a click in the viewport drops the time slider's range
+            tl.update()
         if self._panzoom_press(e):           # \ + drag: 2D pan / zoom of the camera (Maya)
             return
         cb = getattr(self.app, "channelbox", None)
@@ -3002,7 +3194,8 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         if e.button() == QtCore.Qt.LeftButton and not (mods & QtCore.Qt.AltModifier) and self.tool != "sculpt" \
                 and self._trail_press(e):          # drag a key of the motion trail (Rumba)
             return
-        if (mods & QtCore.Qt.ControlModifier) and (mods & QtCore.Qt.ShiftModifier):
+        if (mods & QtCore.Qt.ControlModifier) and (mods & QtCore.Qt.ShiftModifier) and e.button() == QtCore.Qt.RightButton:
+            # manipulator space marking menu (Ctrl+Shift+left click adds to the selection, as in Maya)
             self.markingMenu.emit(e.globalPosition().toPoint())
             return
         if self.tool == "sculpt" and e.button() == QtCore.Qt.LeftButton and not (mods & QtCore.Qt.AltModifier):
@@ -3229,6 +3422,8 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                     hit, pid = self.pick_mesh(a)
                     if hit and hit[0] != "set" and not mask["curves"]:
                         hit = None                        # clicking a body picks its control: a curve pick
+                if hit and hit[0] == "set" and not (self.set_dressing or mask["geometry"]):
+                    hit = None                            # Maya: with geometry not selectable the set is background
                 if hit and hit[0] == "set":
                     if not mods:                          # Shift / Ctrl on the environment: the selection stays
                         self.app.select_set(hit[1], hit[2])
@@ -3262,6 +3457,14 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                     # Rumba "select visible": also catch controls whose curve (not pivot) is in the box
                     allc = [(ri, n.name) for ri, n in self.pick_targets if self.mask_allows(n)]
                     hits = self._visible_controls(allc, rect)
+                if not hits and self.sel_mask["geometry"] and not self.set_dressing and self.show_mesh:
+                    geo = self.geometry_in_rect(rect)      # Maya: a box over geometry selects the meshes
+                    if geo:
+                        self.set_sel = None
+                        self.app.geo_clicked = geo[-1]
+                        self.app.select_geometry(geo, mods)
+                        self.update()
+                        return
                 self.app.select(hits, mods)
             self.update()
 
@@ -3319,7 +3522,8 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             si, path = self.set_sel
             st = self.app.scene.sets[si]
             self.app.scene.checkpoint()
-            ov = dict(st.setdefault("overrides", {}).get(path) or {"t": [0, 0, 0], "r": [0, 0, 0], "s": [1, 1, 1]})
+            cur = st.get("xform") if not path else st.setdefault("overrides", {}).get(path)
+            ov = dict(cur or {"t": [0, 0, 0], "r": [0, 0, 0], "s": [1, 1, 1]})
             self.drag = {"axis": axis, "start": np.array([pos.x(), pos.y()]), "gf": gf, "set": (si, path), "ov0": ov}
             if self.tool == "rotate":
                 self.drag["rot"] = self._rotation_start(axis, pos, gf)
@@ -3345,7 +3549,13 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             D, _ang = self._rotation_delta(pos)
             R = euler_xyz(ov["r"]) @ D
             ov["r"] = [math.degrees(a) for a in mu.rot3_to_euler(R, 0)]
-        self.app.scene.sets[si]["overrides"][path] = ov
+        if path:
+            self.app.scene.sets[si]["overrides"][path] = ov
+        else:
+            self.app.scene.sets[si]["xform"] = ov             # the whole import / reference
+        self.app.scene.set_rev = getattr(self.app.scene, "set_rev", 0) + 1
+        self._pal_layout = None
+        self.app.channelbox.refresh()
         self.update()
 
     def _begin_drag_controls(self, axis, pos):

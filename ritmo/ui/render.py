@@ -120,9 +120,11 @@ void main(){
       acc += col * f + col * spec;
     }
     c = clamp(albedo * acc, 0.0, 1.0);
+    if(useAO == 1) c *= texture(aoTex, gl_FragCoord.xy / vpSize).r;   // Maya's SSAO darkens any lighting
   } else if(lit == 2){
     // Maya viewport "default lighting": one directional light from the camera, no tone mapping
     c = clamp(albedo * mayaGain * max(dot(n, v), 0.0) + vec3(mayaLift), 0.0, 1.0);
+    if(useAO == 1) c *= texture(aoTex, gl_FragCoord.xy / vpSize).r;
   } else {
     float d = max(dot(n, normalize(vec3(0.4, 0.8, 0.5))), 0.0) * 0.75 + 0.25 * max(dot(n, v), 0.0);
     c = albedo * (0.25 + d) + vec3(pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.35);

@@ -1338,6 +1338,43 @@ def apply_set_edits(st, ns, warnings):
     return n
 
 
+def apply_set_group(st, ns, nodes, warnings):
+    """The set's group as moved / keyed in toolanim: a transform over the set's top nodes (Maya's group of a
+    reference or an import), with toolanim's values and keys (rotations in degrees)."""
+    g = st.get("group")
+    if not g:
+        return None
+    tops = cmds.ls(nodes or [], assemblies=True, long=True) if nodes else []
+    if not tops and ns:
+        tops = cmds.ls(ns + ":*", assemblies=True, long=True) or []
+    if not tops:
+        warnings.append("set %s: no top node to group" % st.get("name")); return None
+    grp = cmds.group(empty=True, name=g.get("name") or "set_grp", world=True)
+    try:
+        cmds.parent(tops, grp)
+    except Exception as e:
+        warnings.append("set %s: could not group its nodes (%s)" % (st.get("name"), e))
+    for attr, v in (g.get("static") or {}).items():
+        try:
+            cmds.setAttr("%s.%s" % (grp, attr), v)
+        except Exception:
+            pass
+    tm = {"auto": "auto", "spline": "spline", "clamped": "clamped", "linear": "linear", "flat": "flat",
+          "step": "step", "fixed": "auto", "plateau": "plateau"}
+    for attr, keys in (g.get("curves") or {}).items():
+        for t, v, it, ot in keys:
+            kw = {"time": t, "value": v, "attribute": attr}
+            if attr != "visibility":
+                kw["inTangentType"] = tm.get(it, "auto")
+                kw["outTangentType"] = tm.get(ot, "auto") if ot != "step" else "step"
+            try:
+                cmds.setKeyframe(grp, **kw)
+            except Exception as e:
+                warnings.append("set %s: key on %s failed (%s)" % (st.get("name"), attr, e))
+                break
+    return grp
+
+
 def _safe_ref(r):
     try:
         return cmds.referenceQuery(r, filename=True)
