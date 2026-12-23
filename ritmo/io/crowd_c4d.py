@@ -1,11 +1,8 @@
-"""Crowds for Cinema 4D: a folder with one looping Alembic file per variant x clip and a Python script (c4d_loader.py
-with the crowd's data in it) that builds them there as a MoGraph Cloner, one clone per agent.
+"""Crowds for Cinema 4D: a folder with one Alembic file per rig (its clips one after the other) and a Python script
+(c4d_loader.py with the crowd's data in it) that builds the crowd there with a MoGraph Cloner.
 
-Alembic alone would arrive as separate animated meshes and Cinema 4D's documentation does not say how it reads USD
-point instancers, so the instancing is made with its own tools and stays editable.
-
-A clone cannot show its own frame of a shared Alembic object (render instances show the source's current state), so
-the Cloner gets one child per time offset in use; all of them read the same file. `max_steps` limits how many."""
+Each rig arrives once, so its materials are made once; the script places the clones where toolanim has the agents,
+each in its own clip and moment. See c4d_loader.py for how."""
 import json
 import os
 
@@ -16,19 +13,6 @@ from ..core import materials as mt
 from .alembic_write import Archive, _unpack
 
 PROBE_FRAMES = 20
-MAX_STEPS = 12
-
-
-def time_steps(uses, nf, limit):
-    """uses: [(offset, speed)] of the agents of a pair -> (steps [(offset, speed)], index of each use). At most
-    `limit` steps (0 = no limit): the offsets are then rounded to evenly spaced ones and the speeds to their mean."""
-    keys = [(int(o) % nf, round(float(s), 4)) for o, s in uses]
-    if limit and len(set(keys)) > limit:
-        n = min(limit, nf)
-        sp = round(float(np.mean([s for _o, s in keys])), 4)
-        keys = [(int(round((int(round(o * n / nf)) % n) * nf / n)), sp) for o, _s in keys]
-    steps = sorted(set(keys))
-    return steps, [steps.index(k) for k in keys]
 
 
 def _parts(rig, m, name):
@@ -67,7 +51,7 @@ def _unique(name, used):
 
 def _write_probe(path):
     """A triangle whose first point is at (frame + 10, 0, 1): the script measures with it how Cinema 4D reads
-    Alembic (axes, scale, direction of the time offset, length of a loop)."""
+    Alembic (axes, scale, time offsets of clones)."""
     ar = Archive(path, fps=25, start=0)
     x = ar.xform("probe")
     m = ar.mesh("probeShape", x, [3], [0, 1, 2], None, False)
@@ -78,9 +62,9 @@ def _write_probe(path):
     ar.close()
 
 
-def export(scene, path, max_steps=MAX_STEPS, progress=None):
+def export(scene, path, progress=None):
     """Write the crowd in the folder of `path` (the .py script; the caches go to "abc" next to it). progress(i, n)
-    -> False cancels. Returns {"file", "agents", "characters", "caches", "exact"}."""
+    -> False cancels. Returns {"file", "agents", "rigs"}."""
     c = getattr(scene, "crowd", None) or {}
     if not c.get("agents"):
         raise ValueError("the scene has no crowd agents")
@@ -88,12 +72,13 @@ def export(scene, path, max_steps=MAX_STEPS, progress=None):
     abc = os.path.join(folder, "abc")
     os.makedirs(abc, exist_ok=True)
     name = os.path.splitext(os.path.basename(path))[0]
-    by = {}
+    by = {}                                          # the clips each variant uses
     for a in c["agents"]:
-        by.setdefault((a["source"], a["clip"]), []).append(a)
-    total = sum(c["clips"][ci]["end"] - c["clips"][ci]["start"] + 1 for _si, ci in by)
-    done, exact = 0, True
-    materials, mat_index, pairs, agents = [], {}, [], []
+        by.setdefault(a["source"], set()).add(a["clip"])
+    length = lambda ci: c["clips"][ci]["end"] - c["clips"][ci]["start"] + 1
+    total = sum(length(ci) for cis in by.values() for ci in cis)
+    done = 0
+    materials, mat_index, rigs = [], {}, []
     files, labels = set(), set()
 
     def material(md, base_dir):
@@ -111,51 +96,51 @@ def export(scene, path, max_steps=MAX_STEPS, progress=None):
             materials.append(d)
         return mat_index[key]
 
-    for (si, ci), members in sorted(by.items()):
-        src, clip = c["sources"][si], c["clips"][ci]
-        b = cr.bake(src, clip)
+    order = sorted(by)
+    for si in order:
+        src = c["sources"][si]
         rig = cr._rig(src["rig"])
-        label = _unique("%s | %s" % (src["name"], clip["name"]), labels)
-        fname = _unique(_clean("%s__%s_%s" % (name, src["name"], clip["name"])), files) + ".abc"
-        steps, index = time_steps([(a.get("offset", 0), a.get("speed", 1.0)) for a in members], b["nf"], max_steps)
-        exact &= all(steps[k] == (int(a.get("offset", 0)) % b["nf"], round(float(a.get("speed", 1.0)), 4))
-                     for a, k in zip(members, index))
+        fname = _unique(_clean("%s__%s" % (name, src["name"])), files) + ".abc"
         ar = Archive(os.path.join(abc, fname), fps=scene.fps, start=0, app="toolanim",
-                     description="Crowd: %s" % label)
-        objs, meshes, used = [], {}, set()
+                     description="Crowd: %s" % src["name"])
+        objs, meshes, clips, at = [], {}, {}, 0
         try:
-            for m in b["meshes"]:
-                if not len(m["tris"]):
-                    continue
-                for part, md, counts, faces, uv, verts in _parts(rig, m, _clean(m["name"])):
-                    part = _unique(part, used)
-                    x = ar.xform(part)
-                    objs.append((x, ar.mesh(part + "Shape", x, counts, faces, uv, False), m["P"], verts))
-                    meshes[part] = material(md, m.get("base_dir", ""))
-            # one more sample, equal to the first: the loop is then as long as toolanim's
-            for f in range(b["nf"] + 1):
-                if progress is not None and progress(min(done + f, total), total) is False:
-                    raise RuntimeError("export cancelled")
-                lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
-                for x, m, P, verts in objs:
-                    x.sample()
-                    p, q = m.sample(P[f % b["nf"]][verts])
-                    lo, hi = np.minimum(lo, p), np.maximum(hi, q)
-                ar.end_sample(lo, hi)
+            for ci in sorted(by[si]):
+                b = cr.bake(src, c["clips"][ci])
+                shown = [m for m in b["meshes"] if len(m["tris"])]
+                if not clips:
+                    used = set()
+                    for i, m in enumerate(shown):
+                        for part, md, counts, faces, uv, verts in _parts(rig, m, _clean(m["name"])):
+                            part = _unique(part, used)
+                            x = ar.xform(part)
+                            objs.append((x, ar.mesh(part + "Shape", x, counts, faces, uv, False), i, verts))
+                            meshes[part] = material(md, m.get("base_dir", ""))
+                clips[ci] = [at, b["nf"]]
+                for f in range(b["nf"]):
+                    if progress is not None and progress(done + f, total) is False:
+                        raise RuntimeError("export cancelled")
+                    lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+                    for x, m, i, verts in objs:
+                        x.sample()
+                        p, q = m.sample(shown[i]["P"][f][verts])
+                        lo, hi = np.minimum(lo, p), np.maximum(hi, q)
+                    ar.end_sample(lo, hi)
+                at += b["nf"]
+                done += b["nf"]
         except Exception:
             ar.og.f.close()
             raise
         ar.close()
-        done += b["nf"]
-        for a, k in zip(members, index):
-            agents.append({"id": a["id"], "pair": len(pairs), "step": k, "M": [round(float(v), 6) for v in a["M"]]})
-        pairs.append({"name": label, "file": fname, "frames": b["nf"], "meshes": meshes,
-                      "steps": [{"name": "+%d" % o + ("" if s == 1.0 else " x%g" % s), "offset": o, "speed": s}
-                                for o, s in steps]})
+        rigs.append({"name": _unique(src["name"], labels), "file": fname, "frames": at, "clips": clips,
+                     "meshes": meshes})
+    agents = [{"id": a["id"], "rig": order.index(a["source"]), "clip": a["clip"], "offset": int(a.get("offset", 0)),
+               "speed": round(float(a.get("speed", 1.0)), 4), "M": [round(float(v), 6) for v in a["M"]]}
+              for a in sorted(c["agents"], key=lambda a: a["id"])]
     _write_probe(os.path.join(abc, "probe.abc"))
     data = {"name": name, "folder": folder, "fps": float(scene.fps), "range": [int(scene.start), int(scene.end)],
-            "probe_frames": PROBE_FRAMES, "materials": materials, "pairs": pairs,
-            "agents": sorted(agents, key=lambda a: a["id"])}
+            "probe_frames": PROBE_FRAMES, "materials": materials, "rigs": rigs,
+            "clips": [k["name"] for k in c["clips"]], "agents": agents}
     with open(os.path.join(os.path.dirname(__file__), "c4d_loader.py"), encoding="utf-8") as f:
         code = f.read()
     mark = 'DATA = json.loads("{}")'
@@ -163,5 +148,4 @@ def export(scene, path, max_steps=MAX_STEPS, progress=None):
         raise RuntimeError("c4d_loader.py has no place for the crowd data")
     with open(path, "w", encoding="utf-8") as f:
         f.write(code.replace(mark, "DATA = json.loads(%r)" % json.dumps(data), 1))
-    return {"file": path, "agents": len(agents), "characters": sum(len(p["steps"]) for p in pairs),
-            "caches": len(pairs), "exact": bool(exact)}
+    return {"file": path, "agents": len(agents), "rigs": len(rigs)}

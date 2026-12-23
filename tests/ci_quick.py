@@ -30,6 +30,7 @@ TESTS = [
     ("test_blendshape_deltas.py",),
     ("test_follicle_nurbs.py",),
     ("test_pose_table.py",),
+    ("test_crowd_c4d.py",),
 ]
 RIG = "<rig>"                       # replaced by the --rig file
 RIG_TESTS = [
@@ -41,7 +42,6 @@ RIG_TESTS = [
     ("test_deformer_scene.py", RIG),
     ("test_crashlog.py", RIG),
     ("test_cams.py",),
-    ("test_crowd_c4d.py", RIG),
 ]
 # test_layers / test_tools / test_partial_eval need a rig made by the current exporter (control names of the
 # King rig, engine data): they run by hand with such a rig, not here.

@@ -388,13 +388,13 @@ Sirve para llenar un plano con muchos personajes hechos a partir de pocas varian
 
 Cada par variante × clip se hornea una vez (el rig evaluado con el clip, unos segundos) y se dibuja con **GPU instancing**: un agente es solo una matriz y un frame, y los que quedan fuera de cámara no se dibujan. 30 agentes cuestan ~8 ms de viewport. El crowd se guarda con la escena y tiene undo. Al exportar a Maya, cada agente se crea como una **referencia del rig original**, dentro de un grupo con su ubicación y con el clip keyeado en cada frame (el desfase y el loop ya aplicados).
 
-**Crowds en Cinema 4D** (*Crowd > Export Crowd for Cinema 4D…*): escribe un script `.py` y una carpeta `abc` con un Alembic en loop por cada variante × clip. En Cinema 4D, *Extensions > User Scripts > Run Script…* y elige el `.py`. Arma el crowd con objetos nativos de MoGraph:
+**Crowds en Cinema 4D** (*Crowd > Export Crowd for Cinema 4D…*): escribe un script `.py` y una carpeta `abc` con **un Alembic por rig** (sus clips van uno detrás del otro). En Cinema 4D, *Extensions > User Scripts > Run Script…* y elige el `.py`. Deja el crowd como en toolanim, con objetos nativos de MoGraph:
 
-- *Characters*: un Cloner cuyos hijos son los personajes (uno por variante, clip y desfase). Se pueden reemplazar o agregar más.
-- *Agents*: un null por agente. Se mueve, gira, escala u oculta, y en su User Data se elige el personaje y el desfase. El cambio se ve al pasar de frame.
-- *Placement*: el Python Effector que pone cada clon en su null. Después se agregan otros effectors y fields; si se apaga, el Cloner se puede usar en modo Grid, Object, etc.
+- Cada rig está una sola vez en la escena: los materiales se ponen ahí y el Cloner los repite.
+- *Crowd*: el Cloner. *Placement*: el Python Effector que pone cada clon en su lugar; después se agregan otros effectors y fields.
+- *Agents*: un null por agente. Se mueve, gira, escala u oculta, y en su User Data se elige rig, clip, desfase y velocidad. El cambio se ve al pasar de frame.
 
-El diálogo pregunta cuántos desfases guardar por variante y clip (12 por defecto, 0 = todos): cada uno es otro personaje animado en Cinema 4D, así que menos desfases van más fluidos.
+`MODE`, al principio del script, dice cómo se anima cada clon: `time` (cada clon con su propio tiempo, exacto), `steps` (el Cloner repite hasta `STEPS` momentos de cada rig y clip: más liviano con muchos agentes) o `auto` (`time` si esa versión de Cinema 4D puede con Alembic; si no, `steps`).
 
 ## Herramientas de animación (estilo Rumba)
 

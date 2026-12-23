@@ -299,11 +299,6 @@ class CrowdPanel(QtWidgets.QWidget):
         if not cr.data(s)["agents"]:
             QtWidgets.QMessageBox.information(self.app, title, "The scene has no crowd agents yet.")
             return
-        steps, ok = QtWidgets.QInputDialog.getInt(
-            self.app, title, "Time offsets per variant and clip (0 = every one, exact).\n"
-            "Each one is another animated character in Cinema 4D: fewer play faster.", crowd_c4d.MAX_STEPS, 0, 10000)
-        if not ok:
-            return
         d = QtWidgets.QFileDialog.getExistingDirectory(
             self.app, "Folder for the crowd (script and caches)", os.path.dirname(s.path or "") or os.path.expanduser("~"))
         if not d:
@@ -322,7 +317,7 @@ class CrowdPanel(QtWidgets.QWidget):
             QtWidgets.QApplication.processEvents()
             return not dlg.wasCanceled()
         try:
-            r = crowd_c4d.export(s, path, steps, progress)
+            r = crowd_c4d.export(s, path, progress)
         except Exception as e:
             dlg.close()
             if str(e) != "export cancelled":
@@ -330,10 +325,9 @@ class CrowdPanel(QtWidgets.QWidget):
             return
         dlg.close()
         QtWidgets.QMessageBox.information(
-            self.app, title, "%d agents, %d Alembic files.\n%s\n\nIn Cinema 4D: Extensions > User Scripts > Run Script… "
-            "and pick that file (or open it in the Script Manager and press Execute). Keep the abc folder next to it.%s" % (
-                r["agents"], r["caches"], r["file"], "" if r["exact"] else
-                "\n\nThe time offsets were rounded to %d per variant and clip." % steps))
+            self.app, title, "%d agents, %d rigs (one Alembic file each).\n%s\n\nIn Cinema 4D: Extensions > User Scripts > "
+            "Run Script… and pick that file (or open it in the Script Manager and press Execute). Keep the abc folder "
+            "next to it." % (r["agents"], r["rigs"], r["file"]))
 
     def toggle_visible(self):
         c = cr.data(self.app.scene)
