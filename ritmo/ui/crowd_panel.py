@@ -291,6 +291,50 @@ class CrowdPanel(QtWidgets.QWidget):
         self.ensure_baked()
         self.app.viewport.update(); self.refresh_selection()
 
+    def export_c4d(self):
+        """Crowd > Export Crowd for Cinema 4D: Alembic caches and the script that builds the Cloner there."""
+        import os
+        from ..io import crowd_c4d
+        s, title = self.app.scene, "Export Crowd for Cinema 4D"
+        if not cr.data(s)["agents"]:
+            QtWidgets.QMessageBox.information(self.app, title, "The scene has no crowd agents yet.")
+            return
+        steps, ok = QtWidgets.QInputDialog.getInt(
+            self.app, title, "Time offsets per variant and clip (0 = every one, exact).\n"
+            "Each one is another animated character in Cinema 4D: fewer play faster.", crowd_c4d.MAX_STEPS, 0, 10000)
+        if not ok:
+            return
+        d = QtWidgets.QFileDialog.getExistingDirectory(
+            self.app, "Folder for the crowd (script and caches)", os.path.dirname(s.path or "") or os.path.expanduser("~"))
+        if not d:
+            return
+        name = os.path.splitext(os.path.basename(s.path or ""))[0] or "scene"
+        path = os.path.join(d, name + "_crowd_c4d.py")
+        if os.path.exists(path) and QtWidgets.QMessageBox.question(
+                self.app, title, "Replace the crowd exported here before?\n%s" % path) != QtWidgets.QMessageBox.Yes:
+            return
+        self.ensure_baked()
+        dlg = QtWidgets.QProgressDialog("Writing Alembic caches…", "Cancel", 0, 100, self.app)
+        dlg.setWindowTitle(title); dlg.setWindowModality(QtCore.Qt.WindowModal); dlg.setMinimumDuration(0)
+
+        def progress(i, n):
+            dlg.setMaximum(n); dlg.setValue(i)
+            QtWidgets.QApplication.processEvents()
+            return not dlg.wasCanceled()
+        try:
+            r = crowd_c4d.export(s, path, steps, progress)
+        except Exception as e:
+            dlg.close()
+            if str(e) != "export cancelled":
+                QtWidgets.QMessageBox.warning(self.app, title, "The export did not run:\n%s" % e)
+            return
+        dlg.close()
+        QtWidgets.QMessageBox.information(
+            self.app, title, "%d agents, %d Alembic files.\n%s\n\nIn Cinema 4D: Extensions > User Scripts > Run Script… "
+            "and pick that file (or open it in the Script Manager and press Execute). Keep the abc folder next to it.%s" % (
+                r["agents"], r["caches"], r["file"], "" if r["exact"] else
+                "\n\nThe time offsets were rounded to %d per variant and clip." % steps))
+
     def toggle_visible(self):
         c = cr.data(self.app.scene)
         c["visible"] = not c.get("visible", True)

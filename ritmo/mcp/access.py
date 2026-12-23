@@ -18,8 +18,8 @@ READ = {
     "camera_attr", "resolution", "bookmarks", "grease_frames", "skin_info", "get_skin_weights", "commands"}
 FILES = {                               # read or write files, or replace the scene
     "open_scene", "save_scene", "open_maya_scene", "load_rig", "reference_set", "import_animation",
-    "export_maya_scene", "export_animation", "export_obj", "export_alembic", "unload_reference", "load_reference",
-    "reload_reference", "save_pose", "playblast", "add_image_plane"}
+    "export_maya_scene", "export_animation", "export_obj", "export_alembic", "export_crowd_c4d", "unload_reference",
+    "load_reference", "reload_reference", "save_pose", "playblast", "add_image_plane"}
 UI = {"run_menu", "press_button"}       # can reach anything the window can do
 HISTORY = {"undo", "redo"}              # not inside an undo chunk
 BLOCKED = {"add_shelf_button": "it stores Python code in the shelf; use run_python (off by default)",

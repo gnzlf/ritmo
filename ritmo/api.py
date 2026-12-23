@@ -545,6 +545,15 @@ def export_alembic(path, start=None, end=None, step=1.0, selection=False, uv=Tru
     return alembic_write.export_scene(s, path, o, roots)
 
 
+@command("Scene")
+def export_crowd_c4d(path, max_steps=12):
+    """Write the crowd for Cinema 4D (Crowd > Export Crowd for Cinema 4D): `path` is the .py script to run there,
+    the Alembic caches go to an "abc" folder next to it. max_steps: time offsets kept per variant and clip (0 = all).
+    Returns {"file", "agents", "characters", "caches", "exact"}."""
+    from .io import crowd_c4d
+    return crowd_c4d.export(_scene(), path, max_steps)
+
+
 @command("Tools")
 def create_nurbs(kind="sphere", size=1.0, position=None, **params):
     """Maya Create > NURBS Primitives: "sphere", "cylinder", "cone", "plane", "torus", "circle" (Maya defaults

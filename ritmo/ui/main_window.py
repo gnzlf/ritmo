@@ -596,6 +596,8 @@ class MainWindow(QtWidgets.QMainWindow):
         act(cm, "Edit Agents (select / move / turn)", lambda: (self.toggle_dock("Crowd", True), self.crowd_tabs.setCurrentIndex(1), self.crowd_panel.edit_b.setChecked(True)))
         act(cm, "Scatter", lambda: (self.toggle_dock("Crowd", True), self.crowd_tabs.setCurrentIndex(1), self.crowd_panel.scatter()))
         act(cm, "Show / Hide Crowd", lambda: self.crowd_panel.toggle_visible())
+        cm.addSeparator()
+        act(cm, "Export Crowd for Cinema 4D…", lambda: self.crowd_panel.export_c4d())
 
         msh = mb.addMenu("&Mesh")                     # Maya Modeling: Mesh / Edit Mesh
         act(msh, "Mirror X", lambda: self.mesh_op("mirror", axis=0))

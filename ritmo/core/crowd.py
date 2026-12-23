@@ -136,7 +136,7 @@ def bake(src, clip, progress=None):
         m = rig.meshes[mi]
         rad = max(rad, float(np.linalg.norm(Ps[mi].reshape(-1, 3), axis=1).max()))
         meshes.append({"name": m["name"], "tris": np.asarray(m["tris"], np.uint32).reshape(-1), "n": m["n"],
-                       "P": Ps[mi], "N": Ns[mi], "shading": m.get("shading"), "color": m.get("color", [0.62, 0.64, 0.68]),
+                       "mi": mi, "P": Ps[mi], "N": Ns[mi], "shading": m.get("shading"), "color": m.get("color", [0.62, 0.64, 0.68]),
                        "base_dir": m.get("base_dir", "")})
     b = _BAKES[key] = {"meshes": meshes, "nf": nf, "radius": rad, "time": time.time() - t0,
                        "origin": (origin if origin is not None else np.zeros(3)).tolist()}
