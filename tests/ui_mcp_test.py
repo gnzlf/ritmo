@@ -12,6 +12,8 @@ fmt = QtGui.QSurfaceFormat(); fmt.setVersion(3, 3); fmt.setProfile(QtGui.QSurfac
 QtGui.QSurfaceFormat.setDefaultFormat(fmt)
 app = QtWidgets.QApplication(sys.argv); app.setStyleSheet(mw.STYLE)
 w = mw.MainWindow(); w.resize(1300, 850); w.show()
+for _ in range(5):                       # the viewport gets its GL context before the rig is loaded
+    app.processEvents()
 w.load_rig(os.path.abspath(sys.argv[1])); app.processEvents()
 fails = []
 
