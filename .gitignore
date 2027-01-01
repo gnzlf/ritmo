@@ -10,3 +10,4 @@ build_log.txt
 tests/bench_results.csv
 native/target/
 native/wheels/
+/manip.png

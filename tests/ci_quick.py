@@ -32,6 +32,7 @@ TESTS = [
     ("test_pose_table.py",),
     ("test_crowd_c4d.py",),
     ("test_native.py",),
+    ("test_fast_ops.py",),
 ]
 RIG = "<rig>"                       # replaced by the --rig file
 RIG_TESTS = [

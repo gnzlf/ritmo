@@ -148,10 +148,16 @@ def perspective(fovy, aspect, near, far):
     return m.T  # row-vector form
 
 
+def cross3(a, b):
+    """np.cross of two single vectors, ten times faster (the manipulators need dozens per repaint)."""
+    a0, a1, a2 = float(a[0]), float(a[1]), float(a[2]); b0, b1, b2 = float(b[0]), float(b[1]), float(b[2])
+    return np.array([a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0])
+
+
 def look_at(eye, target, up):
     f = target - eye; f /= np.linalg.norm(f)
-    s = np.cross(f, up); s /= np.linalg.norm(s)
-    u = np.cross(s, f)
+    s = cross3(f, up); s /= np.linalg.norm(s)
+    u = cross3(s, f)
     m = np.identity(4)
     m[0, :3] = s; m[1, :3] = u; m[2, :3] = -f
     m[0, 3] = -np.dot(s, eye); m[1, 3] = -np.dot(u, eye); m[2, 3] = np.dot(f, eye)
@@ -2174,16 +2180,16 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             ts = np.linspace(0, 2 * math.pi, 97)
             for i in range(3):
                 n = axes[i]
-                u = np.cross(n, [0.0, 1.0, 0.0] if abs(n[1]) < 0.9 else [1.0, 0.0, 0.0]); u /= np.linalg.norm(u)
-                v = np.cross(n, u)
+                u = cross3(n, [0.0, 1.0, 0.0] if abs(n[1]) < 0.9 else [1.0, 0.0, 0.0]); u /= np.linalg.norm(u)
+                v = cross3(n, u)
                 segs[i] = c + size * (np.outer(np.cos(ts), u) + np.outer(np.sin(ts), v))
             # Maya: outer ring turns around the view axis, the inner sphere rotates freely (trackball)
             vd = self.cam.eye() - c
             vd /= max(np.linalg.norm(vd), 1e-9)
             vinv = np.linalg.inv(self.cam.view())
             up = vinv[1, :3] / max(np.linalg.norm(vinv[1, :3]), 1e-9)
-            right = np.cross(up, vd); right /= max(np.linalg.norm(right), 1e-9)
-            up2 = np.cross(vd, right)
+            right = cross3(up, vd); right /= max(np.linalg.norm(right), 1e-9)
+            up2 = cross3(vd, right)
             circ = np.outer(np.cos(ts), right) + np.outer(np.sin(ts), up2)
             segs[3] = c + size * 1.25 * circ
             segs[4] = c + size * circ
@@ -2249,8 +2255,8 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
     def _cone(self, gf, i):
         c, axes, size = gf
         ax = axes[i] / max(np.linalg.norm(axes[i]), 1e-9)
-        u = np.cross(ax, [0.0, 1.0, 0.0] if abs(ax[1]) < 0.9 else [1.0, 0.0, 0.0]); u /= np.linalg.norm(u)
-        v = np.cross(ax, u)
+        u = cross3(ax, [0.0, 1.0, 0.0] if abs(ax[1]) < 0.9 else [1.0, 0.0, 0.0]); u /= np.linalg.norm(u)
+        v = cross3(ax, u)
         tip = c + ax * size * 1.18
         base = c + ax * size * 0.96
         r = size * 0.055
@@ -2372,7 +2378,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         k = int(np.argmin(dd))
         p = ring[k]
         ax = self._rot_axis(axis, gf)
-        tang = np.cross(ax, p - c)                     # dp/dtheta for a right-handed turn about ax
+        tang = cross3(ax, p - c)                     # dp/dtheta for a right-handed turn about ax
         h = 1e-3
         a2 = self.project(np.array([p, p + tang * h]), vp)[0]
         sd = (a2[1] - a2[0]) / h                       # screen pixels per radian along the ring
@@ -2411,7 +2417,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
             st["grab_prev"] = q
             a, b = prev - c, q - c
             a = a / max(np.linalg.norm(a), 1e-9); b = b / max(np.linalg.norm(b), 1e-9)
-            w = np.cross(a, b)
+            w = cross3(a, b)
             s = float(np.linalg.norm(w))
             if s > 1e-7:
                 st["D"] = st["D"] @ mu.axis_angle_mat(w / s, math.atan2(s, float(np.dot(a, b))))[:3, :3]
@@ -2440,7 +2446,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                 return np.array([v[0], v[1], 0.0]), False
             a, ina = on_sphere(prev)
             b, inb = on_sphere(m)
-            axis_v = np.cross(a, b)
+            axis_v = cross3(a, b)
             ang = math.atan2(float(np.linalg.norm(axis_v)), float(np.clip(a @ b, -1, 1)))
             if not (ina and inb):
                 # beyond the edge: the part of the drag along the edge rolls (done above), the part away from it
@@ -2450,7 +2456,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                 rad = float(dm @ radial)
                 if abs(rad) > 1e-9:
                     mw2 = np.array([b[0], b[1], 0.0]) * (rad / max(abs(rad), 1e-12))
-                    ax2 = np.cross(np.array([0.0, 0.0, 1.0]), mw2)
+                    ax2 = cross3(np.array([0.0, 0.0, 1.0]), mw2)
                     if np.linalg.norm(ax2) > 1e-9:
                         Wax = (right * ax2[0] + up * ax2[1] + n * ax2[2])
                         st["D"] = st["D"] @ mu.axis_angle_mat(Wax / np.linalg.norm(Wax), abs(rad))[:3, :3]

@@ -437,7 +437,7 @@ class RigProgram:
     _stop = None
 
     def probing(self, node):
-        """with prog.probing(node): evaluations only go as far as the node's own matrices (the program is in
+        """with prog.probing(node): evaluations stop at the node's own matrices (the program is in
         dependency order), and everything is put back at the end. For measuring how a control moves without
         posing the whole character each time."""
         import contextlib
@@ -452,54 +452,42 @@ class RigProgram:
             for a, b in self.segments:                   # a dependency cycle runs whole
                 if a < stop < b:
                     stop = b
-            V, G = self.V.copy(), self.G.copy()
+            V, G, last, settled = self.V.copy(), self.G.copy(), self._last_in, self._last_settled
             self._stop = stop
             try:
                 yield
             finally:
                 self._stop = None
                 self.V[:] = V; self.G[:] = G
+                self._last_in, self._last_settled = last, settled
         return ctx()
 
-    def _run_to(self, stop, settle):
+    def _run_full(self, settle, stop=None):
+        """The whole program, or its first part up to stop (never inside a dependency cycle)."""
         P, V, G, D, I = self.P, self.V, self.G, self.D, self.I
-        pc = 0
-        for a, b in self.segments:
-            if b > stop:
-                break
-            if a > pc:
-                vm.run(P, V, G, D, I, pc, a)
-            for _ in range(self.CYCLE_ITERS if settle else 1):
-                vm.run(P, V, G, D, I, a, b)
-            pc = b
-        if pc < stop:
-            vm.run(P, V, G, D, I, pc, stop)
-
-    def _run_full(self, settle):
-        P, V, G, D, I = self.P, self.V, self.G, self.D, self.I
+        end = len(P) if stop is None else stop
         iters = self.CYCLE_ITERS if settle else 1
         pc = 0
         for a, b in self.segments:
+            if b > end:
+                break
             if a > pc:
                 vm.run(P, V, G, D, I, pc, a)
             for _ in range(iters):
                 vm.run(P, V, G, D, I, a, b)
             pc = b
-        if pc < len(P):
-            vm.run(P, V, G, D, I, pc, len(P))
+        if pc < end:
+            vm.run(P, V, G, D, I, pc, end)
 
     def run(self, settle=True, full=False):
         """settle=True iterates dependency cycles to their fixed point (exact pose);
         settle=False runs them once against the previous evaluation (interactive speed).
         Only what depends on changed inputs runs (full=True: everything)."""
-        if self._stop is not None:
-            self._run_to(self._stop, settle)
-            return
         if not hasattr(self, "_watch_idx"):              # still compiling / settling the rest pose
             self._run_full(settle)
             return
         if not getattr(self, "partial", False) or full or not getattr(self, "incremental", True):
-            self._run_full(settle)
+            self._run_full(settle, self._stop)
             self._last_in = self.V[self._watch_idx].copy()
             self._last_settled = settle
             return
@@ -516,11 +504,15 @@ class RigProgram:
             if len(ch) == 0:
                 plan = None                              # settle a live pose: full exact pass
         if plan is None:
-            self._run_full(settle)
+            self._run_full(settle, self._stop)
         else:
             P, V, G, D, I = self.P, self.V, self.G, self.D, self.I
             iters = self.CYCLE_ITERS if settle else 1
             for r in plan:
+                if self._stop is not None:               # probing(): nothing past the node that is asked for
+                    if r[0] >= self._stop:
+                        break
+                    r = (r[0], min(r[1], self._stop)) + tuple(r[2:])
                 for _ in range(iters if len(r) == 3 else 1):
                     vm.run(P, V, G, D, I, r[0], r[1])
         self._last_in = cur.copy()

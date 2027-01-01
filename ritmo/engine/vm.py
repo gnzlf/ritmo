@@ -12,6 +12,8 @@ from .mathk import (rot_part, getm, setm, getv, setv, mm, inv4, euler_mat, tmat,
                     decompose, decompose_shear, mat_quat, quat_mat, slerp, axis_angle, rot_between, xform_pt, xform_vec)
 from .nurbs import curve_eval, curve_domain, arc_length, param_at_fraction, surface_eval, deriv_len, GL_X, GL_W
 from .fast import op_transform_fast, op_multmatrix_fast, op_invmatrix_fast
+from .consfast import (march, op_blendmatrix_fast, op_decompose_fast, op_orientcon_fast, op_parentcon_fast,
+                       op_pickmatrix_fast, op_scalecon_fast)
 
 OPS = ["COPY", "COPYN", "TRANSFORM", "MULTDIV", "PMA", "REVERSE", "CONDITION", "BLENDCOLORS", "BLENDTWO", "CLAMP",
        "SETRANGE", "REMAP", "UNITCONV", "ADL", "MDL", "DISTANCE", "VECPROD", "CHOICE", "MULTMATRIX", "INVMATRIX",
@@ -918,30 +920,12 @@ def op_ikspline(V, G, D, a):
             m = mm(m, parent)
             P[i] = m[3, :3]; W[i] = norm_rows3(m[:3, :3]); parent = m
     u = lo
+    Nb = np.empty(16); left = np.empty(16); right = np.empty(16)
     for i in range(1, nj):
         L = math.sqrt(np.dot(P[i] - P[i - 1], P[i] - P[i - 1]))
         # march along curve until chord distance >= L
         step = (hi - lo) / 400.0
-        prev_u = u
-        found = False
-        while u < hi:
-            u2 = min(u + step, hi)
-            p2 = curve_eval(D, topo, G, g, u2, 0)[0]
-            dd = math.sqrt(np.dot(p2 - NP[i - 1], p2 - NP[i - 1]))
-            if dd >= L:
-                # bisection
-                a0 = u; b0 = u2
-                for _ in range(40):
-                    mmid = 0.5 * (a0 + b0)
-                    pm = curve_eval(D, topo, G, g, mmid, 0)[0]
-                    if math.sqrt(np.dot(pm - NP[i - 1], pm - NP[i - 1])) < L:
-                        a0 = mmid
-                    else:
-                        b0 = mmid
-                u = 0.5 * (a0 + b0)
-                found = True
-                break
-            u = u2
+        found, u = march(D, topo, G, g, u, hi, step, NP[i - 1], L, Nb, left, right)
         if found:
             NP[i] = curve_eval(D, topo, G, g, u, 0)[0]
         else:
@@ -2630,13 +2614,13 @@ def run(P, V, G, D, I, start, end):
         elif op == 19:
             op_invmatrix_fast(V, a)
         elif op == 20:
-            op_decompose(V, a)
+            op_decompose_fast(V, a)
         elif op == 21:
             op_compose(V, a)
         elif op == 22:
-            op_pickmatrix(V, a)
+            op_pickmatrix_fast(V, a)
         elif op == 23:
-            op_blendmatrix(V, a)
+            op_blendmatrix_fast(V, a)
         elif op == 24:
             op_aimmatrix(V, a)
         elif op == 25:
@@ -2648,13 +2632,13 @@ def run(P, V, G, D, I, start, end):
         elif op == 28:
             V[a[1]] = eval_curve(D, a[2], a[3], V[a[0]], a[4], a[5])
         elif op == 29:
-            op_parentcon(V, a)
+            op_parentcon_fast(V, a)
         elif op == 30:
             op_pointcon(V, D, a)
         elif op == 31:
-            op_orientcon(V, a)
+            op_orientcon_fast(V, a)
         elif op == 32:
-            op_scalecon(V, a)
+            op_scalecon_fast(V, a)
         elif op == 33:
             op_aimcon(V, a)
         elif op == 34:
