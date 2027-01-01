@@ -44,6 +44,30 @@ fi
 "$ROOT/.venv/bin/python" -m pip install --upgrade pip
 "$ROOT/.venv/bin/python" -m pip install -r "$ROOT/requirements.txt"
 
+# The Rust module (native/): from the release package, or built here when Rust is installed, or downloaded from the
+# release of this version. Without it toolanim works the same, only slower.
+VPY="$ROOT/.venv/bin/python"
+native_ok() { "$VPY" "$ROOT/tests/test_native.py" --need >/dev/null 2>&1; }
+native_from() { "$VPY" -m pip install --quiet --force-reinstall --no-deps "$1" >/dev/null 2>&1 && native_ok; }
+install_native() {
+    local whl ver
+    for whl in "$ROOT"/native/wheels/*.whl; do
+        if [ -f "$whl" ] && native_from "$whl"; then return 0; fi
+    done
+    if command -v cargo >/dev/null 2>&1 && native_from "$ROOT/native"; then return 0; fi
+    ver="$(sed -n 's/^__version__ *= *"\(.*\)"/\1/p' "$ROOT/ritmo/__init__.py")"
+    whl="toolanim_native-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/native/pyproject.toml")-cp311-abi3-manylinux2014_$(uname -m).manylinux_2_17_$(uname -m).whl"
+    native_from "https://github.com/gnzlf/ritmo/releases/download/v$ver/$whl"
+}
+echo "Installing the Rust module..."
+if install_native; then
+    echo "Rust module: on"
+else
+    "$VPY" -m pip uninstall --quiet -y toolanim_native >/dev/null 2>&1 || true
+    echo "Rust module: not available here, toolanim uses its Python code (slower)."
+    echo "  To build it: install Rust (https://rustup.rs) and run this script again."
+fi
+
 mkdir -p "$BIN" "$APPS" "$ICONS"
 cat > "$BIN/toolanim" <<EOF
 #!/usr/bin/env bash

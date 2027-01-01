@@ -109,6 +109,14 @@ ritmo/core/scene.py         instancias de rigs, keys, caché por frame, undo, gu
 ritmo/ui/                   viewport OpenGL (skinning GPU, picking por ID), paneles y ventana principal
 ```
 
+### Módulo en Rust (`native/`)
+
+Los bucles de Python que más pesaban están también en Rust (`toolanim_native`, con PyO3): evaluar y recalcular curvas, los pasos de deshacer, abrir escenas y las normales del export Alembic. El motor de rigs sigue en numba, que ya es código nativo.
+
+- Los instaladores lo traen listo. Para desarrollar: instala [Rust](https://rustup.rs) y corre `pip install ./native`.
+- Sin el módulo toolanim funciona igual, con el código de Python. `TOOLANIM_NO_NATIVE=1` lo apaga para comparar.
+- Un cambio en una versión va también en la otra: `python tests/test_native.py --need` comprueba que dan los mismos números, bit a bit. Si cambian los argumentos de una función, sube `API` en `native/src/lib.rs` y `ritmo/native.py`.
+
 Decisiones clave:
 * Todo se maneja en **unidades internas de Maya** (radianes, cm), así `unitConversion` y los nodos se comportan igual que en el DG.
 * Las lecturas de `parentMatrix`/`parentInverseMatrix` se redirigen al `worldMatrix` del padre. Esto elimina los falsos ciclos típicos de los constraints.

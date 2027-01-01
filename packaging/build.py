@@ -1,7 +1,7 @@
 """Build toolanim for Windows:  .venv\\Scripts\\python packaging\\build.py
 
 1. icon (Qt-drawn) -> build/ritmo.ico
-2. PyInstaller onedir app -> dist/toolanim/toolanim.exe   (ritmo sources kept as .py so numba can cache)
+2. the Rust module (native/, needs cargo), then PyInstaller onedir app -> dist/toolanim/toolanim.exe   (ritmo sources kept as .py so numba can cache)
 3. payload.zip of the app + version.txt
 4. PyInstaller onefile installer -> dist/toolanimSetup-<version>.exe
 """
@@ -70,7 +70,7 @@ for pkg in ("pxr", "imageio_ffmpeg"):          # USD plugins (plugInfo.json + dl
     except Exception as e:
         print("skip", pkg, e)
 a = Analysis([{launcher!r}], pathex=[{root!r}], binaries=xb, datas={datas!r} + xd,
-             hiddenimports=xh + collect_submodules("ritmo") + ["numba", "llvmlite", "OpenGL.platform.win32",
+             hiddenimports=xh + collect_submodules("ritmo") + ["toolanim_native", "numba", "llvmlite", "OpenGL.platform.win32",
                                                          "OpenGL.arrays.numpymodule", "OpenGL.arrays.ctypesarrays",
                                                          "scipy.linalg.cython_blas", "scipy.linalg.cython_lapack"],
              excludes={excludes!r}, noarchive=False,
@@ -87,8 +87,21 @@ def run(cmd):
     subprocess.check_call(cmd, cwd=ROOT)
 
 
+def build_native():
+    """The Rust module, built and installed in this Python. Without cargo the app is still built: it uses the Python
+    versions of those loops (slower). On GitHub a build without it fails instead (TOOLANIM_NEED_NATIVE=1)."""
+    try:
+        run([PY, "-m", "pip", "install", "--force-reinstall", "--no-deps", os.path.join(ROOT, "native")])
+        run([PY, os.path.join(ROOT, "tests", "test_native.py"), "--need"])
+    except subprocess.CalledProcessError:
+        if os.environ.get("TOOLANIM_NEED_NATIVE"):
+            raise
+        print("\nWARNING: no Rust module (is Rust installed? https://rustup.rs): this build will be slower\n")
+
+
 def main():
     ver = version()
+    build_native()
     os.makedirs(BUILD, exist_ok=True)
     icon = os.path.join(BUILD, "ritmo.ico")
     make_icon(icon)

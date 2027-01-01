@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "toolanim_native"
+version = "1.0.0"
+description = "Native (Rust) versions of toolanim's slowest Python loops"
+requires-python = ">=3.11"
+dependencies = ["numpy"]
+
+[tool.maturin]
+features = ["pyo3/abi3-py311"]

@@ -31,6 +31,7 @@ TESTS = [
     ("test_follicle_nurbs.py",),
     ("test_pose_table.py",),
     ("test_crowd_c4d.py",),
+    ("test_native.py",),
 ]
 RIG = "<rig>"                       # replaced by the --rig file
 RIG_TESTS = [

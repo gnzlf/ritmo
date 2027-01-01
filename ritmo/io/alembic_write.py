@@ -20,6 +20,8 @@ import time
 
 import numpy as np
 
+from ..native import mod as _native
+
 DATA_BIT = 0x8000000000000000
 LIBRARY_VERSION = 10803                 # Alembic 1.8.3, as Maya 2024 writes
 POD = {"bool": 0, "uint8": 1, "int8": 2, "uint16": 3, "int16": 4, "uint32": 5, "int32": 6, "uint64": 7,
@@ -304,6 +306,9 @@ class PolyMesh(Obj):
         """Smooth vertex normals (area weighted), per face vertex in Alembic's order."""
         P = np.asarray(P, float)
         counts, faces = self._counts, self._faces
+        if _native is not None:                    # Rust, same numbers (tests/test_native.py)
+            return _native.smooth_normals(np.ascontiguousarray(P), np.ascontiguousarray(counts, np.int64),
+                                          np.ascontiguousarray(faces), np.ascontiguousarray(self.order, np.int64))
         starts = np.r_[0, np.cumsum(counts)[:-1]]
         vn = np.zeros_like(P)
         for k in range(1, int(counts.max()) - 1 if len(counts) else 1):        # fan triangles of every face

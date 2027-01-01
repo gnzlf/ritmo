@@ -10,7 +10,7 @@ import time
 import numpy as np
 
 from .graph import Rig
-from .animation import AnimCurve
+from .animation import AnimCurve, FrozenCurve, eval_curves
 
 # Listeners of channel edits, called as hook(kind, rig index, channel ids) with kind "value" (a value was set:
 # a drag, the Channel Box, setAttr) or "keys" (keys were written). The maya.cmds layer turns them into Maya's
@@ -487,9 +487,12 @@ class RigInstance:
         if self.warp is not None:
             own = {cid: self.wt(frame, cid) for cid in self.warp[2]}
             frame = self.wt(frame)
-        for cid, c in self.layer_curves[0].items():
-            if c.keys:
-                vals[cid] = ev(c, own.get(cid, frame) if own else frame)
+        if not self.stepped:
+            vals = eval_curves(self.layer_curves[0], frame, own)
+        else:
+            for cid, c in self.layer_curves[0].items():
+                if c.keys:
+                    vals[cid] = ev(c, own.get(cid, frame) if own else frame)
         for li in range(1, len(self.layer_curves)):
             w = self._layer_on(li)
             if not w:
@@ -2027,7 +2030,7 @@ class Scene:
         cached = getattr(r, "_undo_copy", None)
         if cached is not None and cached[0] == fp:
             return cached[1]
-        st = ([{k: c.copy() for k, c in lc.items()} for lc in r.layer_curves], dict(r.static), fp)
+        st = ([{k: FrozenCurve(c) for k, c in lc.items()} for lc in r.layer_curves], dict(r.static), fp)
         r._undo_copy = (fp, st)
         return st
 
