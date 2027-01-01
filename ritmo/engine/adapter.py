@@ -9,6 +9,7 @@ from numba import njit, prange
 
 from .runtime import RigProgram
 from ..core.animation import AnimCurve
+from ..core.gather import sample_rows
 
 
 @njit(cache=True, parallel=True)
@@ -418,6 +419,44 @@ class EngineRig:
         self._dyn_shape_cache = d
         return d
 
+    def _dyn_table(self):
+        """The same as one sparse matrix, so all the shapes are sampled in one go (a face rig has hundreds):
+        (slices {(control, shape index): (first, end)}, row starts, offsets in G, weights)."""
+        t = self.__dict__.get("_dyn_table_cache")
+        if t is None:
+            slices, cnt, cols, vals, n = {}, [], [], [], 0
+            for key, (off, ncv, B) in self._dyn_shapes().items():
+                B = np.eye(ncv) if B is None else B
+                r, c = np.nonzero(B)
+                per = np.bincount(r, minlength=len(B))
+                if (per == 0).any():                     # a row without weights: keep one zero (reduceat needs it)
+                    z = np.nonzero(per == 0)[0]
+                    r, c = np.r_[r, z], np.r_[c, np.zeros(len(z), np.int64)]
+                    o = np.argsort(r, kind="stable"); r, c = r[o], c[o]
+                    per = np.maximum(per, 1)
+                cnt.append(per); cols.append(off + 3 * c); vals.append(B[r, c])
+                slices[key] = (n, n + len(B)); n += len(B)
+            if not slices:
+                t = ({}, None, None, None)
+            else:
+                t = (slices, np.concatenate([[0], np.cumsum(np.concatenate(cnt))]).astype(np.int64),
+                     np.concatenate(cols).astype(np.int64), np.concatenate(vals).astype(np.float64))
+            self._dyn_table_cache = t
+        return t
+
+    def _mesh_arrays(self, m):
+        """(points, normals) of a display mesh as float32. A mesh that did not change since the last evaluation gives
+        the same arrays again: no normals to compute and nothing to send to the graphics card."""
+        p64 = np.ascontiguousarray(self.prog.mesh_points(m["src"]), np.float64)
+        last = m.get("_last")
+        if last is not None and np.array_equal(last[0], p64):
+            return last[1], last[2]
+        if "tris64" not in m:
+            m["tris64"] = np.ascontiguousarray(m["tris"].reshape(-1, 3), np.int64)
+        r = (p64.copy(), p64.astype(np.float32), vertex_normals(p64, m["tris64"]).astype(np.float32))
+        m["_last"] = r
+        return r[1], r[2]
+
     def snapshot(self):
         V = self.prog.V
         if getattr(self, "_ctrl_idx", None) is None:
@@ -438,23 +477,16 @@ class EngineRig:
             if len(self._jidx):
                 jarr = V[self._jidx].reshape(-1, 4, 4)
                 snap["joints"] = {n: m for n, m, v in zip(self._jnames, jarr, jv) if v}
-        dyn = self._dyn_shapes()
-        if dyn:
+        tab = self._dyn_table()
+        if tab[0]:
             # control curves whose shape a deformer moves (Advanced Skeleton face controls on transformGeometry /
             # the squash lattice): their drawn points come from the evaluated shape, not the exported one
-            G = self.prog.G
-            sp = {}
-            for (ctrl, si), (off, ncv, B) in dyn.items():
-                cv = G[off:off + 3 * ncv].reshape(-1, 3)
-                sp[(ctrl, si)] = B @ cv if B is not None else cv
-            snap["shape_pts"] = sp
+            snap["shape_pts"] = (tab[0], sample_rows(self.prog.G, *tab[1:]))      # ({shape: slice}, points)
         snap["nrm"] = []
         for m in self.meshes:
-            p64 = np.ascontiguousarray(self.prog.mesh_points(m["src"]), np.float64)
-            if "tris64" not in m:
-                m["tris64"] = np.ascontiguousarray(m["tris"].reshape(-1, 3), np.int64)
-            snap["mesh"].append(p64.astype(np.float32))
-            snap["nrm"].append(vertex_normals(p64, m["tris64"]).astype(np.float32))
+            p, n = self._mesh_arrays(m)
+            snap["mesh"].append(p)
+            snap["nrm"].append(n)
         return snap
 
     def _pick_map(self):

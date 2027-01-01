@@ -434,6 +434,47 @@ class RigProgram:
         self._last_in = None                             # everything runs once with them
         return True
 
+    _stop = None
+
+    def probing(self, node):
+        """with prog.probing(node): evaluations only go as far as the node's own matrices (the program is in
+        dependency order), and everything is put back at the end. For measuring how a control moves without
+        posing the whole character each time."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def ctx():
+            ends = [b for n, _p, _a, b in getattr(self.compiler, "part_pc", None) or () if n == node]
+            if not ends or self._stop is not None or not hasattr(self, "_watch_idx"):
+                yield                                    # unknown: whole evaluations, as always
+                return
+            stop = max(ends)
+            for a, b in self.segments:                   # a dependency cycle runs whole
+                if a < stop < b:
+                    stop = b
+            V, G = self.V.copy(), self.G.copy()
+            self._stop = stop
+            try:
+                yield
+            finally:
+                self._stop = None
+                self.V[:] = V; self.G[:] = G
+        return ctx()
+
+    def _run_to(self, stop, settle):
+        P, V, G, D, I = self.P, self.V, self.G, self.D, self.I
+        pc = 0
+        for a, b in self.segments:
+            if b > stop:
+                break
+            if a > pc:
+                vm.run(P, V, G, D, I, pc, a)
+            for _ in range(self.CYCLE_ITERS if settle else 1):
+                vm.run(P, V, G, D, I, a, b)
+            pc = b
+        if pc < stop:
+            vm.run(P, V, G, D, I, pc, stop)
+
     def _run_full(self, settle):
         P, V, G, D, I = self.P, self.V, self.G, self.D, self.I
         iters = self.CYCLE_ITERS if settle else 1
@@ -451,6 +492,9 @@ class RigProgram:
         """settle=True iterates dependency cycles to their fixed point (exact pose);
         settle=False runs them once against the previous evaluation (interactive speed).
         Only what depends on changed inputs runs (full=True: everything)."""
+        if self._stop is not None:
+            self._run_to(self._stop, settle)
+            return
         if not hasattr(self, "_watch_idx"):              # still compiling / settling the rest pose
             self._run_full(settle)
             return

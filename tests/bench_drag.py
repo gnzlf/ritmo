@@ -1,7 +1,8 @@
 """Where the time of a drag goes: a control is rotated / moved with the manipulator, as with the mouse, and every
 step is split into its parts.
 
-python tests/bench_drag.py <scene.toolanim | rig.rrig.json> [control ...] [--steps 40] [--profile] [--out file.json]
+python tests/bench_drag.py <scene.toolanim | rig.rrig.json> [control ...] [--steps 40] [--profile] [--ops]
+                                  [--out file.json]
 
 Without controls, a few are taken: the root, and the first ones that look like arms, hands, legs and spine.
 Needs a real window (it opens one for some seconds). Nothing is saved.
@@ -34,15 +35,53 @@ def option(name, default=None):
     return default
 
 
+def ops(prog, reps=15):
+    """Time of a whole evaluation by kind of operation: each one runs alone, `reps` times."""
+    import numpy as np
+    from ritmo.engine import vm
+    P, V, G, D, I = prog.P, prog.V, prog.G, prog.D, prog.I
+    at, pc = [], 0
+    while pc < len(P):
+        at.append(pc); pc += 2 + int(P[pc + 1])
+    at.append(len(P))
+    T = np.zeros((reps, len(at) - 1))
+    clock = time.perf_counter
+    for r in range(reps):
+        for k in range(len(at) - 1):
+            t = clock(); vm.run(P, V, G, D, I, at[k], at[k + 1]); T[r, k] = clock() - t
+    t = clock()
+    for r in range(reps):
+        vm.run(P, V, G, D, I, 0, 0)
+    call = (clock() - t) / reps
+    m = np.maximum(np.median(T, 0) - call, 0) * 1000
+    t = clock()
+    for r in range(reps):
+        prog._run_full(False)
+    print("whole evaluation %.1f ms; %d operations, %.1f ms adding them up" % ((clock() - t) / reps * 1000, len(m), m.sum()))
+    kind = P[np.asarray(at[:-1])]
+    for op in sorted(set(kind.tolist()), key=lambda o: -m[kind == o].sum())[:16]:
+        s = kind == op
+        print("  %-16s %7.2f ms  %5d times  slowest %.2f ms" % (vm.OPS[op], m[s].sum(), s.sum(), m[s].max()))
+    seg = sum(m[(np.asarray(at[:-1]) >= a) & (np.asarray(at[:-1]) < b)].sum() for a, b in prog.segments)
+    print("  (inside dependency cycles: %.2f ms in %d groups)" % (seg, len(prog.segments)))
+
+
 def main():
     import numpy as np
     steps = int(option("--steps", 40)); out = option("--out")
     prof = "--profile" in sys.argv
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     from PySide6 import QtCore, QtWidgets
-    app = QtWidgets.QApplication(sys.argv)
     from ritmo import native
     from ritmo.ui import main_window as mw
+    if hasattr(mw, "set_gl_format"):            # as the application opens it
+        mw.set_gl_format()
+    else:                                       # a version from before that function: the same format
+        from PySide6 import QtGui
+        f = QtGui.QSurfaceFormat()
+        f.setVersion(3, 3); f.setProfile(QtGui.QSurfaceFormat.CompatibilityProfile); f.setSamples(8); f.setSwapInterval(0)
+        QtGui.QSurfaceFormat.setDefaultFormat(f)
+    app = QtWidgets.QApplication(sys.argv)
     from OpenGL import GL as gl                 # after the viewport, which turns its error checks off
     w = mw.MainWindow()
     w.resize(1600, 900); w.show(); app.processEvents()
@@ -57,6 +96,10 @@ def main():
     if not picks:
         for g in GUESS:
             picks += [n for n in names if re.search(g, n.split(":")[-1], re.I) and n not in picks][:1]
+    if "--ops" in sys.argv:
+        for r in sc.rigs:
+            if r.engine:
+                ops(r.rig.prog)
     spent = {}
 
     def timed(obj, name, key):

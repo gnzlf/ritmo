@@ -26,5 +26,8 @@ fn toolanim_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(curves::keys_from_lists, m)?)?;
     m.add_function(wrap_pyfunction!(curves::keys_to_lists, m)?)?;
     m.add_function(wrap_pyfunction!(mesh::smooth_normals, m)?)?;
+    m.add_function(wrap_pyfunction!(mesh::sample_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(mesh::transform_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(mesh::copy_rows, m)?)?;
     Ok(())
 }

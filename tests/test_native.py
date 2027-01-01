@@ -85,6 +85,16 @@ def cases():
     m.order = np.arange(len(faces))[::-1]
     for p in (P, P.astype(np.float32), np.zeros_like(P)):
         out.append(m._normals(p).tolist())
+    from ritmo.core import gather                          # drawing: same up to rounding
+    G = g.rand(600); cnt = g.randint(1, 5, 400)
+    ptr = np.r_[0, np.cumsum(cnt)].astype(np.int64)
+    S = gather.sample_rows(G, ptr, g.randint(0, 598, ptr[-1]).astype(np.int64), g.rand(ptr[-1]))
+    M = g.rand(20, 4, 4); M[:, :, 3] = [0, 0, 0, 1]
+    W = gather.transform_rows(S, M, g.randint(0, 20, 400).astype(np.int64))
+    assert W.dtype == np.float32 and W.shape == (400, 3)
+    D = np.zeros((50, 6), np.float32)
+    gather.copy_rows(D, 10, W, g.randint(0, 400, 30).astype(np.int64))
+    out.append([[round(float(x), 4) for x in a.ravel()] for a in (S, W, D)])
     return out
 
 

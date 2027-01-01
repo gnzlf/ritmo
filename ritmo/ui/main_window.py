@@ -829,7 +829,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "attr_editor") and self.attr_editor.isVisible():
             self.attr_editor.refresh_values()
         self.viewport.update()
-        self.timeline.update()
+        dragging = not final and (self.viewport.drag is not None or self.channelbox.drag)
+        if not dragging:
+            self.timeline.update()
         if final:
             if hasattr(self, "dopesheet"):
                 self.dopesheet.update()
@@ -839,6 +841,7 @@ class MainWindow(QtWidgets.QMainWindow):
             now = time.perf_counter()
             if now - getattr(self, "_last_editor_paint", 0.0) > 0.1:
                 self._last_editor_paint = now
+                self.timeline.update()
                 self.graph.canvas.update()
                 if hasattr(self, "dopesheet"):
                     self.dopesheet.update()
@@ -3035,10 +3038,8 @@ def _autostart_prism(w):
         QtCore.QTimer.singleShot(400, w.load_prism)
 
 
-def main(argv=None):
-    argv = argv if argv is not None else sys.argv
-    from .. import crashlog
-    crashlog.setup()
+def set_gl_format():
+    """The viewport's OpenGL format. Called before the QApplication is made (tests/bench_drag.py uses it too)."""
     fmt = QtGui.QSurfaceFormat()
     fmt.setVersion(3, 3)
     fmt.setProfile(QtGui.QSurfaceFormat.CompatibilityProfile)
@@ -3047,6 +3048,13 @@ def main(argv=None):
     from . import prefs as _prefs
     fmt.setSwapInterval(1 if _prefs.get("viewport/vsync") else 0)
     QtGui.QSurfaceFormat.setDefaultFormat(fmt)
+
+
+def main(argv=None):
+    argv = argv if argv is not None else sys.argv
+    from .. import crashlog
+    crashlog.setup()
+    set_gl_format()
     app = QtWidgets.QApplication(argv)
     app.setStyle("Fusion")
     app.setPalette(theme.palette())

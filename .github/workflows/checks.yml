@@ -20,6 +20,12 @@ jobs:
         run: python tests/ci_quick.py
       - name: Rust module against Python
         run: python tests/test_native.py --need
+      - name: Windows wheel of the Rust module (to try a branch without installing Rust)
+        run: pip wheel --no-deps -w wheel ./native
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolanim_native-windows
+          path: wheel/*.whl
   quick-linux:
     runs-on: ubuntu-latest
     steps:

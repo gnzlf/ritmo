@@ -23,6 +23,7 @@ from PySide6 import QtCore, QtGui
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from ..core import mathutil as mu
+from ..core.gather import copy_rows, transform_rows
 from . import prefs, theme
 from ..core.timewarp import scene_time
 from .render import Lighting
@@ -1163,7 +1164,8 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                     self._dyn_by_rig.setdefault(g["ri"], []).append(g)
             self._dyn_key = key
         for g in self._dyn_by_rig.get(ri, ()):
-            self._mesh_buf(g, sn)
+            if g["last"] is not sn["mesh"][g["mi"]]:      # already on the graphics card: built if it is ever needed
+                self._mesh_buf(g, sn)
         if getattr(self, "_cb_rigs", None) and ri in self._cb_rigs:
             self._curve_rows(ri, sn)
 
@@ -1225,28 +1227,30 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
         else:
             ctrl = sn["ctrl"]
             mats = np.stack([ctrl.get(nm, ident) for nm in names]) if names else np.zeros((0, 4, 4))
-        rows = np.einsum("ni,nij->nj", Ph, mats[local])[:, :3].astype(np.float32)
+        mats = np.ascontiguousarray(mats, np.float64)
         sp = sn.get("shape_pts")
         if sp:                                   # deformed control shapes: their evaluated points this frame
             slots = self.__dict__.setdefault("_cb_dyn", {}).get(ri)
-            if slots is None or slots[0] is not self._cb_rigs:
+            if slots is None or slots[0] is not self._cb_rigs or slots[4] is not sp[0]:
                 owner = self._cb_owner[pts]
                 which, seen = {}, {}
-                for j, k in enumerate(ks):
+                for k in ks:
                     n = self.curve_draws[k][1]
                     si = seen.get(n.name, -1) + 1
                     shapes = [x for x in range(len(n.shapes)) if len(n.shapes[x].get("points") or []) >= 2]
                     seen[n.name] = si
                     if si < len(shapes):
-                        idx = np.nonzero(owner == k)[0]
-                        which[(n.name, shapes[si])] = (idx, j)
-                slots = self._cb_dyn[ri] = (self._cb_rigs, which)
-            for key, P in sp.items():
-                hit = slots[1].get(key)
-                if hit is None or len(hit[0]) != len(P):
-                    continue
-                W = mats[local[hit[0][0]]] if len(hit[0]) else ident
-                rows[hit[0]] = (np.c_[P, np.ones(len(P))] @ W)[:, :3]
+                        which[(n.name, shapes[si])] = np.nonzero(owner == k)[0]
+                dst, src = [np.zeros(0, np.int64)], [np.zeros(0, np.int64)]
+                for key_, (a, b) in sp[0].items():
+                    idx = which.get(key_)
+                    if idx is not None and len(idx) == b - a:
+                        dst.append(idx); src.append(np.arange(a, b))
+                slots = self._cb_dyn[ri] = (self._cb_rigs, np.concatenate(dst), np.concatenate(src), Ph.copy(),
+                                            sp[0])
+            Ph = slots[3]                        # the exported points, with the deformed ones over them
+            Ph[slots[1]] = sp[1][slots[2]]
+        rows = transform_rows(Ph, mats, local)
         sn["_cbW"] = (self._cb_rigs, rows)
         return rows
 
@@ -1486,6 +1490,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
     def _cull_now(self, vis, snaps, vp, count=False):
         ks, boxes = [], []
         live = {ri for ri, _c in self.app.scene.pending}   # the character being edited: always drawn
+        live |= {it["ri"] for it in (self.drag or {}).get("items", ())}
         sboxes = self._static_boxes()
         for k, g in enumerate(self.mesh_gpu):
             if not vis[k]:
@@ -1861,7 +1866,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                 pts = np.nonzero(own_ri == ri)[0]
                 local = np.searchsorted(ks, self._cb_owner[pts])
                 self._cb_rigs[ri] = (ks, [self.curve_draws[k][1].name for k in ks], pts, local,
-                                     np.c_[self._cb_pts[pts], np.ones(len(pts))])
+                                     np.ascontiguousarray(self._cb_pts[pts], np.float64))
             self._cb_W = np.zeros((len(self._cb_pts), 3), np.float32)
             self._cb_src = {}
             self._cb_map = {}
@@ -1901,7 +1906,7 @@ class Viewport(NavigationMixin, DragMixin, OverlayMixin, DepthOfFieldMixin, Moti
                 a0, a1 = ranges[ri]
                 if a1 <= a0:
                     continue
-                self._cb_data[a0:a1, :3] = self._cb_W[self._cb_idx[a0:a1]]
+                copy_rows(self._cb_data, a0, self._cb_W, self._cb_idx[a0:a1])
                 part = np.ascontiguousarray(self._cb_data[a0:a1])
                 gl.glBufferSubData(gl.GL_ARRAY_BUFFER, a0 * 24, part.nbytes, part)
             gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)

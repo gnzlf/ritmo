@@ -215,6 +215,11 @@ class DragMixin:
         keys = [k for k in ("tx", "ty", "tz") if k in it["chans"]]
         if not keys:
             return None
+        prog = getattr(inst.rig, "prog", None)
+        if prog is not None and prog._stop is None:         # only as far as the control itself, not the whole rig
+            with prog.probing(node.name):
+                if prog._stop is not None:
+                    return self._translate_jacobian(it)
         pend = {cid: v for (r_, cid), v in scene.pending.items() if r_ == it["ri"]}
         base = {it["chans"][k]: it["vals"][k] for k in keys}
 
